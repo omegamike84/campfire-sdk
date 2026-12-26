@@ -589,6 +589,73 @@ export interface Channel {
   occupant_count: number;
   scene_id: string | null;
   theme_tag: string | null;
+  is_listed?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9: "The Campsite" Discovery Graph & Nexus Models
+// ---------------------------------------------------------------------------
+
+export interface ListedRoomSummary {
+  channel_id: string;
+  name: string;
+  type: string;
+  scene_id: string | null;
+  theme_tag: string | null;
+  federation_access: string;
+  occupant_count: number;
+  max_occupants: number;
+}
+
+export interface ServerCard {
+  schema_version: number;
+  domain: string;
+  api_base_url: string;
+  community_name: string;
+  description: string;
+  tags: string[];
+  public_link: string | null;
+  require_invite: boolean;
+  server_sig_public_key: string;
+  server_sig_fingerprint_sha384: string;
+  listed_rooms: ListedRoomSummary[];
+  linked_portals: string[];
+  issued_at: string;
+  expires_at: string;
+}
+
+export interface VerifiedServerCard {
+  domain: string;
+  card: ServerCard;
+  signature: string;
+  fingerprint_sha384: string;
+  issued_at: Date;
+  expires_at: Date;
+  raw_card: Record<string, unknown>;
+}
+
+export interface DirectoryCardEntry {
+  hop_distance: number;
+  card: ServerCard;
+  signature: string;
+  verified?: VerifiedServerCard | null;
+}
+
+export interface DirectoryResponse {
+  local_card: VerifiedServerCard | null;
+  cards: DirectoryCardEntry[];
+}
+
+export interface NexusEdge {
+  source: string;
+  target: string;
+}
+
+export interface NexusDirectoryResponse {
+  cards: VerifiedServerCard[];
+  edges: NexusEdge[];
+  total: number;
+  generated_at: number | string;
 }
 
 export interface DecryptedMessage {

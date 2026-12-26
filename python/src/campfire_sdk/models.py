@@ -837,6 +837,7 @@ class Channel:
     occupant_count: int = 0
     scene_id: str | None = None
     theme_tag: str | None = None
+    is_listed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -938,3 +939,113 @@ class BotInteraction:
     message_id: str | None = None
     epoch: int = 1
     data: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: "The Campsite" Discovery Graph & Nexus Models
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ListedRoomSummary:
+    channel_id: str
+    name: str
+    type: str
+    scene_id: str | None
+    theme_tag: str | None
+    federation_access: str
+    occupant_count: int
+    max_occupants: int
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ListedRoomSummary:
+        return cls(
+            channel_id=str(data["channel_id"]),
+            name=str(data["name"]),
+            type=str(data["type"]),
+            scene_id=str(data["scene_id"]) if data.get("scene_id") is not None else None,
+            theme_tag=str(data["theme_tag"]) if data.get("theme_tag") is not None else None,
+            federation_access=str(data["federation_access"]),
+            occupant_count=int(data["occupant_count"]),
+            max_occupants=int(data["max_occupants"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ServerCard:
+    schema_version: int
+    domain: str
+    api_base_url: str
+    community_name: str
+    description: str
+    tags: tuple[str, ...]
+    public_link: str | None
+    require_invite: bool
+    server_sig_public_key: str
+    server_sig_fingerprint_sha384: str
+    listed_rooms: tuple[ListedRoomSummary, ...]
+    linked_portals: tuple[str, ...]
+    issued_at: str
+    expires_at: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ServerCard:
+        return cls(
+            schema_version=int(data["schema_version"]),
+            domain=str(data["domain"]),
+            api_base_url=str(data["api_base_url"]),
+            community_name=str(data["community_name"]),
+            description=str(data["description"]),
+            tags=tuple(str(t) for t in data.get("tags", ())),
+            public_link=(
+                str(data["public_link"]) if data.get("public_link") is not None else None
+            ),
+            require_invite=bool(data["require_invite"]),
+            server_sig_public_key=str(data["server_sig_public_key"]),
+            server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
+            listed_rooms=tuple(
+                ListedRoomSummary.from_dict(r) for r in data.get("listed_rooms", ())
+            ),
+            linked_portals=tuple(str(p) for p in data.get("linked_portals", ())),
+            issued_at=str(data["issued_at"]),
+            expires_at=str(data["expires_at"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedServerCard:
+    domain: str
+    card: ServerCard
+    signature: str
+    fingerprint_sha384: str
+    issued_at: datetime
+    expires_at: datetime
+    raw_card: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryCardEntry:
+    hop_distance: int
+    card: ServerCard
+    signature: str
+    verified: VerifiedServerCard | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryResponse:
+    local_card: VerifiedServerCard | None
+    cards: tuple[DirectoryCardEntry, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class NexusEdge:
+    source: str
+    target: str
+
+
+@dataclass(frozen=True, slots=True)
+class NexusDirectoryResponse:
+    cards: tuple[VerifiedServerCard, ...]
+    edges: tuple[NexusEdge, ...]
+    total: int
+    generated_at: int | str

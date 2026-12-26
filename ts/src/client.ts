@@ -24,6 +24,8 @@ import {
   type CommandSpec,
   type DecryptedMessage,
   type DeviceKey,
+  type DirectoryCardEntry,
+  type DirectoryResponse,
   type DmParticipant,
   type DmThread,
   type Embed,
@@ -34,8 +36,12 @@ import {
   type GuestExchangeResponse,
   type GuestPassportResponse,
   type MessageEnvelope,
+  type NexusDirectoryResponse,
+  type NexusEdge,
+  type ServerCard,
   type ServerInfo,
   type ToyEvent,
+  type VerifiedServerCard,
   type WellKnownServerInfo,
 } from "./models.ts";
 
@@ -44,6 +50,48 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 
 function normalizeHostname(host: string): string {
   return host.trim().toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+}
+
+function validateNexusRelayUrl(relayUrl: string): string {
+  const cleaned = relayUrl.trim().replace(/\/+$/, "");
+  if (!cleaned) {
+    throw new CampfireClientError("Nexus relayUrl must not be empty");
+  }
+  for (let i = 0; i < cleaned.length; i++) {
+    const code = cleaned.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f || /\s/.test(cleaned[i]!)) {
+      throw new CampfireClientError("Nexus relayUrl must not contain whitespace or control chars");
+    }
+  }
+  if (cleaned.includes("#")) {
+    throw new CampfireClientError("Nexus relayUrl must not contain fragments");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new CampfireClientError(`Invalid Nexus relayUrl: ${relayUrl}`);
+  }
+  const authority = cleaned.split("/")[2] ?? "";
+  if (parsed.username || parsed.password || authority.includes("@")) {
+    throw new CampfireClientError("Nexus relayUrl must not contain userinfo credentials");
+  }
+  const host = normalizeHostname(parsed.hostname);
+  if (!host) {
+    throw new CampfireClientError(`Nexus relayUrl missing hostname: ${relayUrl}`);
+  }
+  if (parsed.protocol === "http:") {
+    if (!LOOPBACK_HOSTS.has(host)) {
+      throw new CampfireClientError(
+        `Insecure Nexus relayUrl scheme http: for host ${host}; https:// is required outside localhost/loopback`,
+      );
+    }
+  } else if (parsed.protocol !== "https:") {
+    throw new CampfireClientError(
+      `Unsupported Nexus relayUrl scheme ${parsed.protocol}; https:// is required`,
+    );
+  }
+  return cleaned;
 }
 
 function validateWellKnownInfo(
@@ -483,6 +531,239 @@ export class CampfireClient {
       "POST",
       `/api/v1/channels/${encodeURIComponent(channelId)}/guest/leave`,
     );
+  }
+
+  // ------------------------------------------------------------------
+  // "The Campsite" Discovery Graph & Nexus Directory (Phase 9)
+  // ------------------------------------------------------------------
+
+  /** Fetch and strictly PQ-verify `GET /api/v1/federation/card`. */
+  async getServerCard(
+    options: crypto.VerifyServerCardOptions = {},
+  ): Promise<VerifiedServerCard> {
+    const raw = await this.request<Record<string, unknown>>(
+      "GET",
+      "/api/v1/federation/card",
+      { auth: false },
+    );
+    let defaultDomain: string | undefined;
+    try {
+      const h = normalizeHostname(new URL(this.baseUrl).hostname);
+      if (h) defaultDomain = h;
+    } catch {
+      defaultDomain = undefined;
+    }
+    return crypto.verifyServerCardEnvelope(raw, {
+      ...options,
+      expectedDomain: options.expectedDomain ?? defaultDomain,
+    });
+  }
+
+  /** Fetch `GET /api/v1/federation/directory` (local auth) and verify cards. */
+  async getFederationDirectory(
+    options: {
+      verify?: boolean;
+      allowLoopbackHttp?: boolean;
+      allowlistHosts?: string[];
+      now?: Date | number;
+    } = {},
+  ): Promise<DirectoryResponse> {
+    const verify = options.verify ?? true;
+    const raw = await this.request<Record<string, unknown>>(
+      "GET",
+      "/api/v1/federation/directory",
+    );
+    let baseDomain: string | undefined;
+    try {
+      const h = normalizeHostname(new URL(this.baseUrl).hostname);
+      if (h) baseDomain = h;
+    } catch {
+      baseDomain = undefined;
+    }
+
+    let localCard: VerifiedServerCard | null = null;
+    if (raw.local_card && typeof raw.local_card === "object" && !Array.isArray(raw.local_card)) {
+      const lc = raw.local_card as Record<string, unknown>;
+      if (verify) {
+        localCard = crypto.verifyServerCardEnvelope(lc, {
+          expectedDomain: baseDomain,
+          allowLoopbackHttp: options.allowLoopbackHttp,
+          allowlistHosts: options.allowlistHosts,
+          now: options.now,
+        });
+      } else {
+        const cardObj = lc.card as ServerCard;
+        localCard = {
+          domain: String(cardObj.domain),
+          card: cardObj,
+          signature: String(lc.signature),
+          fingerprint_sha384: String(cardObj.server_sig_fingerprint_sha384),
+          issued_at: crypto.parseCardUtcIso(cardObj.issued_at, "issued_at"),
+          expires_at: crypto.parseCardUtcIso(cardObj.expires_at, "expires_at"),
+          raw_card: { ...(cardObj as unknown as Record<string, unknown>) },
+        };
+      }
+    }
+
+    const entries: DirectoryCardEntry[] = [];
+    const rawCards = Array.isArray(raw.cards) ? raw.cards : [];
+    for (const item of rawCards) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      const hop = entry.hop_distance;
+      if (
+        typeof hop !== "number" ||
+        !Number.isInteger(hop) ||
+        hop < 1 ||
+        hop > crypto.DISCOVERY_MAX_HOP_DISTANCE
+      ) {
+        continue;
+      }
+      if (verify) {
+        try {
+          const verified = crypto.verifyServerCardEnvelope(entry, {
+            allowLoopbackHttp: options.allowLoopbackHttp,
+            allowlistHosts: options.allowlistHosts,
+            now: options.now,
+          });
+          entries.push({
+            hop_distance: hop,
+            card: verified.card,
+            signature: verified.signature,
+            verified,
+          });
+        } catch {
+          // Skip tampered, expired, or invalid gossiped cards.
+          continue;
+        }
+      } else if (
+        entry.card &&
+        typeof entry.card === "object" &&
+        !Array.isArray(entry.card) &&
+        typeof entry.signature === "string"
+      ) {
+        entries.push({
+          hop_distance: hop,
+          card: entry.card as ServerCard,
+          signature: entry.signature,
+          verified: null,
+        });
+      }
+    }
+
+    return { local_card: localCard, cards: entries };
+  }
+
+  /**
+   * Query an opt-in Nexus directory relay without sending any home Bearer token.
+   */
+  async fetchNexusDirectory(
+    relayUrl: string,
+    options: {
+      q?: string;
+      tag?: string;
+      theme?: string;
+      minOpenSeats?: number;
+      limit?: number;
+      offset?: number;
+      verifyCards?: boolean;
+      allowLoopbackHttp?: boolean;
+      allowlistHosts?: string[];
+      now?: Date | number;
+      fetchImpl?: typeof fetch;
+    } = {},
+  ): Promise<NexusDirectoryResponse> {
+    const normRelay = validateNexusRelayUrl(relayUrl);
+    const params = new URLSearchParams();
+    params.set("limit", String(options.limit ?? 50));
+    params.set("offset", String(options.offset ?? 0));
+    if (options.q) params.set("q", options.q);
+    if (options.tag) params.set("tag", options.tag);
+    if (options.theme) params.set("theme", options.theme);
+    if (options.minOpenSeats !== undefined) {
+      params.set("min_open_seats", String(options.minOpenSeats));
+    }
+    const targetUrl = `${normRelay}/api/v1/nexus/directory?${params.toString()}`;
+    const fetcher = options.fetchImpl ?? this.fetchImpl;
+
+    // Never send the home server's Authorization Bearer token to a Nexus relay.
+    const resp = await fetcher(targetUrl, {
+      method: "GET",
+      headers: {},
+      redirect: "manual",
+    });
+    if (!resp.ok) {
+      const err = new CampfireClientError(
+        `HTTP ${resp.status} for GET /api/v1/nexus/directory`,
+      ) as CampfireClientError & { status?: number };
+      err.status = resp.status;
+      throw err;
+    }
+    const data = (await resp.json()) as Record<string, unknown>;
+    const verifyCards = options.verifyCards ?? true;
+
+    const cards: VerifiedServerCard[] = [];
+    const rawCards = Array.isArray(data.cards) ? data.cards : [];
+    for (const item of rawCards) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (verifyCards) {
+        try {
+          cards.push(
+            crypto.verifyServerCardEnvelope(item, {
+              allowLoopbackHttp: options.allowLoopbackHttp,
+              allowlistHosts: options.allowlistHosts,
+              now: options.now,
+            }),
+          );
+        } catch {
+          // Skip invalid or tampered cards from public relays.
+          continue;
+        }
+      } else {
+        const env = item as Record<string, unknown>;
+        if (
+          env.card &&
+          typeof env.card === "object" &&
+          !Array.isArray(env.card) &&
+          typeof env.signature === "string"
+        ) {
+          const cardObj = env.card as ServerCard;
+          cards.push({
+            domain: String(cardObj.domain),
+            card: cardObj,
+            signature: env.signature,
+            fingerprint_sha384: String(cardObj.server_sig_fingerprint_sha384),
+            issued_at: crypto.parseCardUtcIso(cardObj.issued_at, "issued_at"),
+            expires_at: crypto.parseCardUtcIso(cardObj.expires_at, "expires_at"),
+            raw_card: { ...(cardObj as unknown as Record<string, unknown>) },
+          });
+        }
+      }
+    }
+
+    const edges: NexusEdge[] = [];
+    const rawEdges = Array.isArray(data.edges) ? data.edges : [];
+    for (const e of rawEdges) {
+      if (e && typeof e === "object" && !Array.isArray(e)) {
+        const edge = e as Record<string, unknown>;
+        if (typeof edge.source === "string" && typeof edge.target === "string") {
+          edges.push({ source: edge.source, target: edge.target });
+        }
+      }
+    }
+
+    const rawGeneratedAt = data.generated_at;
+    const generatedAt: number | string =
+      typeof rawGeneratedAt === "number" || typeof rawGeneratedAt === "string"
+        ? rawGeneratedAt
+        : 0;
+
+    return {
+      cards,
+      edges,
+      total: typeof data.total === "number" ? data.total : cards.length,
+      generated_at: generatedAt,
+    };
   }
 
   async listChannels(): Promise<Channel[]> {

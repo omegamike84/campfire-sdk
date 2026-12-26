@@ -21,12 +21,15 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import struct
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 from uuid import UUID, uuid5
 
 from argon2.low_level import Type as Argon2Type
@@ -124,6 +127,7 @@ CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
 CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
 FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
 GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
+SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
 S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
@@ -131,6 +135,17 @@ PASSPORT_PREFIX: Final[str] = "cfp1"
 PASSPORT_MAX_TTL_SECONDS: Final[int] = 300
 PASSPORT_ALG: Final[str] = "Ed25519+ML-DSA-65"
 PASSPORT_TYP: Final[str] = "cf-passport+jwt"
+
+SERVER_CARD_SCHEMA_VERSION: Final[int] = 1
+SERVER_CARD_MAX_TTL_SECONDS: Final[int] = 86400
+SERVER_CARD_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
+SERVER_CARD_MAX_COMMUNITY_NAME_LEN: Final[int] = 120
+SERVER_CARD_MAX_DESCRIPTION_LEN: Final[int] = 500
+SERVER_CARD_MAX_TAGS: Final[int] = 12
+SERVER_CARD_MAX_ROOMS: Final[int] = 32
+SERVER_CARD_MAX_PORTALS: Final[int] = 64
+SERVER_CARD_MAX_PUBLIC_LINK_LEN: Final[int] = 512
+DISCOVERY_MAX_HOP_DISTANCE: Final[int] = 2
 
 S2S_HEADER_ORIGIN: Final[str] = "X-Campfire-Origin-Domain"
 S2S_HEADER_TARGET: Final[str] = "X-Campfire-Target-Domain"
@@ -1745,3 +1760,339 @@ def verify_guest_passport(
         raise CampfireCryptoError("Guest passport missing jti")
 
     return payload
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase 9 Discovery: Canonical JSON & PQ-Signed Server Card Verification
+# ---------------------------------------------------------------------------
+
+_CARD_DOMAIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+)
+_CARD_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-]{1,24}$")
+_HEX_SHA384_LOWER_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+_CARD_ALLOWED_ROOM_TYPES: Final[frozenset[str]] = frozenset({"text", "video", "campfire"})
+_CARD_ALLOWED_FED_ACCESS: Final[frozenset[str]] = frozenset(
+    {"federated_public", "federated_allowlist"}
+)
+_CARD_REQUIRED_ROOM_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "channel_id",
+        "name",
+        "type",
+        "scene_id",
+        "theme_tag",
+        "federation_access",
+        "occupant_count",
+        "max_occupants",
+    }
+)
+_CARD_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def canonical_json_compact(obj: Any) -> str:
+    """Serialize ``obj`` to canonical compact ASCII JSON with sorted keys (PROTOCOL.md v0.11)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _card_has_control_or_ws(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _card_normalize_host(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return cleaned.rstrip(".")
+
+
+def _card_parse_utc_iso(raw: Any, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise CampfireCryptoError(f"{field_name} must be a non-empty ISO-8601 UTC string")
+    text = raw.strip()
+    if text.endswith("Z"):
+        iso_text = text[:-1] + "+00:00"
+    elif text.endswith("+00:00"):
+        iso_text = text
+    else:
+        raise CampfireCryptoError(
+            f"{field_name} must be UTC ISO-8601 (ending in Z or +00:00)"
+        )
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+    except ValueError as exc:
+        raise CampfireCryptoError(f"{field_name} is not a valid ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise CampfireCryptoError(f"{field_name} must be UTC")
+    return parsed.astimezone(UTC)
+
+
+def _validate_card_tags(tags: Any) -> None:
+    if not isinstance(tags, list):
+        raise CampfireCryptoError("tags must be a list of strings")
+    if len(tags) > SERVER_CARD_MAX_TAGS:
+        raise CampfireCryptoError(f"tags may contain at most {SERVER_CARD_MAX_TAGS} entries")
+    for raw_tag in tags:
+        if not isinstance(raw_tag, str) or not _CARD_TAG_RE.fullmatch(raw_tag):
+            raise CampfireCryptoError(
+                f"invalid tag {raw_tag!r}; must match ^[a-z0-9-]{{1,24}}$"
+            )
+
+
+def _validate_card_public_link(raw_link: Any) -> None:
+    if raw_link is None:
+        return
+    if not isinstance(raw_link, str):
+        raise CampfireCryptoError("public_link must be a string or null")
+    if not raw_link:
+        return
+    if len(raw_link) > SERVER_CARD_MAX_PUBLIC_LINK_LEN:
+        raise CampfireCryptoError(
+            f"public_link exceeds {SERVER_CARD_MAX_PUBLIC_LINK_LEN} characters"
+        )
+    if _card_has_control_or_ws(raw_link):
+        raise CampfireCryptoError("public_link must not contain whitespace or control chars")
+    if "#" in raw_link:
+        raise CampfireCryptoError("public_link must not contain fragments (#)")
+    try:
+        parsed = urlsplit(raw_link)
+    except ValueError as exc:
+        raise CampfireCryptoError("public_link is malformed") from exc
+    if parsed.scheme.lower() != "https":
+        raise CampfireCryptoError("public_link must use https://")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise CampfireCryptoError("public_link must not contain userinfo credentials")
+    if not parsed.hostname:
+        raise CampfireCryptoError("public_link must include a hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise CampfireCryptoError("public_link contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise CampfireCryptoError("public_link contains an invalid port")
+
+
+def _validate_card_listed_rooms(raw_rooms: Any) -> None:
+    if not isinstance(raw_rooms, list):
+        raise CampfireCryptoError("listed_rooms must be a list")
+    if len(raw_rooms) > SERVER_CARD_MAX_ROOMS:
+        raise CampfireCryptoError(f"listed_rooms exceeds max {SERVER_CARD_MAX_ROOMS}")
+    for room in raw_rooms:
+        if not isinstance(room, dict):
+            raise CampfireCryptoError("each listed_rooms entry must be an object")
+        if not _CARD_REQUIRED_ROOM_KEYS.issubset(room.keys()):
+            raise CampfireCryptoError("listed_rooms entry is missing required fields")
+        if not isinstance(room["channel_id"], str) or not room["channel_id"]:
+            raise CampfireCryptoError("listed_rooms.channel_id must be a non-empty string")
+        if not isinstance(room["name"], str) or not (1 <= len(room["name"]) <= 100):
+            raise CampfireCryptoError("listed_rooms.name must be 1..100 chars")
+        if room["type"] not in _CARD_ALLOWED_ROOM_TYPES:
+            raise CampfireCryptoError("listed_rooms.type must be text, video, or campfire")
+        if room["scene_id"] is not None and not isinstance(room["scene_id"], str):
+            raise CampfireCryptoError("listed_rooms.scene_id must be a string or null")
+        if room["theme_tag"] is not None and not isinstance(room["theme_tag"], str):
+            raise CampfireCryptoError("listed_rooms.theme_tag must be a string or null")
+        if room["federation_access"] not in _CARD_ALLOWED_FED_ACCESS:
+            raise CampfireCryptoError(
+                "listed_rooms.federation_access must be federated_public or federated_allowlist"
+            )
+        occ = room["occupant_count"]
+        max_occ = room["max_occupants"]
+        if isinstance(occ, bool) or not isinstance(occ, int) or occ < 0:
+            raise CampfireCryptoError("listed_rooms.occupant_count must be a non-negative int")
+        if isinstance(max_occ, bool) or not isinstance(max_occ, int) or not (2 <= max_occ <= 16):
+            raise CampfireCryptoError("listed_rooms.max_occupants must be in 2..16")
+
+
+def _validate_card_linked_portals(raw_portals: Any) -> None:
+    if not isinstance(raw_portals, list):
+        raise CampfireCryptoError("linked_portals must be a list")
+    if len(raw_portals) > SERVER_CARD_MAX_PORTALS:
+        raise CampfireCryptoError(f"linked_portals exceeds max {SERVER_CARD_MAX_PORTALS}")
+    for entry in raw_portals:
+        if (
+            not isinstance(entry, str)
+            or entry != entry.lower()
+            or not _CARD_DOMAIN_RE.fullmatch(entry)
+        ):
+            raise CampfireCryptoError(f"invalid linked_portals domain: {entry!r}")
+
+
+def _decode_b64_exact(raw: Any, *, field_name: str, exact_len: int) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise CampfireCryptoError(f"{field_name} must be a non-empty base64 string")
+    try:
+        decoded = b64_decode(raw.strip())
+    except Exception as exc:
+        raise CampfireCryptoError(f"{field_name} is not valid base64") from exc
+    if len(decoded) != exact_len:
+        raise CampfireCryptoError(f"{field_name} must decode to exactly {exact_len} bytes")
+    return decoded
+
+
+def verify_server_card_envelope(
+    envelope: Any,
+    *,
+    expected_domain: str | None = None,
+    expected_fingerprint: str | None = None,
+    allow_loopback_http: bool = False,
+    allowlist_hosts: tuple[str, ...] | list[str] = (),
+    now: datetime | int | float | None = None,
+) -> Any:
+    """Strictly verify a PQ-signed Server Card envelope per PROTOCOL.md v0.11.
+
+    Returns a :class:`campfire_sdk.models.VerifiedServerCard`.
+    Raises :class:`CampfireCryptoError` on any schema, origin, TTL, fingerprint,
+    or Hybrid Ed25519+ML-DSA-65 signature failure.
+    """
+    from campfire_sdk.models import ServerCard, VerifiedServerCard
+
+    if not isinstance(envelope, dict):
+        raise CampfireCryptoError("Server card envelope must be a JSON object")
+    card = envelope.get("card")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(card, dict):
+        raise CampfireCryptoError("Server card envelope missing 'card' object")
+    if not isinstance(sig_b64, str) or not sig_b64.strip():
+        raise CampfireCryptoError("Server card envelope missing 'signature' string")
+
+    schema_ver = card.get("schema_version")
+    if isinstance(schema_ver, bool) or schema_ver != SERVER_CARD_SCHEMA_VERSION:
+        raise CampfireCryptoError("Unsupported server card schema_version")
+
+    domain = card.get("domain")
+    if (
+        not isinstance(domain, str)
+        or domain != domain.lower()
+        or not _CARD_DOMAIN_RE.fullmatch(domain)
+    ):
+        raise CampfireCryptoError("Invalid server card domain")
+    if expected_domain is not None and domain != expected_domain.strip().lower():
+        raise CampfireCryptoError(
+            f"Server card domain mismatch: got {domain!r}, expected {expected_domain!r}"
+        )
+
+    api_base_url = card.get("api_base_url")
+    if not isinstance(api_base_url, str) or not api_base_url.strip():
+        raise CampfireCryptoError("Server card missing api_base_url")
+    cleaned_api = api_base_url.strip()
+    if _card_has_control_or_ws(cleaned_api):
+        raise CampfireCryptoError("api_base_url must not contain whitespace or control chars")
+    if "#" in cleaned_api:
+        raise CampfireCryptoError("api_base_url must not contain fragments")
+    try:
+        parsed_api = urlsplit(cleaned_api)
+    except ValueError as exc:
+        raise CampfireCryptoError("api_base_url is malformed") from exc
+    if (
+        parsed_api.username is not None
+        or parsed_api.password is not None
+        or "@" in parsed_api.netloc
+    ):
+        raise CampfireCryptoError("api_base_url must not contain userinfo credentials")
+    base_host = _card_normalize_host(parsed_api.hostname or "")
+    if not base_host or base_host != domain:
+        raise CampfireCryptoError(
+            f"api_base_url host {base_host!r} does not match domain {domain!r}"
+        )
+    allow_set = {_card_normalize_host(h) for h in allowlist_hosts if h and h.strip()}
+    api_scheme = parsed_api.scheme.lower()
+    if api_scheme == "http":
+        is_allowed_loopback = allow_loopback_http and base_host in _CARD_LOOPBACK_HOSTS
+        if not is_allowed_loopback and base_host not in allow_set:
+            raise CampfireCryptoError(
+                f"Insecure api_base_url scheme {api_scheme!r} for host {base_host!r}; "
+                "https:// is required"
+            )
+    elif api_scheme != "https":
+        raise CampfireCryptoError(
+            f"Unsupported api_base_url scheme {api_scheme!r}; https:// is required"
+        )
+    try:
+        port = parsed_api.port
+    except ValueError as exc:
+        raise CampfireCryptoError("api_base_url contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise CampfireCryptoError("api_base_url contains an invalid port")
+
+    community_name = card.get("community_name")
+    if (
+        not isinstance(community_name, str)
+        or not (1 <= len(community_name) <= SERVER_CARD_MAX_COMMUNITY_NAME_LEN)
+    ):
+        raise CampfireCryptoError(
+            f"community_name must be 1..{SERVER_CARD_MAX_COMMUNITY_NAME_LEN} chars"
+        )
+
+    description = card.get("description")
+    if not isinstance(description, str) or len(description) > SERVER_CARD_MAX_DESCRIPTION_LEN:
+        raise CampfireCryptoError(
+            f"description must be 0..{SERVER_CARD_MAX_DESCRIPTION_LEN} chars"
+        )
+
+    _validate_card_tags(card.get("tags"))
+    _validate_card_public_link(card.get("public_link"))
+
+    if not isinstance(card.get("require_invite"), bool):
+        raise CampfireCryptoError("require_invite must be a boolean")
+
+    _validate_card_listed_rooms(card.get("listed_rooms"))
+    _validate_card_linked_portals(card.get("linked_portals"))
+
+    pub_bytes = _decode_b64_exact(
+        card.get("server_sig_public_key"),
+        field_name="server_sig_public_key",
+        exact_len=HYBRID_SIG_PUB_LEN,
+    )
+    fp_hex = card.get("server_sig_fingerprint_sha384")
+    if not isinstance(fp_hex, str) or not _HEX_SHA384_LOWER_RE.fullmatch(fp_hex):
+        raise CampfireCryptoError(
+            "server_sig_fingerprint_sha384 must be 96 lowercase hex chars"
+        )
+    actual_fp = sig_fingerprint_sha384(pub_bytes).hex().lower()
+    if not hmac.compare_digest(actual_fp, fp_hex):
+        raise CampfireCryptoError("server_sig_fingerprint_sha384 does not match public key")
+    if expected_fingerprint is not None and not hmac.compare_digest(
+        actual_fp, expected_fingerprint.strip().lower()
+    ):
+        raise CampfireCryptoError("Server card signing key does not match expected fingerprint")
+
+    issued_at = _card_parse_utc_iso(card.get("issued_at"), field_name="issued_at")
+    expires_at = _card_parse_utc_iso(card.get("expires_at"), field_name="expires_at")
+    if now is None:
+        ref_now = datetime.now(UTC)
+    elif isinstance(now, datetime):
+        ref_now = now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    else:
+        ref_now = datetime.fromtimestamp(float(now), tz=UTC)
+
+    ttl = (expires_at - issued_at).total_seconds()
+    if ttl <= 0 or ttl > SERVER_CARD_MAX_TTL_SECONDS:
+        raise CampfireCryptoError(
+            f"Server card TTL must be in (0, {SERVER_CARD_MAX_TTL_SECONDS}] seconds"
+        )
+    if issued_at > ref_now + timedelta(seconds=SERVER_CARD_MAX_CLOCK_SKEW_SECONDS):
+        raise CampfireCryptoError("Server card issued_at is too far in the future")
+    if expires_at <= ref_now:
+        raise CampfireCryptoError("Server card has expired")
+
+    sig_bytes = _decode_b64_exact(sig_b64, field_name="signature", exact_len=HYBRID_SIG_LEN)
+    canonical_bytes = canonical_json_compact(card).encode("utf-8")
+    if not sig_verify(
+        pub_bytes,
+        canonical_bytes,
+        sig_bytes,
+        domain_prefix=SERVER_CARD_SIG_DOMAIN,
+    ):
+        raise CampfireCryptoError("Invalid hybrid Ed25519+ML-DSA-65 server card signature")
+
+    return VerifiedServerCard(
+        domain=domain,
+        card=ServerCard.from_dict(card),
+        signature=sig_b64.strip(),
+        fingerprint_sha384=actual_fp,
+        issued_at=issued_at,
+        expires_at=expires_at,
+        raw_card=dict(card),
+    )

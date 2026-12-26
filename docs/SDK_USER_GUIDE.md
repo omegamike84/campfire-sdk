@@ -925,7 +925,99 @@ Use `build_s2s_canonical_message()` and `verify_s2s_signature()` in Python (or `
 
 ---
 
-## 15. Troubleshooting
+## 15. Server Discovery and The Campsite
+
+Phase 9 adds post-quantum signed Server Cards, 1–2 hop peer gossip directories, and opt-in Nexus directory discovery (`PROTOCOL.md` v0.11).
+
+Discovery is opt-in and off by default. A Server Card contains only public server metadata, listed non-private federated rooms, and peered portal domains. It never contains user identities, message plaintext, or encryption keys.
+
+### Protocol Constants and Canonical JSON
+
+- **Signature Domain:** `b"campfire-server-card-v1|"` (`SERVER_CARD_SIG_DOMAIN`)
+- **Envelope Shape:** `{"card": { ... }, "signature": "<base64 3373 bytes>"}`
+- **Canonical Bytes:** Compact ASCII JSON with keys sorted by Unicode code point and no spaces (`canonical_json_compact()` in Python, `canonicalJsonCompact()` in TypeScript). Non-ASCII characters (including emoji) are escaped as lowercase `\uXXXX` (UTF-16 surrogate pairs for astral characters).
+- **Card Bounds:** `schema_version == 1`, `0 < (expires_at - issued_at) <= 86400`, `issued_at <= now + 300s`, `tags <= 12`, `listed_rooms <= 32`, `linked_portals <= 64`, `public_link` is `null` or `https://` (`<= 512` chars).
+- **Origin & PQ Checks:** `api_base_url` host must match `domain` and use `https://` (unless explicitly allowlisted). `server_sig_public_key` must decode to 1984 bytes and match the 96-char lowercase hex `server_sig_fingerprint_sha384`.
+
+### Fetch and Verify Discovery Data (Python)
+
+```python
+from campfire_sdk import CampfireClient, crypto
+
+async def discover_campsite() -> None:
+    async with CampfireClient("https://alpha.example", access_token="<local-token>") as client:
+        # 1. Fetch and PQ-verify the server's public Server Card.
+        verified_card = await client.get_server_card()
+        print("Community:", verified_card.card.community_name)
+        print("Fingerprint:", verified_card.fingerprint_sha384)
+        print("Listed rooms:", len(verified_card.card.listed_rooms))
+
+        # 2. Fetch the local 1-2 hop gossip directory (requires local non-guest auth).
+        directory = await client.get_federation_directory()
+        for entry in directory.cards:
+            print(f"Hop {entry.hop_distance}: {entry.card.domain} ({entry.card.community_name})")
+
+        # 3. Query an opt-in Nexus relay.
+        # The SDK enforces https:// (except loopback) and NEVER sends your home Bearer token.
+        nexus = await client.fetch_nexus_directory(
+            "https://nexus.example",
+            tag="retro-gaming",
+            theme="forest",
+            min_open_seats=1,
+            limit=50,
+        )
+        print(f"Found {nexus.total} listed servers and {len(nexus.edges)} mutual portal edges.")
+        for item in nexus.cards:
+            print("-", item.domain, item.card.tags)
+
+# Verify any standalone Server Card envelope offline:
+# verified = crypto.verify_server_card_envelope(envelope, expected_domain="alpha.example")
+```
+
+### Fetch and Verify Discovery Data (TypeScript)
+
+```ts
+import { CampfireClient, crypto } from "@campfire/sdk";
+
+const client = new CampfireClient("https://alpha.example", {
+  accessToken: "<local-token>",
+});
+
+// 1. Fetch and PQ-verify the server's public Server Card.
+const verifiedCard = await client.getServerCard();
+console.log("Community:", verifiedCard.card.community_name);
+console.log("Fingerprint:", verifiedCard.fingerprint_sha384);
+
+// 2. Fetch the local 1-2 hop gossip directory (local non-guest Bearer auth).
+const directory = await client.getFederationDirectory();
+for (const entry of directory.cards) {
+  console.log(`Hop ${entry.hop_distance}: ${entry.card.domain} (${entry.card.community_name})`);
+}
+
+// 3. Query an opt-in Nexus relay.
+// Enforces https:// (except loopback) and NEVER sends your home Bearer token.
+const nexus = await client.fetchNexusDirectory("https://nexus.example", {
+  tag: "retro-gaming",
+  theme: "forest",
+  minOpenSeats: 1,
+  limit: 50,
+});
+console.log(`Found ${nexus.total} listed servers and ${nexus.edges.length} mutual portal edges.`);
+
+// Produce Python-compatible canonical signing bytes or verify offline:
+const canonical = crypto.canonicalJsonCompact(verifiedCard.raw_card);
+console.log("Canonical bytes length:", Buffer.byteLength(canonical, "utf8"));
+```
+
+### Security Rules for Discovery Clients
+
+- Always verify the Hybrid `Ed25519 + ML-DSA-65` signature before showing a server card in a UI or trusting its `api_base_url`.
+- `get_federation_directory()` and `fetch_nexus_directory()` skip tampered, expired, or invalid peer cards when verification is enabled (default).
+- `fetch_nexus_directory()` rejects non-HTTPS relay URLs (except `localhost`, `127.0.0.1`, and `::1`), disables redirects, and never sends your home server `Authorization` header to the Nexus relay.
+
+---
+
+## 16. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |

@@ -7,8 +7,9 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -25,6 +26,8 @@ from campfire_sdk.models import (
     CommandSpec,
     DecryptedMessage,
     DeviceKey,
+    DirectoryCardEntry,
+    DirectoryResponse,
     DmParticipant,
     DmThread,
     Embed,
@@ -36,9 +39,13 @@ from campfire_sdk.models import (
     GuestExchangeResponse,
     GuestPassportResponse,
     MessageEnvelope,
+    NexusDirectoryResponse,
+    NexusEdge,
+    ServerCard,
     ServerInfo,
     ToyEvent,
     UserPublic,
+    VerifiedServerCard,
     WellKnownServerInfo,
     build_embed_envelope,
     build_text_envelope,
@@ -283,6 +290,44 @@ def _validate_well_known_info(
         server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
         federation_enabled=federation_enabled,
     )
+
+
+def _validate_nexus_relay_url(relay_url: str) -> str:
+    """Validate a Nexus relay base URL: require https:// except on loopback hosts."""
+    cleaned = relay_url.strip().rstrip("/")
+    if not cleaned:
+        raise CampfireClientError("Nexus relay_url must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        raise CampfireClientError("Nexus relay_url must not contain whitespace or control chars")
+    if "#" in cleaned:
+        raise CampfireClientError("Nexus relay_url must not contain fragments")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise CampfireClientError(f"Invalid Nexus relay_url: {relay_url!r}") from exc
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise CampfireClientError("Nexus relay_url must not contain userinfo credentials")
+    scheme = parsed.scheme.lower()
+    host = _normalize_hostname(parsed.hostname)
+    if not host:
+        raise CampfireClientError(f"Nexus relay_url missing hostname: {relay_url!r}")
+    if scheme == "http":
+        if host not in _LOOPBACK_HOSTS:
+            raise CampfireClientError(
+                f"Insecure Nexus relay_url scheme {scheme!r} for host {host!r}; "
+                "https:// is required outside localhost/loopback"
+            )
+    elif scheme != "https":
+        raise CampfireClientError(
+            f"Unsupported Nexus relay_url scheme {scheme!r}; https:// is required"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise CampfireClientError("Nexus relay_url contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise CampfireClientError("Nexus relay_url contains an invalid port")
+    return cleaned
 
 
 def _http_to_ws_url(base_url: str) -> str:
@@ -702,6 +747,7 @@ class CampfireClient:
                 occupant_count=int(r.get("occupant_count", 0)),
                 scene_id=r.get("scene_id"),
                 theme_tag=r.get("theme_tag"),
+                is_listed=bool(r.get("is_listed", False)),
             )
             for r in rows
         ]
@@ -1424,6 +1470,225 @@ class CampfireClient:
             channel_id=str(data["channel_id"]),
             left=bool(data["left"]),
             cek_rotation_required=bool(data["cek_rotation_required"]),
+        )
+
+    # ------------------------------------------------------------------
+    # "The Campsite" Discovery Graph & Nexus Directory (Phase 9)
+    # ------------------------------------------------------------------
+
+    async def get_server_card(
+        self,
+        *,
+        expected_domain: str | None = None,
+        expected_fingerprint: str | None = None,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        now: datetime | int | float | None = None,
+    ) -> VerifiedServerCard:
+        """Fetch and PQ-verify ``GET /api/v1/federation/card``."""
+        data = (
+            await self._request("GET", "/api/v1/federation/card", auth=False)
+        ).json()
+        target_domain = (
+            expected_domain
+            if expected_domain is not None
+            else (_normalize_hostname(urlsplit(self.base_url).hostname) or None)
+        )
+        return crypto.verify_server_card_envelope(
+            data,
+            expected_domain=target_domain,
+            expected_fingerprint=expected_fingerprint,
+            allow_loopback_http=allow_loopback_http,
+            allowlist_hosts=tuple(allowlist_hosts),
+            now=now,
+        )
+
+    async def get_federation_directory(
+        self,
+        *,
+        verify: bool = True,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        now: datetime | int | float | None = None,
+    ) -> DirectoryResponse:
+        """Fetch ``GET /api/v1/federation/directory`` (local auth) and verify cards."""
+        data = (await self._request("GET", "/api/v1/federation/directory")).json()
+        base_domain = _normalize_hostname(urlsplit(self.base_url).hostname) or None
+
+        raw_local = data.get("local_card")
+        local_card: VerifiedServerCard | None = None
+        if isinstance(raw_local, dict):
+            if verify:
+                local_card = crypto.verify_server_card_envelope(
+                    raw_local,
+                    expected_domain=base_domain,
+                    allow_loopback_http=allow_loopback_http,
+                    allowlist_hosts=tuple(allowlist_hosts),
+                    now=now,
+                )
+            else:
+                card_obj = ServerCard.from_dict(raw_local["card"])
+                local_card = VerifiedServerCard(
+                    domain=card_obj.domain,
+                    card=card_obj,
+                    signature=str(raw_local["signature"]),
+                    fingerprint_sha384=card_obj.server_sig_fingerprint_sha384,
+                    issued_at=crypto._card_parse_utc_iso(
+                        card_obj.issued_at, field_name="issued_at"
+                    ),
+                    expires_at=crypto._card_parse_utc_iso(
+                        card_obj.expires_at, field_name="expires_at"
+                    ),
+                    raw_card=dict(raw_local["card"]),
+                )
+
+        entries: list[DirectoryCardEntry] = []
+        for raw_entry in data.get("cards", ()):
+            if not isinstance(raw_entry, dict):
+                continue
+            hop = raw_entry.get("hop_distance")
+            if isinstance(hop, bool) or not isinstance(hop, int):
+                continue
+            if hop < 1 or hop > crypto.DISCOVERY_MAX_HOP_DISTANCE:
+                continue
+            if verify:
+                try:
+                    verified = crypto.verify_server_card_envelope(
+                        raw_entry,
+                        allow_loopback_http=allow_loopback_http,
+                        allowlist_hosts=tuple(allowlist_hosts),
+                        now=now,
+                    )
+                except crypto.CampfireCryptoError:
+                    continue
+                entries.append(
+                    DirectoryCardEntry(
+                        hop_distance=hop,
+                        card=verified.card,
+                        signature=verified.signature,
+                        verified=verified,
+                    )
+                )
+            else:
+                raw_card = raw_entry.get("card")
+                raw_sig = raw_entry.get("signature")
+                if not isinstance(raw_card, dict) or not isinstance(raw_sig, str):
+                    continue
+                entries.append(
+                    DirectoryCardEntry(
+                        hop_distance=hop,
+                        card=ServerCard.from_dict(raw_card),
+                        signature=raw_sig,
+                        verified=None,
+                    )
+                )
+
+        return DirectoryResponse(local_card=local_card, cards=tuple(entries))
+
+    async def fetch_nexus_directory(
+        self,
+        relay_url: str,
+        *,
+        q: str | None = None,
+        tag: str | None = None,
+        theme: str | None = None,
+        min_open_seats: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        verify_cards: bool = True,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        now: datetime | int | float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> NexusDirectoryResponse:
+        """Query an opt-in Nexus directory relay without sending any home Bearer token."""
+        norm_relay = _validate_nexus_relay_url(relay_url)
+        target_url = f"{norm_relay}/api/v1/nexus/directory"
+
+        params: dict[str, Any] = {
+            "limit": int(limit),
+            "offset": int(offset),
+        }
+        if q is not None and q != "":
+            params["q"] = q
+        if tag is not None and tag != "":
+            params["tag"] = tag
+        if theme is not None and theme != "":
+            params["theme"] = theme
+        if min_open_seats is not None:
+            params["min_open_seats"] = int(min_open_seats)
+
+        # Never forward the home server's Authorization Bearer token to a Nexus relay.
+        if transport is not None:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=self._http.timeout,
+                follow_redirects=False,
+            ) as nexus_http:
+                resp = await nexus_http.get(target_url, params=params, headers={})
+        else:
+            resp = await self._http.get(
+                target_url,
+                params=params,
+                headers={},
+                follow_redirects=False,
+            )
+        resp.raise_for_status()
+        data = resp.json()
+
+        cards: list[VerifiedServerCard] = []
+        for raw_env in data.get("cards", ()):
+            if not isinstance(raw_env, dict):
+                continue
+            if verify_cards:
+                try:
+                    verified = crypto.verify_server_card_envelope(
+                        raw_env,
+                        allow_loopback_http=allow_loopback_http,
+                        allowlist_hosts=tuple(allowlist_hosts),
+                        now=now,
+                    )
+                except crypto.CampfireCryptoError:
+                    continue
+                cards.append(verified)
+            else:
+                raw_card = raw_env.get("card")
+                raw_sig = raw_env.get("signature")
+                if not isinstance(raw_card, dict) or not isinstance(raw_sig, str):
+                    continue
+                card_obj = ServerCard.from_dict(raw_card)
+                cards.append(
+                    VerifiedServerCard(
+                        domain=card_obj.domain,
+                        card=card_obj,
+                        signature=raw_sig,
+                        fingerprint_sha384=card_obj.server_sig_fingerprint_sha384,
+                        issued_at=crypto._card_parse_utc_iso(
+                            card_obj.issued_at, field_name="issued_at"
+                        ),
+                        expires_at=crypto._card_parse_utc_iso(
+                            card_obj.expires_at, field_name="expires_at"
+                        ),
+                        raw_card=dict(raw_card),
+                    )
+                )
+
+        edges = tuple(
+            NexusEdge(source=str(e["source"]), target=str(e["target"]))
+            for e in data.get("edges", ())
+            if isinstance(e, dict) and "source" in e and "target" in e
+        )
+        raw_generated_at = data.get("generated_at", 0)
+        generated_at: int | str = (
+            raw_generated_at
+            if isinstance(raw_generated_at, (int, str)) and not isinstance(raw_generated_at, bool)
+            else str(raw_generated_at)
+        )
+        return NexusDirectoryResponse(
+            cards=tuple(cards),
+            edges=edges,
+            total=int(data.get("total", len(cards))),
+            generated_at=generated_at,
         )
 
     async def accept_friend_request(self, peer_user_id: str) -> dict[str, Any]:

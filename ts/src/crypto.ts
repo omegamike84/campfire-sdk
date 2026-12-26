@@ -97,8 +97,11 @@ export const RECOVERY_RESET_SIG_DOMAIN = Buffer.from("campfire-recovery-reset-v1
 export const RECOVERY_RESET_SIG_DOMAIN_V2 = Buffer.from("campfire-recovery-reset-v2|", "utf8");
 export const CEK_ENVELOPE_AAD_PREFIX = Buffer.from("campfire-cek-env-aad-v1|", "utf8");
 export const CEK_ENVELOPE_SIG_DOMAIN = Buffer.from("campfire-cek-env-sig-v1|", "utf8");
+import type { ServerCard, VerifiedServerCard } from "./models.ts";
+
 export const FED_S2S_SIG_DOMAIN = Buffer.from("campfire-fed-s2s-v1|", "utf8");
 export const GUEST_PASSPORT_SIG_DOMAIN = Buffer.from("campfire-guest-passport-v1|", "utf8");
+export const SERVER_CARD_SIG_DOMAIN = Buffer.from("campfire-server-card-v1|", "utf8");
 export const FEDERATED_DM_NAMESPACE_UUID = "6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f";
 
 export const S2S_MAX_CLOCK_SKEW_SECONDS = 300;
@@ -106,6 +109,17 @@ export const PASSPORT_PREFIX = "cfp1";
 export const PASSPORT_MAX_TTL_SECONDS = 300;
 export const PASSPORT_ALG = "Ed25519+ML-DSA-65";
 export const PASSPORT_TYP = "cf-passport+jwt";
+
+export const SERVER_CARD_SCHEMA_VERSION = 1;
+export const SERVER_CARD_MAX_TTL_SECONDS = 86400;
+export const SERVER_CARD_MAX_CLOCK_SKEW_SECONDS = 300;
+export const SERVER_CARD_MAX_COMMUNITY_NAME_LEN = 120;
+export const SERVER_CARD_MAX_DESCRIPTION_LEN = 500;
+export const SERVER_CARD_MAX_TAGS = 12;
+export const SERVER_CARD_MAX_ROOMS = 32;
+export const SERVER_CARD_MAX_PORTALS = 64;
+export const SERVER_CARD_MAX_PUBLIC_LINK_LEN = 512;
+export const DISCOVERY_MAX_HOP_DISTANCE = 2;
 
 export const S2S_HEADER_ORIGIN = "X-Campfire-Origin-Domain";
 export const S2S_HEADER_TARGET = "X-Campfire-Target-Domain";
@@ -1273,4 +1287,484 @@ export function verifyGuestPassport(
   }
 
   return pldObj as GuestPassportPayload;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase 9 Discovery: Canonical JSON & PQ-Signed Server Card Verification
+// ---------------------------------------------------------------------------
+
+const CARD_DOMAIN_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const CARD_TAG_RE = /^[a-z0-9-]{1,24}$/;
+const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
+const CANONICAL_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const UTC_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|\+00:00)$/;
+const CARD_ALLOWED_ROOM_TYPES = new Set(["text", "video", "campfire"]);
+const CARD_ALLOWED_FED_ACCESS = new Set(["federated_public", "federated_allowlist"]);
+const CARD_REQUIRED_ROOM_KEYS = [
+  "channel_id",
+  "name",
+  "type",
+  "scene_id",
+  "theme_tag",
+  "federation_access",
+  "occupant_count",
+  "max_occupants",
+];
+const CARD_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
+function compareUnicodeCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  if (i < a.length) return 1;
+  if (j < b.length) return -1;
+  return 0;
+}
+
+function encodeCanonicalJsonString(value: string): string {
+  let out = '"';
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x22) {
+      out += '\\"';
+    } else if (code === 0x5c) {
+      out += "\\\\";
+    } else if (code === 0x08) {
+      out += "\\b";
+    } else if (code === 0x0c) {
+      out += "\\f";
+    } else if (code === 0x0a) {
+      out += "\\n";
+    } else if (code === 0x0d) {
+      out += "\\r";
+    } else if (code === 0x09) {
+      out += "\\t";
+    } else if (code < 0x20 || code > 0x7f) {
+      // Lowercase \uXXXX including UTF-16 surrogate pairs for astral chars/emoji.
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += value[i];
+    }
+  }
+  out += '"';
+  return out;
+}
+
+function serializeCanonicalJsonValue(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new CampfireCryptoError("Non-finite numbers are not allowed in canonical JSON");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return encodeCanonicalJsonString(value);
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) =>
+      item === undefined ? "null" : serializeCanonicalJsonValue(item),
+    );
+    return `[${items.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort(compareUnicodeCodePoints);
+    const pairs = keys.map(
+      (k) => `${encodeCanonicalJsonString(k)}:${serializeCanonicalJsonValue(obj[k])}`,
+    );
+    return `{${pairs.join(",")}}`;
+  }
+  throw new CampfireCryptoError(`Unsupported type in canonical JSON: ${typeof value}`);
+}
+
+/**
+ * Serialize a JSON value to canonical compact ASCII JSON with sorted keys.
+ * Matches Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
+ */
+export function canonicalJsonCompact(obj: unknown): string {
+  return serializeCanonicalJsonValue(obj);
+}
+
+function cardHasControlOrWs(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f || /\s/.test(value[i]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cardNormalizeHost(raw: string): string {
+  let cleaned = raw.trim().toLowerCase();
+  if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  return cleaned.replace(/\.+$/, "");
+}
+
+export function parseCardUtcIso(raw: unknown, fieldName: string): Date {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new CampfireCryptoError(`${fieldName} must be a non-empty ISO-8601 UTC string`);
+  }
+  const text = raw.trim();
+  const match = UTC_ISO_RE.exec(text);
+  if (!match) {
+    throw new CampfireCryptoError(
+      `${fieldName} must be UTC ISO-8601 (ending in Z or +00:00)`,
+    );
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracStr = match[7] ?? "";
+  const ms = fracStr ? Math.floor(Number(`0.${fracStr}`) * 1000) : 0;
+
+  const parsed = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day ||
+    parsed.getUTCHours() !== hour ||
+    parsed.getUTCMinutes() !== minute ||
+    parsed.getUTCSeconds() !== second
+  ) {
+    throw new CampfireCryptoError(`${fieldName} is not a valid calendar timestamp`);
+  }
+  return parsed;
+}
+
+function decodeB64Exact(raw: unknown, fieldName: string, exactLen: number): Buffer {
+  if (typeof raw !== "string") {
+    throw new CampfireCryptoError(`${fieldName} must be a non-empty base64 string`);
+  }
+  const cleaned = raw.trim();
+  if (!cleaned || !CANONICAL_B64_RE.test(cleaned)) {
+    throw new CampfireCryptoError(`${fieldName} is not valid base64`);
+  }
+  const decoded = Buffer.from(cleaned, "base64");
+  if (decoded.length !== exactLen) {
+    throw new CampfireCryptoError(`${fieldName} must decode to exactly ${exactLen} bytes`);
+  }
+  return decoded;
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return nodeCrypto.timingSafeEqual(bufA, bufB);
+}
+
+function validateCardTags(tags: unknown): void {
+  if (!Array.isArray(tags)) {
+    throw new CampfireCryptoError("tags must be a list of strings");
+  }
+  if (tags.length > SERVER_CARD_MAX_TAGS) {
+    throw new CampfireCryptoError(`tags may contain at most ${SERVER_CARD_MAX_TAGS} entries`);
+  }
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !CARD_TAG_RE.test(tag)) {
+      throw new CampfireCryptoError(`invalid tag ${String(tag)}; must match ^[a-z0-9-]{1,24}$`);
+    }
+  }
+}
+
+function validateCardPublicLink(rawLink: unknown): void {
+  if (rawLink === null) return;
+  if (typeof rawLink !== "string") {
+    throw new CampfireCryptoError("public_link must be a string or null");
+  }
+  if (!rawLink) return;
+  if (rawLink.length > SERVER_CARD_MAX_PUBLIC_LINK_LEN) {
+    throw new CampfireCryptoError(
+      `public_link exceeds ${SERVER_CARD_MAX_PUBLIC_LINK_LEN} characters`,
+    );
+  }
+  if (cardHasControlOrWs(rawLink)) {
+    throw new CampfireCryptoError("public_link must not contain whitespace or control chars");
+  }
+  if (rawLink.includes("#")) {
+    throw new CampfireCryptoError("public_link must not contain fragments (#)");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawLink);
+  } catch {
+    throw new CampfireCryptoError("public_link is malformed");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new CampfireCryptoError("public_link must use https://");
+  }
+  if (parsed.username || parsed.password || rawLink.split("/")[2]?.includes("@")) {
+    throw new CampfireCryptoError("public_link must not contain userinfo credentials");
+  }
+  if (!parsed.hostname) {
+    throw new CampfireCryptoError("public_link must include a hostname");
+  }
+}
+
+function validateCardListedRooms(rawRooms: unknown): void {
+  if (!Array.isArray(rawRooms)) {
+    throw new CampfireCryptoError("listed_rooms must be a list");
+  }
+  if (rawRooms.length > SERVER_CARD_MAX_ROOMS) {
+    throw new CampfireCryptoError(`listed_rooms exceeds max ${SERVER_CARD_MAX_ROOMS}`);
+  }
+  for (const room of rawRooms) {
+    if (!room || typeof room !== "object" || Array.isArray(room)) {
+      throw new CampfireCryptoError("each listed_rooms entry must be an object");
+    }
+    const r = room as Record<string, unknown>;
+    for (const key of CARD_REQUIRED_ROOM_KEYS) {
+      if (!(key in r)) {
+        throw new CampfireCryptoError("listed_rooms entry is missing required fields");
+      }
+    }
+    if (typeof r.channel_id !== "string" || !r.channel_id) {
+      throw new CampfireCryptoError("listed_rooms.channel_id must be a non-empty string");
+    }
+    if (typeof r.name !== "string" || r.name.length < 1 || r.name.length > 100) {
+      throw new CampfireCryptoError("listed_rooms.name must be 1..100 chars");
+    }
+    if (typeof r.type !== "string" || !CARD_ALLOWED_ROOM_TYPES.has(r.type)) {
+      throw new CampfireCryptoError("listed_rooms.type must be text, video, or campfire");
+    }
+    if (r.scene_id !== null && typeof r.scene_id !== "string") {
+      throw new CampfireCryptoError("listed_rooms.scene_id must be a string or null");
+    }
+    if (r.theme_tag !== null && typeof r.theme_tag !== "string") {
+      throw new CampfireCryptoError("listed_rooms.theme_tag must be a string or null");
+    }
+    if (
+      typeof r.federation_access !== "string" ||
+      !CARD_ALLOWED_FED_ACCESS.has(r.federation_access)
+    ) {
+      throw new CampfireCryptoError(
+        "listed_rooms.federation_access must be federated_public or federated_allowlist",
+      );
+    }
+    if (
+      typeof r.occupant_count !== "number" ||
+      !Number.isInteger(r.occupant_count) ||
+      r.occupant_count < 0
+    ) {
+      throw new CampfireCryptoError("listed_rooms.occupant_count must be a non-negative int");
+    }
+    if (
+      typeof r.max_occupants !== "number" ||
+      !Number.isInteger(r.max_occupants) ||
+      r.max_occupants < 2 ||
+      r.max_occupants > 16
+    ) {
+      throw new CampfireCryptoError("listed_rooms.max_occupants must be in 2..16");
+    }
+  }
+}
+
+function validateCardLinkedPortals(rawPortals: unknown): void {
+  if (!Array.isArray(rawPortals)) {
+    throw new CampfireCryptoError("linked_portals must be a list");
+  }
+  if (rawPortals.length > SERVER_CARD_MAX_PORTALS) {
+    throw new CampfireCryptoError(`linked_portals exceeds max ${SERVER_CARD_MAX_PORTALS}`);
+  }
+  for (const entry of rawPortals) {
+    if (typeof entry !== "string" || entry !== entry.toLowerCase() || !CARD_DOMAIN_RE.test(entry)) {
+      throw new CampfireCryptoError(`invalid linked_portals domain: ${String(entry)}`);
+    }
+  }
+}
+
+export interface VerifyServerCardOptions {
+  expectedDomain?: string;
+  expectedFingerprint?: string;
+  allowLoopbackHttp?: boolean;
+  allowlistHosts?: string[];
+  now?: Date | number;
+}
+
+/**
+ * Strictly verify a PQ-signed Server Card envelope per PROTOCOL.md v0.11.
+ */
+export function verifyServerCardEnvelope(
+  envelope: unknown,
+  options: VerifyServerCardOptions = {},
+): VerifiedServerCard {
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    throw new CampfireCryptoError("Server card envelope must be a JSON object");
+  }
+  const env = envelope as Record<string, unknown>;
+  const card = env.card;
+  const sigB64 = env.signature;
+  if (!card || typeof card !== "object" || Array.isArray(card)) {
+    throw new CampfireCryptoError("Server card envelope missing 'card' object");
+  }
+  if (typeof sigB64 !== "string" || !sigB64.trim()) {
+    throw new CampfireCryptoError("Server card envelope missing 'signature' string");
+  }
+  const cardObj = card as Record<string, unknown>;
+
+  if (cardObj.schema_version !== SERVER_CARD_SCHEMA_VERSION) {
+    throw new CampfireCryptoError("Unsupported server card schema_version");
+  }
+
+  const domain = cardObj.domain;
+  if (typeof domain !== "string" || domain !== domain.toLowerCase() || !CARD_DOMAIN_RE.test(domain)) {
+    throw new CampfireCryptoError("Invalid server card domain");
+  }
+  if (
+    options.expectedDomain !== undefined &&
+    domain !== options.expectedDomain.trim().toLowerCase()
+  ) {
+    throw new CampfireCryptoError(
+      `Server card domain mismatch: got ${domain}, expected ${options.expectedDomain}`,
+    );
+  }
+
+  const apiBaseUrl = cardObj.api_base_url;
+  if (typeof apiBaseUrl !== "string" || !apiBaseUrl.trim()) {
+    throw new CampfireCryptoError("Server card missing api_base_url");
+  }
+  const cleanedApi = apiBaseUrl.trim();
+  if (cardHasControlOrWs(cleanedApi)) {
+    throw new CampfireCryptoError("api_base_url must not contain whitespace or control chars");
+  }
+  if (cleanedApi.includes("#")) {
+    throw new CampfireCryptoError("api_base_url must not contain fragments");
+  }
+  let parsedApi: URL;
+  try {
+    parsedApi = new URL(cleanedApi);
+  } catch {
+    throw new CampfireCryptoError("api_base_url is malformed");
+  }
+  const authority = cleanedApi.split("/")[2] ?? "";
+  if (parsedApi.username || parsedApi.password || authority.includes("@")) {
+    throw new CampfireCryptoError("api_base_url must not contain userinfo credentials");
+  }
+  const baseHost = cardNormalizeHost(parsedApi.hostname);
+  if (!baseHost || baseHost !== domain) {
+    throw new CampfireCryptoError(
+      `api_base_url host ${baseHost} does not match domain ${domain}`,
+    );
+  }
+  const allowSet = new Set(
+    (options.allowlistHosts ?? []).filter((h) => h && h.trim()).map(cardNormalizeHost),
+  );
+  if (parsedApi.protocol === "http:") {
+    const isAllowedLoopback =
+      Boolean(options.allowLoopbackHttp) && CARD_LOOPBACK_HOSTS.has(baseHost);
+    if (!isAllowedLoopback && !allowSet.has(baseHost)) {
+      throw new CampfireCryptoError(
+        `Insecure api_base_url scheme http: for host ${baseHost}; https:// is required`,
+      );
+    }
+  } else if (parsedApi.protocol !== "https:") {
+    throw new CampfireCryptoError(
+      `Unsupported api_base_url scheme ${parsedApi.protocol}; https:// is required`,
+    );
+  }
+
+  const communityName = cardObj.community_name;
+  if (
+    typeof communityName !== "string" ||
+    communityName.length < 1 ||
+    communityName.length > SERVER_CARD_MAX_COMMUNITY_NAME_LEN
+  ) {
+    throw new CampfireCryptoError(
+      `community_name must be 1..${SERVER_CARD_MAX_COMMUNITY_NAME_LEN} chars`,
+    );
+  }
+
+  const description = cardObj.description;
+  if (typeof description !== "string" || description.length > SERVER_CARD_MAX_DESCRIPTION_LEN) {
+    throw new CampfireCryptoError(
+      `description must be 0..${SERVER_CARD_MAX_DESCRIPTION_LEN} chars`,
+    );
+  }
+
+  validateCardTags(cardObj.tags);
+  validateCardPublicLink(cardObj.public_link);
+
+  if (typeof cardObj.require_invite !== "boolean") {
+    throw new CampfireCryptoError("require_invite must be a boolean");
+  }
+
+  validateCardListedRooms(cardObj.listed_rooms);
+  validateCardLinkedPortals(cardObj.linked_portals);
+
+  const pubBytes = decodeB64Exact(
+    cardObj.server_sig_public_key,
+    "server_sig_public_key",
+    HYBRID_SIG_PUB_LEN,
+  );
+  const fpHex = cardObj.server_sig_fingerprint_sha384;
+  if (typeof fpHex !== "string" || !HEX_SHA384_LOWER_RE.test(fpHex)) {
+    throw new CampfireCryptoError(
+      "server_sig_fingerprint_sha384 must be 96 lowercase hex chars",
+    );
+  }
+  const actualFp = sigFingerprintSha384(pubBytes).toString("hex").toLowerCase();
+  if (!constantTimeHexEqual(actualFp, fpHex)) {
+    throw new CampfireCryptoError("server_sig_fingerprint_sha384 does not match public key");
+  }
+  if (
+    options.expectedFingerprint !== undefined &&
+    !constantTimeHexEqual(actualFp, options.expectedFingerprint.trim().toLowerCase())
+  ) {
+    throw new CampfireCryptoError("Server card signing key does not match expected fingerprint");
+  }
+
+  const issuedAt = parseCardUtcIso(cardObj.issued_at, "issued_at");
+  const expiresAt = parseCardUtcIso(cardObj.expires_at, "expires_at");
+  const refNowMs =
+    options.now === undefined
+      ? Date.now()
+      : options.now instanceof Date
+        ? options.now.getTime()
+        : options.now * 1000;
+
+  const ttlSeconds = (expiresAt.getTime() - issuedAt.getTime()) / 1000;
+  if (ttlSeconds <= 0 || ttlSeconds > SERVER_CARD_MAX_TTL_SECONDS) {
+    throw new CampfireCryptoError(
+      `Server card TTL must be in (0, ${SERVER_CARD_MAX_TTL_SECONDS}] seconds`,
+    );
+  }
+  if (issuedAt.getTime() > refNowMs + SERVER_CARD_MAX_CLOCK_SKEW_SECONDS * 1000) {
+    throw new CampfireCryptoError("Server card issued_at is too far in the future");
+  }
+  if (expiresAt.getTime() <= refNowMs) {
+    throw new CampfireCryptoError("Server card has expired");
+  }
+
+  const sigBytes = decodeB64Exact(sigB64, "signature", HYBRID_SIG_LEN);
+  const canonicalBytes = Buffer.from(canonicalJsonCompact(cardObj), "utf8");
+  if (!sigVerify(pubBytes, canonicalBytes, sigBytes, SERVER_CARD_SIG_DOMAIN)) {
+    throw new CampfireCryptoError("Invalid hybrid Ed25519+ML-DSA-65 server card signature");
+  }
+
+  return {
+    domain,
+    card: cardObj as unknown as ServerCard,
+    signature: sigB64.trim(),
+    fingerprint_sha384: actualFp,
+    issued_at: issuedAt,
+    expires_at: expiresAt,
+    raw_card: { ...cardObj },
+  };
 }
