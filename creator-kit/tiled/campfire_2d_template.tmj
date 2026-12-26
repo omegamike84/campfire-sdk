@@ -1,0 +1,254 @@
+{
+  "compressionlevel": -1,
+  "height": 12,
+  "infinite": false,
+  "layers": [
+    {
+      "data": [
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+      ],
+      "height": 12,
+      "id": 1,
+      "name": "Ground",
+      "opacity": 1,
+      "type": "tilelayer",
+      "visible": true,
+      "width": 16,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "data": [
+        3, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 3,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 3
+      ],
+      "height": 12,
+      "id": 2,
+      "name": "Props",
+      "opacity": 1,
+      "type": "tilelayer",
+      "visible": true,
+      "width": 16,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "draworder": "topdown",
+      "id": 3,
+      "name": "Collisions",
+      "objects": [
+        {
+          "height": 32,
+          "id": 1,
+          "name": "Firepit-col",
+          "rotation": 0,
+          "type": "collider",
+          "visible": true,
+          "width": 32,
+          "x": 112,
+          "y": 80
+        },
+        {
+          "height": 16,
+          "id": 2,
+          "name": "ScreenBoard-col",
+          "rotation": 0,
+          "type": "collider",
+          "visible": true,
+          "width": 64,
+          "x": 96,
+          "y": 16
+        }
+      ],
+      "opacity": 1,
+      "type": "objectgroup",
+      "visible": true,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "draworder": "topdown",
+      "id": 4,
+      "name": "Markers",
+      "objects": [
+        {
+          "height": 0,
+          "id": 10,
+          "name": "Spawn_01",
+          "point": true,
+          "properties": [
+            { "name": "rotation_y", "type": "float", "value": 3.1416 }
+          ],
+          "rotation": 0,
+          "type": "spawn",
+          "visible": true,
+          "width": 0,
+          "x": 128,
+          "y": 144
+        },
+        {
+          "height": 0,
+          "id": 11,
+          "name": "Spawn_02",
+          "point": true,
+          "properties": [
+            { "name": "rotation_y", "type": "float", "value": -1.5708 }
+          ],
+          "rotation": 0,
+          "type": "spawn",
+          "visible": true,
+          "width": 0,
+          "x": 176,
+          "y": 96
+        },
+        {
+          "height": 0,
+          "id": 12,
+          "name": "Spawn_03",
+          "point": true,
+          "properties": [
+            { "name": "rotation_y", "type": "float", "value": 0.0 }
+          ],
+          "rotation": 0,
+          "type": "spawn",
+          "visible": true,
+          "width": 0,
+          "x": 128,
+          "y": 56
+        },
+        {
+          "height": 0,
+          "id": 13,
+          "name": "Spawn_04",
+          "point": true,
+          "properties": [
+            { "name": "rotation_y", "type": "float", "value": 1.5708 }
+          ],
+          "rotation": 0,
+          "type": "spawn",
+          "visible": true,
+          "width": 0,
+          "x": 80,
+          "y": 96
+        },
+        {
+          "height": 0,
+          "id": 20,
+          "name": "Seat_log_01",
+          "point": true,
+          "properties": [
+            { "name": "seat_type", "type": "string", "value": "log" },
+            { "name": "rotation_y", "type": "float", "value": 3.1416 }
+          ],
+          "rotation": 0,
+          "type": "seat",
+          "visible": true,
+          "width": 0,
+          "x": 112,
+          "y": 128
+        },
+        {
+          "height": 0,
+          "id": 21,
+          "name": "Seat_log_02",
+          "point": true,
+          "properties": [
+            { "name": "seat_type", "type": "string", "value": "log" },
+            { "name": "rotation_y", "type": "float", "value": 3.1416 }
+          ],
+          "rotation": 0,
+          "type": "seat",
+          "visible": true,
+          "width": 0,
+          "x": 144,
+          "y": 128
+        },
+        {
+          "height": 96,
+          "id": 30,
+          "name": "AudioZone_hearth_01",
+          "rotation": 0,
+          "type": "audio_zone",
+          "visible": true,
+          "width": 96,
+          "x": 80,
+          "y": 48
+        },
+        {
+          "height": 36,
+          "id": 40,
+          "name": "Screen_main",
+          "rotation": 0,
+          "type": "screen",
+          "visible": true,
+          "width": 64,
+          "x": 96,
+          "y": 12
+        },
+        {
+          "height": 0,
+          "id": 50,
+          "name": "Ambient_campfire_01",
+          "point": true,
+          "rotation": 0,
+          "type": "ambient",
+          "visible": true,
+          "width": 0,
+          "x": 128,
+          "y": 96
+        }
+      ],
+      "opacity": 1,
+      "type": "objectgroup",
+      "visible": true,
+      "x": 0,
+      "y": 0
+    }
+  ],
+  "nextlayerid": 5,
+  "nextobjectid": 51,
+  "orientation": "orthogonal",
+  "renderorder": "right-down",
+  "tiledversion": "1.11.0",
+  "tileheight": 16,
+  "tilesets": [
+    {
+      "columns": 4,
+      "firstgid": 1,
+      "image": "tileset_16px.png",
+      "imageheight": 64,
+      "imagewidth": 64,
+      "margin": 0,
+      "name": "campfire_16px",
+      "spacing": 0,
+      "tilecount": 16,
+      "tileheight": 16,
+      "tilewidth": 16
+    }
+  ],
+  "tilewidth": 16,
+  "type": "map",
+  "version": "1.10",
+  "width": 16
+}
