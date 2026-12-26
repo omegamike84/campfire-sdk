@@ -697,7 +697,110 @@ See [creator-kit/README.md](../creator-kit/README.md) for marker names, asset ca
 
 ---
 
-## 13. Troubleshooting
+## 13. Run a Personal BYOK AI Agent
+
+Use the personal BYOK AI agent example to connect your own local or cloud model to a Campfire **text channel**.
+The agent runs as a user-operated `users.is_bot = true` bot with full Hybrid PQ E2EE.
+It does not join voice rooms, 2D/3D Campfire spaces, or Direct Messages.
+
+### Privacy Note
+
+- **Local Ollama:** Prompts stay on your computer when you use `http://localhost:11434`.
+- **Cloud Providers:** When you invoke the agent, the scrubbed prompt leaves end-to-end encryption and goes to your chosen provider (`openai`, `openai_compat`, `anthropic`, or `gemini`) over HTTPS.
+- The Campfire server still stores only encrypted ciphertext.
+
+### Option A: Run with Local Ollama
+
+1. Start Ollama on your computer (`http://localhost:11434`) and pull a model.
+2. Export the required environment variables.
+3. Set `CAMPFIRE_OLLAMA_ALLOW_LOCAL=1` explicitly to permit loopback HTTP.
+4. Start the Python or TypeScript agent.
+
+```bash
+export CAMPFIRE_SERVER_URL="https://camp.example.org"
+export CAMPFIRE_TOKEN="cfb_<your-bot-token>"
+export CAMPFIRE_KEY_FILE="./ai_agent_keys.json"
+export CAMPFIRE_AI_PROVIDER="ollama"
+export CAMPFIRE_AI_MODEL="llama3.2"
+export CAMPFIRE_OLLAMA_ALLOW_LOCAL="1"
+```
+
+Python:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 examples/python/personal_ai_agent.py
+```
+
+TypeScript (Node 24+):
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+node ../examples/ts/personal_ai_agent.ts
+```
+
+### Option B: Run with a Cloud BYOK Provider
+
+Set `CAMPFIRE_AI_PROVIDER`, `CAMPFIRE_AI_MODEL`, and `CAMPFIRE_AI_API_KEY`.
+Keep `CAMPFIRE_OLLAMA_ALLOW_LOCAL` unset.
+Use `CAMPFIRE_AI_ENDPOINT` only for `openai_compat` (must use `https://`).
+
+```bash
+export CAMPFIRE_SERVER_URL="https://camp.example.org"
+export CAMPFIRE_TOKEN="cfb_<your-bot-token>"
+export CAMPFIRE_KEY_FILE="./ai_agent_keys.json"
+export CAMPFIRE_AI_PROVIDER="openai"          # or anthropic, gemini, openai_compat
+export CAMPFIRE_AI_MODEL="gpt-4o-mini"
+export CAMPFIRE_AI_API_KEY="<your-api-key>"
+# For openai_compat only:
+# export CAMPFIRE_AI_ENDPOINT="https://openrouter.ai/api/v1/chat/completions"
+```
+
+Python:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 examples/python/personal_ai_agent.py
+```
+
+TypeScript (Node 24+):
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+node ../examples/ts/personal_ai_agent.ts
+```
+
+### Invoke the Agent
+
+Passive background listening is **OFF** by default.
+In a granted text channel, invoke the agent explicitly:
+
+- `/ask Summarize the last three meeting decisions.`
+- `@agent Explain how AES-256-GCM AAD works.`
+
+Optional environment variables:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `CAMPFIRE_AI_HANDLE` | `agent` | Mention trigger (`@<handle>`) |
+| `CAMPFIRE_AI_COMMAND` | `ask` | Slash command trigger (`/<command>`) |
+| `CAMPFIRE_AI_SOUL_FILE` | unset | Path to optional `SOUL.md` persona file (Gate 3) |
+| `CAMPFIRE_AI_MAX_TOKENS` | `512` | Output token cap (`32` to `2048`) |
+| `CAMPFIRE_AI_COOLDOWN_SECONDS` | `10` | Per-user cooldown between calls |
+| `CAMPFIRE_AI_DAILY_TOKEN_BUDGET` | `25000` | Daily UTC token budget |
+
+### Security Limits
+
+- **Signature Gate:** Messages with invalid or missing Hybrid PQ signatures are dropped before processing.
+- **SSRF Guard:** Cloud endpoints must use `https://`. Private, loopback, link-local (`169.254.169.254`), `.local`, and `.internal` hosts are blocked. Local `http://localhost:11434` requires both `CAMPFIRE_AI_PROVIDER=ollama` and `CAMPFIRE_OLLAMA_ALLOW_LOCAL=1`.
+- **3-Gate Prompt:** Gate 1 locks safety rules and wraps user text in escaped `<untrusted_data>` tags. Gate 2 limits scope to text-channel replies. Gate 3 places optional `SOUL.md` preferences below Gate 1 and Gate 2.
+- **No Code Execution:** The agent returns plain text only and has no shell, file, or tool execution.
+- **Secret Scrubbing:** Common API keys, tokens, JWTs, bearer headers, and private keys are redacted before any provider request.
+- **No Secret Logging:** The agent never writes `CAMPFIRE_TOKEN`, `CAMPFIRE_AI_API_KEY`, raw prompts, or raw replies to logs.
+
+---
+
+## 14. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |
