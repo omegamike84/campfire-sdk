@@ -9,10 +9,12 @@ Supports:
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import secrets
 from dataclasses import dataclass
+from uuid import uuid4
 
 from campfire_sdk import (
     ActionButton,
@@ -24,6 +26,7 @@ from campfire_sdk import (
     CommandOption,
     Embed,
     EmbedField,
+    ToyEvent,
     load_or_generate_bot_keys,
 )
 
@@ -127,7 +130,23 @@ def build_roll_embed(result: DiceResult) -> Embed:
     )
 
 
-def register(bot: CampfireBot) -> None:
+def build_roll_toy_event(result: DiceResult) -> ToyEvent:
+    """Build a canonical ``dice_tray`` ``ToyEvent`` for a completed dice roll."""
+    return ToyEvent(
+        toy_id="dice_tray",
+        action="roll",
+        data={
+            "roll_id": str(uuid4()),
+            "notation": result.spec.canonical,
+            "results": list(result.rolls),
+            "modifier": result.spec.modifier,
+            "total": result.total,
+        },
+        summary_body=f"Rolled {result.spec.canonical} = {result.total}",
+    )
+
+
+def register(bot: CampfireBot, *, emit_tray: bool = False) -> None:
     @bot.command(
         "roll",
         "Roll tabletop dice (NdM[khK][+/-B], e.g. 4d6kh3+2)",
@@ -148,6 +167,8 @@ def register(bot: CampfireBot) -> None:
             await ctx.reply(f"Invalid roll: {exc}", quote=True)
             return
         await ctx.reply(build_roll_embed(result), quote=True)
+        if emit_tray:
+            await ctx.send_toy_event(build_roll_toy_event(result))
 
     @bot.on_interaction("roll_again:")
     async def on_roll_again(ctx: BotContext, interaction: BotInteraction) -> None:
@@ -158,9 +179,19 @@ def register(bot: CampfireBot) -> None:
             await ctx.reply("Invalid roll expression on button.")
             return
         await ctx.reply(build_roll_embed(result))
+        if emit_tray:
+            await ctx.send_toy_event(build_roll_toy_event(result))
 
 
 async def _main() -> None:
+    parser = argparse.ArgumentParser(description="Campfire Tabletop Dice Roller Bot")
+    parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Also emit an E2EE dice_tray toy_event after each roll",
+    )
+    args = parser.parse_args()
+
     server = os.environ["CAMPFIRE_SERVER_URL"]
     token = os.environ["CAMPFIRE_TOKEN"]
     key_file = os.environ.get("CAMPFIRE_KEY_FILE", "./bot_keys.json")
@@ -176,7 +207,7 @@ async def _main() -> None:
         await client.get_me()
         await client.ensure_bot_device_registered(device_id=keys.device_id)
         bot = CampfireBot(client)
-        register(bot)
+        register(bot, emit_tray=args.tray)
         await bot.run()
 
 

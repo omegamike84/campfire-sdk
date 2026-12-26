@@ -13,13 +13,21 @@ import {
   TofuPinStore,
   buildCommandEnvelope,
   buildEmbedEnvelope,
+  buildToyEventEnvelope,
   crypto,
   encodeEnvelope,
   loadOrGenerateBotKeys,
   parseMessageEnvelope,
+  validateToyEvent,
   validateWsUrl,
+  type ToyEvent,
 } from "../src/index.ts";
-import { parseDiceExpression, register as registerDice, rollDice } from "../../examples/ts/dice_roller_bot.ts";
+import {
+  buildRollToyEvent,
+  parseDiceExpression,
+  register as registerDice,
+  rollDice,
+} from "../../examples/ts/dice_roller_bot.ts";
 import {
   ReminderStore,
   parseDurationSeconds,
@@ -424,4 +432,322 @@ test("loadOrGenerateBotKeys writes 0600 file and fetchAndUnwrapEnvelopes refuses
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("ToyEvent validation bounds, roundtrip, and flat v0.8 fallback", () => {
+  const res = rollDice("2d6+3");
+  const ev = buildRollToyEvent(res);
+  assert.equal(ev.toy_id, "dice_tray");
+  assert.equal(ev.action, "roll");
+  assert.equal(ev.data.notation, "2d6+3");
+  assert.equal(ev.data.total, res.total);
+
+  const env = buildToyEventEnvelope(ev);
+  const encoded = encodeEnvelope(env);
+  const wire = JSON.parse(encoded.toString("utf8"));
+  assert.deepEqual(wire, {
+    v: 1,
+    kind: "toy_event",
+    body: ev.summary_body,
+    toy: {
+      toy_id: "dice_tray",
+      action: "roll",
+      data: ev.data,
+    },
+  });
+  const parsed = parseMessageEnvelope(encoded);
+  assert.equal(parsed.kind, "toy_event");
+  assert.equal(parsed.body, ev.summary_body);
+  assert.deepEqual(parsed.toy, ev);
+
+  // Flat PROTOCOL.md v0.8 payload fallback parsing
+  const flat = parseMessageEnvelope(
+    Buffer.from(
+      JSON.stringify({
+        v: 1,
+        kind: "toy_event",
+        toy: "timer",
+        action: "start",
+        timer_id: randomUUID(),
+        duration_ms: 300000,
+        remaining_ms: 300000,
+      }),
+    ),
+  );
+  assert.equal(flat.toy?.toy_id, "timer");
+  assert.equal(flat.toy?.action, "start");
+  assert.equal(flat.toy?.data.duration_ms, 300000);
+
+  // Bounds checks
+  assert.throws(() => validateToyEvent({ toy_id: "bogus" as any, action: "start", data: {} }), /toy_id/);
+  assert.throws(() => validateToyEvent({ toy_id: "timer", action: "explode", data: {} }), /action/);
+  assert.throws(
+    () =>
+      validateToyEvent({
+        toy_id: "dice_tray",
+        action: "roll",
+        data: {},
+        summary_body: "x".repeat(513),
+      }),
+    /summary_body/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({
+        toy_id: "dice_tray",
+        action: "roll",
+        data: { a: { b: { c: { d: { e: 1 } } } } },
+      }),
+    /depth/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "dice_tray", action: "roll", data: { blob: "a".repeat(8200) } }),
+    /bytes/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { color: "red" } }),
+    /color/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { width: 99 } }),
+    /width/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { points: [[Number.NaN, 0]] } }),
+    /finite/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "timer", action: "start", data: { duration_ms: 86_400_001 } }),
+    /duration_ms/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "turn_tracker", action: "start", data: { round: 0 } }),
+    /round/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({ toy_id: "dice_tray", action: "roll", data: { results: Array(101).fill(1) } }),
+    /results/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "dice_tray", action: "roll", data: { modifier: 10_001 } }),
+    /modifier/,
+  );
+});
+
+test("CampfireBot onToyEvent signature gate and Group DM client helpers", async () => {
+  const botSig = crypto.sigKeygen();
+  const botKem = crypto.kemKeygen();
+  const aliceSig = crypto.sigKeygen();
+  const aliceKem = crypto.kemKeygen();
+  const evilSig = crypto.sigKeygen();
+  const channelId = randomUUID();
+  const botUserId = randomUUID();
+  const aliceId = randomUUID();
+  const aliceDev = randomUUID();
+  const dmId = randomUUID();
+  const u2 = randomUUID();
+  const u3 = randomUUID();
+  const u4 = randomUUID();
+  const aliceSelfSig = crypto.signDeviceSelfSig(
+    aliceSig.privateKey,
+    aliceDev,
+    aliceSig.publicKey,
+    aliceKem.publicKey,
+  );
+  const aliceFp = crypto.sigFingerprintSha384(aliceSig.publicKey).toString("hex");
+  const cek = randomBytes(32);
+  const sent: any[] = [];
+  const dmCalls: string[] = [];
+
+  const mockDm = (memberIds: string[], nameCt: string | null = null) => ({
+    dm_id: dmId,
+    channel_id: dmId,
+    is_group: true,
+    owner_id: aliceId,
+    name_ciphertext_b64: nameCt,
+    name_nonce_b64: nameCt ? "AQIDBAUGBwgJCgsM" : null,
+    peer: null,
+    participants: memberIds.map((id, i) => ({
+      id,
+      username: `u${i}`,
+      handle: `@u${i}@camp.local`,
+      display_name: `User ${i}`,
+    })),
+    current_key_epoch: 1,
+    unread_count: 0,
+    muted: false,
+  });
+
+  const client = new CampfireClient("https://campfire.test", {
+    botToken: "cfb_toy_ts",
+    userId: botUserId,
+    sigKeypair: botSig,
+    kemKeypair: botKem,
+    fetchImpl: async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (method === "GET" && url.pathname === `/api/v1/channels/${channelId}/keys`) {
+        return new Response(
+          JSON.stringify([
+            {
+              user_id: aliceId,
+              username: "alice",
+              device_id: aliceDev,
+              ik_sig_pub: crypto.b64Encode(aliceSig.publicKey),
+              dk_kem_pub: crypto.b64Encode(aliceKem.publicKey),
+              device_self_sig: crypto.b64Encode(aliceSelfSig),
+              fingerprint_sha384: aliceFp,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url.pathname === `/api/v1/channels/${channelId}/messages`) {
+        sent.push(body);
+        return new Response(JSON.stringify(body), { status: 201 });
+      }
+      if (method === "POST" && url.pathname === "/api/v1/dms/group") {
+        dmCalls.push("CREATE");
+        return new Response(JSON.stringify(mockDm([aliceId, ...body.member_user_ids], body.name_ciphertext_b64 ?? null)), { status: 201 });
+      }
+      if (method === "POST" && url.pathname === `/api/v1/dms/${dmId}/members`) {
+        dmCalls.push("ADD");
+        return new Response(JSON.stringify(mockDm([aliceId, u2, u3, body.user_id])), { status: 200 });
+      }
+      if (method === "PATCH" && url.pathname === `/api/v1/dms/${dmId}`) {
+        dmCalls.push("PATCH");
+        return new Response(JSON.stringify(mockDm([aliceId, u2, u3], body.name_ciphertext_b64 ?? null)), { status: 200 });
+      }
+      if (method === "DELETE" && url.pathname === `/api/v1/dms/${dmId}/members/${u4}`) {
+        dmCalls.push("DELETE");
+        return new Response(null, { status: 204 });
+      }
+      return new Response("nf", { status: 404 });
+    },
+  });
+  client.setChannelCek(channelId, 1, cek);
+  const bot = new CampfireBot(client);
+  registerDice(bot, { emitTray: true });
+  const received: ToyEvent[] = [];
+  bot.onToyEvent("dice_tray", (_ctx, _msg, ev) => {
+    received.push(ev);
+  });
+
+  const goodEv: ToyEvent = {
+    toy_id: "dice_tray",
+    action: "roll",
+    data: { notation: "1d20", results: [18], modifier: 0, total: 18 },
+    summary_body: "Rolled 1d20 = 18",
+  };
+  const goodId = randomUUID();
+  const goodEnc = crypto.encryptMessage({
+    cek,
+    channelId,
+    objUuid: goodId,
+    authorId: aliceId,
+    epoch: 1,
+    plaintext: encodeEnvelope(buildToyEventEnvelope(goodEv)),
+  });
+  const goodSig = crypto.signMessage(aliceSig.privateKey, goodEnc.aad, goodEnc.nonce, goodEnc.ciphertext);
+  await bot.handleEvent({
+    type: "message_created",
+    payload: {
+      id: goodId,
+      channel_id: channelId,
+      author_id: aliceId,
+      sender_device_id: aliceDev,
+      epoch: 1,
+      nonce: crypto.b64Encode(goodEnc.nonce),
+      ciphertext: crypto.b64Encode(goodEnc.ciphertext),
+      sender_sig: crypto.b64Encode(goodSig),
+    },
+  });
+  assert.equal(received.length, 1);
+  assert.equal(received[0].data.total, 18);
+
+  // Forged signature MUST be dropped
+  const badId = randomUUID();
+  const badEnc = crypto.encryptMessage({
+    cek,
+    channelId,
+    objUuid: badId,
+    authorId: aliceId,
+    epoch: 1,
+    plaintext: encodeEnvelope(buildToyEventEnvelope(goodEv)),
+  });
+  const badSig = crypto.signMessage(evilSig.privateKey, badEnc.aad, badEnc.nonce, badEnc.ciphertext);
+  await bot.handleEvent({
+    type: "message_created",
+    payload: {
+      id: badId,
+      channel_id: channelId,
+      author_id: aliceId,
+      sender_device_id: aliceDev,
+      epoch: 1,
+      nonce: crypto.b64Encode(badEnc.nonce),
+      ciphertext: crypto.b64Encode(badEnc.ciphertext),
+      sender_sig: crypto.b64Encode(badSig),
+    },
+  });
+  assert.equal(received.length, 1);
+
+  // /roll with emitTray=true emits embed + toy_event
+  const cmdId = randomUUID();
+  const cmdEnc = crypto.encryptMessage({
+    cek,
+    channelId,
+    objUuid: cmdId,
+    authorId: aliceId,
+    epoch: 1,
+    plaintext: encodeEnvelope(buildCommandEnvelope("roll", "2d6+1")),
+  });
+  const cmdSig = crypto.signMessage(aliceSig.privateKey, cmdEnc.aad, cmdEnc.nonce, cmdEnc.ciphertext);
+  await bot.handleEvent({
+    type: "message_created",
+    payload: {
+      id: cmdId,
+      channel_id: channelId,
+      author_id: aliceId,
+      sender_device_id: aliceDev,
+      epoch: 1,
+      nonce: crypto.b64Encode(cmdEnc.nonce),
+      ciphertext: crypto.b64Encode(cmdEnc.ciphertext),
+      sender_sig: crypto.b64Encode(cmdSig),
+    },
+  });
+  assert.equal(sent.length, 2);
+  const kinds = sent.map((row) =>
+    parseMessageEnvelope(
+      crypto.decryptMessage({
+        cek,
+        channelId,
+        objUuid: row.id,
+        authorId: botUserId,
+        epoch: 1,
+        nonce: crypto.b64Decode(row.nonce),
+        ciphertext: crypto.b64Decode(row.ciphertext),
+        replyToId: row.reply_to_id,
+      }),
+    ).kind,
+  );
+  assert.deepEqual(kinds, ["embed", "toy_event"]);
+
+  // Group DM helpers
+  await assert.rejects(() => client.createGroupDm([u2, u3], { nameCiphertextB64: "AAAA" }), /both/);
+  const created = await client.createGroupDm([u2, u3], {
+    nameCiphertextB64: "Y2lwaGVydGV4dC1ieXRlcy0xMjM0",
+    nameNonceB64: "AQIDBAUGBwgJCgsM",
+  });
+  assert.equal(created.is_group, true);
+  assert.equal(created.participants.length, 3);
+  const added = await client.addGroupDmMember(dmId, u4);
+  assert.equal(added.participants.length, 4);
+  const renamed = await client.updateGroupDmName(dmId, "bmV3LWNpcGhlcnRleHQtMTIzNDU2", "AQIDBAUGBwgJCgsM");
+  assert.equal(renamed.name_ciphertext_b64, "bmV3LWNpcGhlcnRleHQtMTIzNDU2");
+  await client.removeGroupDmMember(dmId, u4);
+  await assert.rejects(() => client.updateGroupDmName(dmId, null, "AQIDBAUGBwgJCgsM"), /both/);
+  assert.deepEqual(dmCalls, ["CREATE", "ADD", "PATCH", "DELETE"]);
 });

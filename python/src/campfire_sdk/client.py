@@ -25,13 +25,16 @@ from campfire_sdk.models import (
     CommandSpec,
     DecryptedMessage,
     DeviceKey,
+    DmParticipant,
     DmThread,
     Embed,
     FriendEntry,
     MessageEnvelope,
     ServerInfo,
+    ToyEvent,
     build_embed_envelope,
     build_text_envelope,
+    build_toy_event_envelope,
     parse_message_envelope,
 )
 
@@ -890,6 +893,27 @@ class CampfireClient:
         )
         return dict(resp.json())
 
+    async def send_toy_event(
+        self,
+        channel_id: str,
+        toy_event: ToyEvent,
+        *,
+        epoch: int | None = None,
+        reply_to_id: str | None = None,
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an E2EE ``kind='toy_event'`` message signed with Hybrid PQ keys."""
+        if not isinstance(toy_event, ToyEvent):
+            raise TypeError("toy_event must be a ToyEvent instance")
+        env = build_toy_event_envelope(toy_event)
+        return await self.send_message(
+            channel_id,
+            env,
+            epoch=epoch,
+            reply_to_id=reply_to_id,
+            message_id=message_id,
+        )
+
     async def edit_message(
         self,
         channel_id: str,
@@ -1031,26 +1055,47 @@ class CampfireClient:
         )
 
     # ------------------------------------------------------------------
-    # DMs, Friends & Avatars (Phase 5.1)
+    # DMs, Friends & Avatars (Phase 5.1 + Phase 6 Group DMs)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_dm_thread(r: Mapping[str, Any]) -> DmThread:
+        peer = r.get("peer") if isinstance(r.get("peer"), Mapping) else None
+        raw_participants = r.get("participants") or []
+        participants = tuple(
+            DmParticipant(
+                id=str(p["id"]),
+                username=str(p["username"]),
+                handle=str(p["handle"]),
+                display_name=str(p["display_name"]),
+                has_avatar=bool(p.get("has_avatar", False)),
+                avatar_sha256=p.get("avatar_sha256"),
+                presence=p.get("presence"),
+            )
+            for p in raw_participants
+            if isinstance(p, Mapping)
+        )
+        return DmThread(
+            dm_id=str(r["dm_id"]),
+            channel_id=str(r["channel_id"]),
+            peer_id=str(peer["id"]) if peer is not None else "",
+            peer_username=str(peer["username"]) if peer is not None else "",
+            peer_handle=str(peer["handle"]) if peer is not None else "",
+            peer_display_name=str(peer["display_name"]) if peer is not None else "",
+            current_key_epoch=int(r.get("current_key_epoch", 1)),
+            unread_count=int(r.get("unread_count", 0)),
+            muted=bool(r.get("muted", False)),
+            last_message_at=r.get("last_message_at"),
+            is_group=bool(r.get("is_group", False)),
+            owner_id=str(r["owner_id"]) if r.get("owner_id") else None,
+            name_ciphertext_b64=r.get("name_ciphertext_b64"),
+            name_nonce_b64=r.get("name_nonce_b64"),
+            participants=participants,
+        )
 
     async def list_dms(self) -> list[DmThread]:
         rows = (await self._request("GET", "/api/v1/dms")).json()
-        return [
-            DmThread(
-                dm_id=str(r["dm_id"]),
-                channel_id=str(r["channel_id"]),
-                peer_id=str(r["peer"]["id"]),
-                peer_username=str(r["peer"]["username"]),
-                peer_handle=str(r["peer"]["handle"]),
-                peer_display_name=str(r["peer"]["display_name"]),
-                current_key_epoch=int(r.get("current_key_epoch", 1)),
-                unread_count=int(r.get("unread_count", 0)),
-                muted=bool(r.get("muted", False)),
-                last_message_at=r.get("last_message_at"),
-            )
-            for r in rows
-        ]
+        return [self._parse_dm_thread(r) for r in rows]
 
     async def create_dm(
         self, *, peer_user_id: str | None = None, peer_handle: str | None = None
@@ -1061,18 +1106,64 @@ class CampfireClient:
         if peer_handle is not None:
             body["peer_handle"] = peer_handle
         r = (await self._request("POST", "/api/v1/dms", json_body=body)).json()
-        return DmThread(
-            dm_id=str(r["dm_id"]),
-            channel_id=str(r["channel_id"]),
-            peer_id=str(r["peer"]["id"]),
-            peer_username=str(r["peer"]["username"]),
-            peer_handle=str(r["peer"]["handle"]),
-            peer_display_name=str(r["peer"]["display_name"]),
-            current_key_epoch=int(r.get("current_key_epoch", 1)),
-            unread_count=int(r.get("unread_count", 0)),
-            muted=bool(r.get("muted", False)),
-            last_message_at=r.get("last_message_at"),
-        )
+        return self._parse_dm_thread(r)
+
+    async def create_group_dm(
+        self,
+        member_user_ids: list[str] | tuple[str, ...],
+        *,
+        name_ciphertext_b64: str | None = None,
+        name_nonce_b64: str | None = None,
+    ) -> DmThread:
+        """Create a zero-plaintext E2EE Group DM (3..16 total local non-bot members)."""
+        if (name_ciphertext_b64 is None) != (name_nonce_b64 is None):
+            raise ValueError(
+                "name_ciphertext_b64 and name_nonce_b64 must both be provided or both omitted"
+            )
+        body: dict[str, Any] = {"member_user_ids": list(member_user_ids)}
+        if name_ciphertext_b64 is not None and name_nonce_b64 is not None:
+            body["name_ciphertext_b64"] = name_ciphertext_b64
+            body["name_nonce_b64"] = name_nonce_b64
+        r = (await self._request("POST", "/api/v1/dms/group", json_body=body)).json()
+        return self._parse_dm_thread(r)
+
+    async def add_group_dm_member(self, dm_id: str, user_id: str) -> DmThread:
+        """Add a member to an E2EE Group DM (owner only, triggers CEK rotation)."""
+        r = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{dm_id}/members",
+                json_body={"user_id": user_id},
+            )
+        ).json()
+        return self._parse_dm_thread(r)
+
+    async def remove_group_dm_member(self, dm_id: str, user_id: str) -> None:
+        """Leave a group DM (self) or kick a member (owner only)."""
+        await self._request("DELETE", f"/api/v1/dms/{dm_id}/members/{user_id}")
+
+    async def update_group_dm_name(
+        self,
+        dm_id: str,
+        name_ciphertext_b64: str | None,
+        name_nonce_b64: str | None,
+    ) -> DmThread:
+        """Update the encrypted group DM name (owner only)."""
+        if (name_ciphertext_b64 is None) != (name_nonce_b64 is None):
+            raise ValueError(
+                "name_ciphertext_b64 and name_nonce_b64 must both be provided or both omitted"
+            )
+        r = (
+            await self._request(
+                "PATCH",
+                f"/api/v1/dms/{dm_id}",
+                json_body={
+                    "name_ciphertext_b64": name_ciphertext_b64,
+                    "name_nonce_b64": name_nonce_b64,
+                },
+            )
+        ).json()
+        return self._parse_dm_thread(r)
 
     async def list_friends(self) -> list[FriendEntry]:
         rows = (await self._request("GET", "/api/v1/friends")).json()

@@ -23,8 +23,10 @@ from campfire_sdk import (
     EmbedField,
     TofuKeyMismatchError,
     TofuPinStore,
+    ToyEvent,
     build_command_envelope,
     build_embed_envelope,
+    build_toy_event_envelope,
     crypto,
     load_or_generate_bot_keys,
     parse_message_envelope,
@@ -555,3 +557,369 @@ def test_cli_verify_vectors_and_command_spec(capsys, monkeypatch, tmp_path: Path
     stderr = capsys.readouterr().err
     assert "--token" in stderr
     assert "--cek-hex" in stderr
+
+
+def test_toy_event_validation_bounds_and_roundtrip() -> None:
+    dice = _load_example("dice_roller_bot.py")
+    res = dice.roll_dice("2d6+3")
+    ev = dice.build_roll_toy_event(res)
+    assert ev.toy_id == "dice_tray"
+    assert ev.action == "roll"
+    assert ev.data["notation"] == "2d6+3"
+    assert ev.data["total"] == res.total
+    assert ev.summary_body == f"Rolled 2d6+3 = {res.total}"
+
+    env = build_toy_event_envelope(ev)
+    wire = json.loads(env.to_bytes())
+    assert wire == {
+        "v": 1,
+        "kind": "toy_event",
+        "body": ev.summary_body,
+        "toy": {
+            "toy_id": "dice_tray",
+            "action": "roll",
+            "data": ev.data,
+        },
+    }
+    parsed = parse_message_envelope(env.to_bytes())
+    assert parsed.kind == "toy_event"
+    assert parsed.body == ev.summary_body
+    assert parsed.toy == ev
+
+    # Flat PROTOCOL.md v0.8 payload fallback parsing
+    flat = parse_message_envelope(
+        json.dumps(
+            {
+                "v": 1,
+                "kind": "toy_event",
+                "toy": "timer",
+                "action": "start",
+                "timer_id": str(uuid4()),
+                "duration_ms": 300000,
+                "remaining_ms": 300000,
+            }
+        ).encode("utf-8")
+    )
+    assert flat.toy is not None
+    assert flat.toy.toy_id == "timer"
+    assert flat.toy.action == "start"
+    assert flat.toy.data["duration_ms"] == 300000
+
+    # Valid turn_tracker & whiteboard events
+    tt = ToyEvent(
+        toy_id="turn_tracker",
+        action="start",
+        data={
+            "tracker_id": str(uuid4()),
+            "order": [{"id": "u1", "label": "Alice", "score": 14}],
+            "active_index": 0,
+            "round": 1,
+        },
+    )
+    assert parse_message_envelope(build_toy_event_envelope(tt).to_bytes()).toy == tt
+
+    wb = ToyEvent(
+        toy_id="whiteboard",
+        action="stroke",
+        data={
+            "board_id": str(uuid4()),
+            "stroke_id": str(uuid4()),
+            "color": "#ff9e3d",
+            "width": 3,
+            "points": [[0.1, 0.2], [0.3, 0.4]],
+        },
+    )
+    assert parse_message_envelope(build_toy_event_envelope(wb).to_bytes()).toy == wb
+
+    # Invalid toy_id / action / bounds
+    with pytest.raises(ValueError, match="toy_id"):
+        ToyEvent(toy_id="unknown_toy", action="start", data={})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="action"):
+        ToyEvent(toy_id="timer", action="explode", data={})
+    with pytest.raises(ValueError, match="summary_body"):
+        ToyEvent(toy_id="dice_tray", action="roll", data={}, summary_body="x" * 513)
+    with pytest.raises(ValueError, match="depth"):
+        ToyEvent(toy_id="dice_tray", action="roll", data={"a": {"b": {"c": {"d": {"e": 1}}}}})
+    with pytest.raises(ValueError, match="bytes"):
+        ToyEvent(toy_id="dice_tray", action="roll", data={"blob": "a" * 8200})
+    with pytest.raises(ValueError, match="finite"):
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"points": [[float("nan"), 0.1]]})
+    with pytest.raises(ValueError, match="color"):
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"color": "red"})
+    with pytest.raises(ValueError, match="width"):
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"width": 64})
+    with pytest.raises(ValueError, match="duration_ms"):
+        ToyEvent(toy_id="timer", action="start", data={"duration_ms": 86_400_001})
+    with pytest.raises(ValueError, match="round"):
+        ToyEvent(toy_id="turn_tracker", action="start", data={"round": 0})
+    with pytest.raises(ValueError, match="results"):
+        ToyEvent(toy_id="dice_tray", action="roll", data={"results": [1] * 101})
+    with pytest.raises(ValueError, match="modifier"):
+        ToyEvent(toy_id="dice_tray", action="roll", data={"modifier": 10_001})
+    with pytest.raises(ValueError, match="integers"):
+        ToyEvent(toy_id="dice_tray", action="roll", data={"results": [True]})
+
+    # Invalid toy payload inside envelope gracefully falls back to plain body
+    bad_parsed = parse_message_envelope(
+        b'{"v":1,"kind":"toy_event","body":"fallback","toy":{"toy_id":"bad","action":"x","data":{}}}'
+    )
+    assert bad_parsed.kind == "toy_event"
+    assert bad_parsed.body == "fallback"
+    assert bad_parsed.toy is None
+
+
+async def test_bot_on_toy_event_signature_gate_and_dice_tray_emit() -> None:
+    dice = _load_example("dice_roller_bot.py")
+    bot_sig = crypto.sig_keygen()
+    bot_kem = crypto.kem_keygen()
+    alice_sig = crypto.sig_keygen()
+    alice_kem = crypto.kem_keygen()
+    evil_sig = crypto.sig_keygen()
+    channel_id = str(uuid4())
+    bot_user_id = str(uuid4())
+    alice_id = str(uuid4())
+    alice_dev = str(uuid4())
+    alice_self_sig = crypto.sign_device_self_sig(
+        alice_sig.private_key, alice_dev, alice_sig.public_key, alice_kem.public_key
+    )
+    alice_fp = crypto.sig_fingerprint_sha384(alice_sig.public_key).hex()
+    cek = os.urandom(32)
+    sent: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/api/v1/channels/{channel_id}/keys":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "user_id": alice_id,
+                        "username": "alice",
+                        "device_id": alice_dev,
+                        "ik_sig_pub": crypto.b64_encode(alice_sig.public_key),
+                        "dk_kem_pub": crypto.b64_encode(alice_kem.public_key),
+                        "device_self_sig": crypto.b64_encode(alice_self_sig),
+                        "fingerprint_sha384": alice_fp,
+                    }
+                ],
+            )
+        if (
+            request.method == "POST"
+            and request.url.path == f"/api/v1/channels/{channel_id}/messages"
+        ):
+            body = json.loads(request.content)
+            sent.append(body)
+            return httpx.Response(201, json=body)
+        return httpx.Response(404)
+
+    async with CampfireClient(
+        "https://campfire.test",
+        bot_token="cfb_toy_test",
+        user_id=bot_user_id,
+        sig_keypair=bot_sig,
+        kem_keypair=bot_kem,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        client.set_channel_cek(channel_id, 1, cek)
+        bot = CampfireBot(client)
+        dice.register(bot, emit_tray=True)
+        received: list[ToyEvent] = []
+
+        @bot.on_toy_event("dice_tray")
+        async def handle_tray(ctx, msg, ev: ToyEvent) -> None:
+            received.append(ev)
+
+        with pytest.raises(ValueError, match="Unknown toy_id"):
+            bot.on_toy_event("invalid_toy")
+
+        # Valid signed dice_tray event -> dispatched
+        good_ev = ToyEvent(
+            toy_id="dice_tray",
+            action="roll",
+            data={"notation": "1d20", "results": [17], "modifier": 0, "total": 17},
+            summary_body="Rolled 1d20 = 17",
+        )
+        good_id = str(uuid4())
+        good_enc = crypto.encrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=good_id,
+            author_id=alice_id,
+            epoch=1,
+            plaintext=build_toy_event_envelope(good_ev).to_bytes(),
+        )
+        good_sig = crypto.sign_message(
+            alice_sig.private_key, good_enc.aad, good_enc.nonce, good_enc.ciphertext
+        )
+        await bot.handle_event(
+            {
+                "type": "message_created",
+                "payload": {
+                    "id": good_id,
+                    "channel_id": channel_id,
+                    "author_id": alice_id,
+                    "sender_device_id": alice_dev,
+                    "epoch": 1,
+                    "nonce": crypto.b64_encode(good_enc.nonce),
+                    "ciphertext": crypto.b64_encode(good_enc.ciphertext),
+                    "sender_sig": crypto.b64_encode(good_sig),
+                },
+            }
+        )
+        assert len(received) == 1
+        assert received[0].data["total"] == 17
+
+        # Forged signature (wrong signing key) -> MUST be dropped!
+        bad_id = str(uuid4())
+        bad_enc = crypto.encrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=bad_id,
+            author_id=alice_id,
+            epoch=1,
+            plaintext=build_toy_event_envelope(good_ev).to_bytes(),
+        )
+        bad_sig = crypto.sign_message(
+            evil_sig.private_key, bad_enc.aad, bad_enc.nonce, bad_enc.ciphertext
+        )
+        await bot.handle_event(
+            {
+                "type": "message_created",
+                "payload": {
+                    "id": bad_id,
+                    "channel_id": channel_id,
+                    "author_id": alice_id,
+                    "sender_device_id": alice_dev,
+                    "epoch": 1,
+                    "nonce": crypto.b64_encode(bad_enc.nonce),
+                    "ciphertext": crypto.b64_encode(bad_enc.ciphertext),
+                    "sender_sig": crypto.b64_encode(bad_sig),
+                },
+            }
+        )
+        assert len(received) == 1
+
+        # /roll with emit_tray=True emits BOTH embed AND dice_tray toy_event
+        cmd_id = str(uuid4())
+        cmd_enc = crypto.encrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=cmd_id,
+            author_id=alice_id,
+            epoch=1,
+            plaintext=build_command_envelope("roll", "2d6+1").to_bytes(),
+        )
+        cmd_sig = crypto.sign_message(
+            alice_sig.private_key, cmd_enc.aad, cmd_enc.nonce, cmd_enc.ciphertext
+        )
+        await bot.handle_event(
+            {
+                "type": "message_created",
+                "payload": {
+                    "id": cmd_id,
+                    "channel_id": channel_id,
+                    "author_id": alice_id,
+                    "sender_device_id": alice_dev,
+                    "epoch": 1,
+                    "nonce": crypto.b64_encode(cmd_enc.nonce),
+                    "ciphertext": crypto.b64_encode(cmd_enc.ciphertext),
+                    "sender_sig": crypto.b64_encode(cmd_sig),
+                },
+            }
+        )
+        assert len(sent) == 2
+        kinds = []
+        for row in sent:
+            plain = crypto.decrypt_message(
+                cek=cek,
+                channel_id=channel_id,
+                obj_uuid=row["id"],
+                author_id=bot_user_id,
+                epoch=1,
+                nonce=crypto.b64_decode(row["nonce"]),
+                ciphertext=crypto.b64_decode(row["ciphertext"]),
+                reply_to_id=row["reply_to_id"],
+            )
+            kinds.append(parse_message_envelope(plain).kind)
+        assert kinds == ["embed", "toy_event"]
+
+
+async def test_group_dm_client_helpers() -> None:
+    dm_id = str(uuid4())
+    u1, u2, u3, u4 = (str(uuid4()) for _ in range(4))
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def _dm_json(owner_id: str, member_ids: list[str], name_ct: str | None = None):
+        return {
+            "dm_id": dm_id,
+            "channel_id": dm_id,
+            "is_group": True,
+            "owner_id": owner_id,
+            "name_ciphertext_b64": name_ct,
+            "name_nonce_b64": "AQIDBAUGBwgJCgsM" if name_ct else None,
+            "peer": None,
+            "participants": [
+                {
+                    "id": uid,
+                    "username": f"u{i}",
+                    "handle": f"@u{i}@camp.local",
+                    "display_name": f"User {i}",
+                }
+                for i, uid in enumerate(member_ids)
+            ],
+            "current_key_epoch": 1,
+            "unread_count": 0,
+            "muted": False,
+        }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.path, body))
+        if request.method == "POST" and request.url.path == "/api/v1/dms/group":
+            return httpx.Response(
+                201,
+                json=_dm_json(
+                    u1, [u1, *body["member_user_ids"]], body.get("name_ciphertext_b64")
+                ),
+            )
+        if request.method == "POST" and request.url.path == f"/api/v1/dms/{dm_id}/members":
+            return httpx.Response(200, json=_dm_json(u1, [u1, u2, u3, body["user_id"]]))
+        if request.method == "DELETE" and request.url.path == f"/api/v1/dms/{dm_id}/members/{u4}":
+            return httpx.Response(204)
+        if request.method == "PATCH" and request.url.path == f"/api/v1/dms/{dm_id}":
+            return httpx.Response(
+                200, json=_dm_json(u1, [u1, u2, u3], body.get("name_ciphertext_b64"))
+            )
+        return httpx.Response(404)
+
+    async with CampfireClient(
+        "https://campfire.test",
+        access_token="jwt_tok",
+        user_id=u1,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(ValueError, match="both be provided"):
+            await client.create_group_dm([u2, u3], name_ciphertext_b64="AAAA")
+        created = await client.create_group_dm(
+            [u2, u3],
+            name_ciphertext_b64="Y2lwaGVydGV4dC1ieXRlcy0xMjM0",
+            name_nonce_b64="AQIDBAUGBwgJCgsM",
+        )
+        assert created.is_group is True
+        assert created.owner_id == u1
+        assert created.peer_id == ""
+        assert len(created.participants) == 3
+
+        added = await client.add_group_dm_member(dm_id, u4)
+        assert len(added.participants) == 4
+
+        renamed = await client.update_group_dm_name(
+            dm_id, "bmV3LWNpcGhlcnRleHQtMTIzNDU2", "AQIDBAUGBwgJCgsM"
+        )
+        assert renamed.name_ciphertext_b64 == "bmV3LWNpcGhlcnRleHQtMTIzNDU2"
+
+        await client.remove_group_dm_member(dm_id, u4)
+
+        with pytest.raises(ValueError, match="both be provided"):
+            await client.update_group_dm_name(dm_id, None, "AQIDBAUGBwgJCgsM")
+
+    assert [c[0] for c in calls] == ["POST", "POST", "PATCH", "DELETE"]

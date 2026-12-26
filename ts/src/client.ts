@@ -17,16 +17,19 @@ import * as crypto from "./crypto.ts";
 import {
   buildEmbedEnvelope,
   buildTextEnvelope,
+  buildToyEventEnvelope,
   encodeEnvelope,
   parseMessageEnvelope,
   type Channel,
   type CommandSpec,
   type DecryptedMessage,
   type DeviceKey,
+  type DmParticipant,
   type DmThread,
   type Embed,
   type MessageEnvelope,
   type ServerInfo,
+  type ToyEvent,
 } from "./models.ts";
 
 const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
@@ -316,20 +319,91 @@ export class CampfireClient {
     return this.request<Channel[]>("GET", "/api/v1/channels");
   }
 
-  async listDms(): Promise<DmThread[]> {
-    const rows = await this.request<any[]>("GET", "/api/v1/dms");
-    return rows.map((r) => ({
+  private parseDmThread(r: any): DmThread {
+    const peer = r.peer && typeof r.peer === "object" ? r.peer : null;
+    const participants: DmParticipant[] = Array.isArray(r.participants)
+      ? r.participants.map((p: any) => ({
+          id: String(p.id),
+          username: String(p.username),
+          handle: String(p.handle),
+          display_name: String(p.display_name),
+          has_avatar: Boolean(p.has_avatar ?? false),
+          avatar_sha256: p.avatar_sha256 ?? null,
+          presence: p.presence ?? null,
+        }))
+      : [];
+    return {
       dm_id: String(r.dm_id),
       channel_id: String(r.channel_id),
-      peer_id: String(r.peer.id),
-      peer_username: String(r.peer.username),
-      peer_handle: String(r.peer.handle),
-      peer_display_name: String(r.peer.display_name),
+      peer_id: peer ? String(peer.id) : "",
+      peer_username: peer ? String(peer.username) : "",
+      peer_handle: peer ? String(peer.handle) : "",
+      peer_display_name: peer ? String(peer.display_name) : "",
       current_key_epoch: Number(r.current_key_epoch ?? 1),
       unread_count: Number(r.unread_count ?? 0),
       muted: Boolean(r.muted ?? false),
       last_message_at: r.last_message_at ?? null,
-    }));
+      is_group: Boolean(r.is_group ?? false),
+      owner_id: r.owner_id ? String(r.owner_id) : null,
+      name_ciphertext_b64: r.name_ciphertext_b64 ?? null,
+      name_nonce_b64: r.name_nonce_b64 ?? null,
+      participants,
+    };
+  }
+
+  async listDms(): Promise<DmThread[]> {
+    const rows = await this.request<any[]>("GET", "/api/v1/dms");
+    return rows.map((r) => this.parseDmThread(r));
+  }
+
+  async createGroupDm(
+    memberUserIds: string[],
+    options: { nameCiphertextB64?: string | null; nameNonceB64?: string | null } = {},
+  ): Promise<DmThread> {
+    const nameCt = options.nameCiphertextB64 ?? null;
+    const nameNonce = options.nameNonceB64 ?? null;
+    if ((nameCt === null) !== (nameNonce === null)) {
+      throw new Error(
+        "nameCiphertextB64 and nameNonceB64 must both be provided or both omitted",
+      );
+    }
+    const body: Record<string, unknown> = { member_user_ids: memberUserIds };
+    if (nameCt !== null && nameNonce !== null) {
+      body.name_ciphertext_b64 = nameCt;
+      body.name_nonce_b64 = nameNonce;
+    }
+    const r = await this.request<any>("POST", "/api/v1/dms/group", { body });
+    return this.parseDmThread(r);
+  }
+
+  async addGroupDmMember(dmId: string, userId: string): Promise<DmThread> {
+    const r = await this.request<any>("POST", `/api/v1/dms/${dmId}/members`, {
+      body: { user_id: userId },
+    });
+    return this.parseDmThread(r);
+  }
+
+  async removeGroupDmMember(dmId: string, userId: string): Promise<void> {
+    await this.request<void>("DELETE", `/api/v1/dms/${dmId}/members/${userId}`);
+  }
+
+  async updateGroupDmName(
+    dmId: string,
+    nameCiphertextB64: string | null,
+    nameNonceB64: string | null,
+  ): Promise<DmThread> {
+    if ((nameCiphertextB64 === null) !== (nameNonceB64 === null)) {
+      throw new Error(
+        "nameCiphertextB64 and nameNonceB64 must both be provided or both omitted",
+      );
+    }
+    const r = await this.request<any>("PATCH", `/api/v1/dms/${dmId}`, {
+      body: {
+        name_ciphertext_b64: nameCiphertextB64,
+        name_nonce_b64: nameNonceB64,
+      },
+    });
+    return this.parseDmThread(r);
   }
 
   async getChannelKeys(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
@@ -601,6 +675,15 @@ export class CampfireClient {
         sender_sig: crypto.b64Encode(sig),
       },
     });
+  }
+
+  async sendToyEvent(
+    channelId: string,
+    toyEvent: ToyEvent,
+    options: { epoch?: number; replyToId?: string | null; messageId?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    const env = buildToyEventEnvelope(toyEvent);
+    return this.sendMessage(channelId, env, options);
   }
 
   async decryptMessagePayload(row: Record<string, any>): Promise<DecryptedMessage> {

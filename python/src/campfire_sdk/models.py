@@ -35,6 +35,58 @@ MAX_ACTION_BUTTONS = 5
 MAX_EMBED_TEXT_LEN = 4096
 MAX_BODY_LEN = 16384
 
+ToyId = Literal["dice_tray", "turn_tracker", "whiteboard", "timer"]
+TOY_IDS: frozenset[str] = frozenset({"dice_tray", "turn_tracker", "whiteboard", "timer"})
+TOY_ACTIONS: dict[str, frozenset[str]] = {
+    "dice_tray": frozenset({"roll", "clear"}),
+    "turn_tracker": frozenset({"start", "advance", "set", "reset"}),
+    "whiteboard": frozenset({"stroke", "erase", "clear"}),
+    "timer": frozenset({"start", "pause", "resume", "reset"}),
+}
+MAX_TOY_ACTION_LEN = 32
+MAX_TOY_DATA_BYTES = 8192
+MAX_TOY_DATA_DEPTH = 4
+MAX_TOY_SUMMARY_LEN = 512
+MAX_TOY_DICE_RESULTS = 100
+MAX_TOY_DICE_MODIFIER = 10_000
+MAX_TOY_TRACKER_ORDER = 64
+MAX_TOY_WHITEBOARD_POINTS = 256
+MAX_TOY_WHITEBOARD_WIDTH = 32
+MAX_TOY_TIMER_MS = 86_400_000
+_TOY_ACTION_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def _json_container_depth(value: Any, _depth: int = 0) -> int:
+    if isinstance(value, dict):
+        next_depth = _depth + 1
+        if next_depth > MAX_TOY_DATA_DEPTH:
+            raise ValueError(f"ToyEvent.data nesting depth exceeds {MAX_TOY_DATA_DEPTH}")
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError("ToyEvent.data keys must be strings")
+            _json_container_depth(v, next_depth)
+        return next_depth
+    if isinstance(value, list):
+        next_depth = _depth + 1
+        if next_depth > MAX_TOY_DATA_DEPTH:
+            raise ValueError(f"ToyEvent.data nesting depth exceeds {MAX_TOY_DATA_DEPTH}")
+        for item in value:
+            _json_container_depth(item, next_depth)
+        return next_depth
+    return _depth
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
 
 def _validate_hex_color(color: str | None) -> str | None:
     if color is None:
@@ -216,6 +268,144 @@ class CommandSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ToyEvent:
+    """Validated E2EE interactive room toy event (PROTOCOL.md v0.8)."""
+
+    toy_id: ToyId
+    action: str
+    data: dict[str, Any] = field(default_factory=dict)
+    summary_body: str = ""
+
+    def __post_init__(self) -> None:
+        if self.toy_id not in TOY_IDS:
+            raise ValueError(
+                f"Invalid ToyEvent.toy_id: {self.toy_id!r}; expected one of {sorted(TOY_IDS)}"
+            )
+        if not _TOY_ACTION_RE.fullmatch(self.action) or len(self.action) > MAX_TOY_ACTION_LEN:
+            raise ValueError(f"Invalid ToyEvent.action: {self.action!r}")
+        allowed_actions = TOY_ACTIONS[self.toy_id]
+        if self.action not in allowed_actions:
+            raise ValueError(
+                f"Invalid action {self.action!r} for toy {self.toy_id!r}; "
+                f"expected one of {sorted(allowed_actions)}"
+            )
+        if not isinstance(self.data, dict):
+            raise ValueError("ToyEvent.data must be a dict")
+        if len(self.summary_body) > MAX_TOY_SUMMARY_LEN:
+            raise ValueError(f"ToyEvent.summary_body must be <= {MAX_TOY_SUMMARY_LEN} chars")
+
+        _json_container_depth(self.data)
+        try:
+            encoded = json.dumps(
+                self.data,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"ToyEvent.data must be valid finite JSON: {exc}") from exc
+        if len(encoded) > MAX_TOY_DATA_BYTES:
+            raise ValueError(f"ToyEvent.data exceeds {MAX_TOY_DATA_BYTES} bytes")
+
+        self._validate_toy_fields()
+
+    def _validate_toy_fields(self) -> None:
+        d = self.data
+        if self.toy_id == "dice_tray":
+            if "results" in d:
+                results = d["results"]
+                if not isinstance(results, list) or len(results) > MAX_TOY_DICE_RESULTS:
+                    raise ValueError(
+                        f"dice_tray.results must be a list of <= {MAX_TOY_DICE_RESULTS} ints"
+                    )
+                if not all(_is_strict_int(r) for r in results):
+                    raise ValueError("dice_tray.results entries must be integers")
+            if "modifier" in d:
+                mod = d["modifier"]
+                if not _is_strict_int(mod) or not (
+                    -MAX_TOY_DICE_MODIFIER <= mod <= MAX_TOY_DICE_MODIFIER
+                ):
+                    raise ValueError(
+                        f"dice_tray.modifier must be an int in "
+                        f"-{MAX_TOY_DICE_MODIFIER}..{MAX_TOY_DICE_MODIFIER}"
+                    )
+            if "total" in d and not _is_strict_int(d["total"]):
+                raise ValueError("dice_tray.total must be an integer")
+        elif self.toy_id == "turn_tracker":
+            if "order" in d:
+                order = d["order"]
+                if not isinstance(order, list) or len(order) > MAX_TOY_TRACKER_ORDER:
+                    raise ValueError(
+                        f"turn_tracker.order must be a list of <= {MAX_TOY_TRACKER_ORDER} entries"
+                    )
+                if not all(isinstance(item, dict) for item in order):
+                    raise ValueError("turn_tracker.order entries must be objects")
+            if "active_index" in d and (
+                not _is_strict_int(d["active_index"]) or d["active_index"] < 0
+            ):
+                raise ValueError("turn_tracker.active_index must be a non-negative integer")
+            if "round" in d and (not _is_strict_int(d["round"]) or d["round"] < 1):
+                raise ValueError("turn_tracker.round must be an integer >= 1")
+        elif self.toy_id == "whiteboard":
+            if "color" in d and (
+                not isinstance(d["color"], str) or not _HEX_COLOR_RE.fullmatch(d["color"])
+            ):
+                raise ValueError(f"whiteboard.color must be #RRGGBB hex, got {d['color']!r}")
+            if "width" in d:
+                w = d["width"]
+                if not _is_finite_number(w) or not (1 <= float(w) <= MAX_TOY_WHITEBOARD_WIDTH):
+                    raise ValueError(f"whiteboard.width must be 1..{MAX_TOY_WHITEBOARD_WIDTH}")
+            if "points" in d:
+                pts = d["points"]
+                if not isinstance(pts, list) or len(pts) > MAX_TOY_WHITEBOARD_POINTS:
+                    raise ValueError(
+                        f"whiteboard.points must be a list of <= {MAX_TOY_WHITEBOARD_POINTS} points"
+                    )
+                for pt in pts:
+                    if (
+                        not isinstance(pt, list)
+                        or len(pt) != 2
+                        or not _is_finite_number(pt[0])
+                        or not _is_finite_number(pt[1])
+                    ):
+                        raise ValueError(
+                            "whiteboard.points entries must be [x, y] finite number pairs"
+                        )
+        elif self.toy_id == "timer":
+            if "duration_ms" in d:
+                dur = d["duration_ms"]
+                if not _is_strict_int(dur) or not (0 <= dur <= MAX_TOY_TIMER_MS):
+                    raise ValueError(f"timer.duration_ms must be an int in 0..{MAX_TOY_TIMER_MS}")
+            if "remaining_ms" in d:
+                rem = d["remaining_ms"]
+                if not _is_strict_int(rem) or not (0 <= rem <= MAX_TOY_TIMER_MS):
+                    raise ValueError(f"timer.remaining_ms must be an int in 0..{MAX_TOY_TIMER_MS}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "toy_id": self.toy_id,
+            "action": self.action,
+            "data": dict(self.data),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], *, summary_body: str = "") -> ToyEvent:
+        toy_id = raw.get("toy_id")
+        action = raw.get("action")
+        data = raw.get("data", {})
+        if not isinstance(toy_id, str) or not isinstance(action, str):
+            raise ValueError("ToyEvent requires string 'toy_id' and 'action'")
+        if not isinstance(data, dict):
+            raise ValueError("ToyEvent.data must be a dict")
+        return cls(
+            toy_id=toy_id,  # type: ignore[arg-type]
+            action=action,
+            data=dict(data),
+            summary_body=summary_body,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MessageEnvelope:
     """Versioned client-side JSON envelope decrypted from message ciphertext."""
 
@@ -227,6 +417,7 @@ class MessageEnvelope:
     command: str | None = None
     args: dict[str, Any] | str = field(default_factory=dict)
     interaction: dict[str, Any] | None = None
+    toy: ToyEvent | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     def to_bytes(self) -> bytes:
@@ -243,6 +434,8 @@ class MessageEnvelope:
             obj["args"] = self.args
         if self.interaction is not None:
             obj["interaction"] = self.interaction
+        if self.toy is not None:
+            obj["toy"] = self.toy.to_dict()
         return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
@@ -297,6 +490,16 @@ def build_interactive_envelope(
     )
 
 
+def build_toy_event_envelope(toy_event: ToyEvent) -> MessageEnvelope:
+    """Build an E2EE ``kind='toy_event'`` envelope for a validated ``ToyEvent``."""
+    return MessageEnvelope(
+        v=1,
+        kind="toy_event",
+        body=toy_event.summary_body,
+        toy=toy_event,
+    )
+
+
 def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
     """Parse a decrypted message JSON envelope with plain-``body`` fallback."""
     text = plaintext.decode("utf-8", errors="replace")
@@ -331,6 +534,29 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
     args: dict[str, Any] | str = raw_args if isinstance(raw_args, (str, dict)) else {}
     raw_interaction = data.get("interaction")
     interaction = raw_interaction if isinstance(raw_interaction, dict) else None
+    toy: ToyEvent | None = None
+    if kind == "toy_event":
+        raw_toy = data.get("toy")
+        if isinstance(raw_toy, dict):
+            try:
+                toy = ToyEvent.from_dict(raw_toy, summary_body=body)
+            except (KeyError, ValueError, TypeError):
+                toy = None
+        elif isinstance(raw_toy, str) and raw_toy in TOY_IDS:
+            default_action = "roll" if raw_toy == "dice_tray" else ""
+            raw_action = str(data.get("action") or default_action)
+            toy_data = {
+                k: v for k, v in data.items() if k not in {"v", "kind", "body", "toy", "action"}
+            }
+            try:
+                toy = ToyEvent(
+                    toy_id=raw_toy,  # type: ignore[arg-type]
+                    action=raw_action,
+                    data=toy_data,
+                    summary_body=body,
+                )
+            except (KeyError, ValueError, TypeError):
+                toy = None
     return MessageEnvelope(
         v=v,
         kind=kind,
@@ -340,6 +566,7 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
         command=command,
         args=args,
         interaction=interaction,
+        toy=toy,
         raw=data,
     )
 
@@ -411,6 +638,17 @@ class DecryptedMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class DmParticipant:
+    id: str
+    username: str
+    handle: str
+    display_name: str
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
+    presence: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class DmThread:
     dm_id: str
     channel_id: str
@@ -422,6 +660,11 @@ class DmThread:
     unread_count: int = 0
     muted: bool = False
     last_message_at: str | None = None
+    is_group: bool = False
+    owner_id: str | None = None
+    name_ciphertext_b64: str | None = None
+    name_nonce_b64: str | None = None
+    participants: tuple[DmParticipant, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

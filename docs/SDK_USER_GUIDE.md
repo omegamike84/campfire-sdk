@@ -549,7 +549,155 @@ curl -sS -X DELETE "$CAMPFIRE_SERVER_URL/api/v1/admin/bots/$BOT_ID" \
 
 ---
 
-## 11. Troubleshooting
+## 11. Room Toys (`toy_event`)
+
+Room Toys send interactive state as encrypted `toy_event` messages.
+The server never parses or stores plaintext toy data.
+
+Supported `toy_id` values and actions:
+
+| `toy_id` | Allowed `action` values |
+| :--- | :--- |
+| `dice_tray` | `roll`, `clear` |
+| `turn_tracker` | `start`, `advance`, `set`, `reset` |
+| `whiteboard` | `stroke`, `erase`, `clear` |
+| `timer` | `start`, `pause`, `resume`, `reset` |
+
+Validation limits enforced by both SDKs:
+
+- Maximum `action` length: `32` characters (`[a-z0-9_-]`)
+- Maximum `summary_body` length: `512` characters
+- Maximum JSON `data` size: `8192` bytes
+- Maximum JSON `data` nesting depth: `4`
+
+### Send and Receive a `toy_event` in Python
+
+1. Import `ToyEvent` from `campfire_sdk`.
+2. Build a validated `ToyEvent` object.
+3. Call `client.send_toy_event` or `ctx.send_toy_event`.
+4. Register `@bot.on_toy_event` to handle verified incoming events.
+
+```python
+from campfire_sdk import BotContext, CampfireBot, DecryptedMessage, ToyEvent
+
+event = ToyEvent(
+    toy_id="dice_tray",
+    action="roll",
+    data={
+        "roll_id": "01950000-0000-7000-8000-000000000010",
+        "notation": "2d6+3",
+        "results": [4, 6],
+        "modifier": 3,
+        "total": 13,
+    },
+    summary_body="Rolled 2d6+3 = 13",
+)
+
+await client.send_toy_event(channel_id, event)
+
+
+def register(bot: CampfireBot) -> None:
+    @bot.on_toy_event("dice_tray")
+    async def on_dice_tray(ctx: BotContext, msg: DecryptedMessage, ev: ToyEvent) -> None:
+        await ctx.reply(f"Received {ev.toy_id}:{ev.action} ({ev.summary_body})")
+```
+
+The bot drops any `toy_event` whose Hybrid PQ signature fails verification.
+
+Run the Dice Roller bot with `--tray` to emit `dice_tray` events:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 examples/python/dice_roller_bot.py --tray
+```
+
+### Send and Receive a `toy_event` in TypeScript
+
+```ts
+import { type ToyEvent } from "./src/index.ts";
+
+const event: ToyEvent = {
+  toy_id: "timer",
+  action: "start",
+  data: {
+    timer_id: "01950000-0000-7000-8000-000000000020",
+    duration_ms: 300000,
+    remaining_ms: 300000,
+    ends_at: null,
+  },
+  summary_body: "Timer started (5m)",
+};
+
+await client.sendToyEvent(channelId, event);
+
+bot.onToyEvent("timer", async (ctx, _msg, ev) => {
+  await ctx.reply(`Timer ${ev.action}: ${ev.summary_body ?? ""}`);
+});
+```
+
+Run the TypeScript Dice Roller bot with `--tray`:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+node ../examples/ts/dice_roller_bot.ts --tray
+```
+
+---
+
+## 12. Creator Kit (`cfroom_cli.py`)
+
+Use the Creator Kit to pack, validate, inspect, and hash `.cfroom` room bundles.
+Both CLI scripts use Python 3.12+ standard library only.
+
+### Pack and Verify a 3D or 2D Room Bundle
+
+1. Prepare a folder with `manifest.json` and room assets.
+2. Run `pack` to build a validated `.cfroom` archive.
+3. Run `validate` to confirm archive integrity and safety limits.
+4. Run `inspect` to review manifest metadata, file list, and VRAM use.
+5. Run `sha384` to get the digest for `scene_sha384` pinning.
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+
+# Pack a directory into a validated .cfroom bundle
+python3 creator-kit/cfroom_cli.py pack ./my_room_export ./my_room.cfroom
+
+# Validate an existing .cfroom bundle (exit 0 = valid)
+python3 creator-kit/cfroom_cli.py validate ./my_room.cfroom
+
+# Inspect bundle contents, metrics, and SHA-384
+python3 creator-kit/cfroom_cli.py inspect ./my_room.cfroom
+
+# Print the lowercase SHA-384 digest
+python3 creator-kit/cfroom_cli.py sha384 ./my_room.cfroom
+```
+
+Add `--json` to `pack`, `validate`, or `inspect` for machine-readable output.
+
+### Export a 2D Tiled Room (`export_cfroom_2d.py`)
+
+1. Copy a starter template from `creator-kit/tiled/`.
+2. Save all tilesets inside the `.tmj` file (do not use external `.tsx` files).
+3. Run `export_cfroom_2d.py` to build and validate the `.cfroom` bundle.
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+
+python3 creator-kit/tiled/export_cfroom_2d.py \
+  ./my_map.tmj \
+  ./my_2d_room.cfroom \
+  --scene-id my_2d_room \
+  --display-name "My Cozy Clearing" \
+  --theme-tag fantasy \
+  --manifest-out ./my_2d_room.manifest.json
+```
+
+See [creator-kit/README.md](../creator-kit/README.md) for marker names, asset caps, and licensing rules.
+
+---
+
+## 13. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |

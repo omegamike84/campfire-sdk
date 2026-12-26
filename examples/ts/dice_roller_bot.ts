@@ -6,12 +6,13 @@
  * - Replies with an E2EE Embed + "Roll Again" button
  */
 
-import { randomInt } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import {
   CampfireBot,
   CampfireClient,
   loadOrGenerateBotKeys,
   type Embed,
+  type ToyEvent,
 } from "../../ts/src/index.ts";
 
 export const MAX_DICE = 100;
@@ -100,7 +101,23 @@ export function buildRollEmbed(result: DiceResult): Embed {
   };
 }
 
-export function register(bot: CampfireBot): void {
+export function buildRollToyEvent(result: DiceResult): ToyEvent {
+  return {
+    toy_id: "dice_tray",
+    action: "roll",
+    data: {
+      roll_id: randomUUID(),
+      notation: result.spec.canonical,
+      results: [...result.rolls],
+      modifier: result.spec.modifier,
+      total: result.total,
+    },
+    summary_body: `Rolled ${result.spec.canonical} = ${result.total}`,
+  };
+}
+
+export function register(bot: CampfireBot, options: { emitTray?: boolean } = {}): void {
+  const emitTray = Boolean(options.emitTray);
   bot.command(
     {
       name: "roll",
@@ -117,7 +134,11 @@ export function register(bot: CampfireBot): void {
     async (ctx, inv) => {
       const expr = String(inv.args.expression ?? (inv.raw_args || "1d20"));
       try {
-        await ctx.reply(buildRollEmbed(rollDice(expr)), true);
+        const result = rollDice(expr);
+        await ctx.reply(buildRollEmbed(result), true);
+        if (emitTray) {
+          await ctx.sendToyEvent(buildRollToyEvent(result));
+        }
       } catch (err) {
         await ctx.reply(`Invalid roll: ${(err as Error).message}`, true);
       }
@@ -127,7 +148,11 @@ export function register(bot: CampfireBot): void {
   bot.onInteraction("roll_again:", async (ctx, interaction) => {
     const expr = interaction.custom_id.slice("roll_again:".length);
     try {
-      await ctx.reply(buildRollEmbed(rollDice(expr)));
+      const result = rollDice(expr);
+      await ctx.reply(buildRollEmbed(result));
+      if (emitTray) {
+        await ctx.sendToyEvent(buildRollToyEvent(result));
+      }
     } catch {
       await ctx.reply("Invalid roll expression on button.");
     }
@@ -135,6 +160,7 @@ export function register(bot: CampfireBot): void {
 }
 
 if (import.meta.main) {
+  const emitTray = process.argv.includes("--tray");
   const keyFile = process.env.CAMPFIRE_KEY_FILE ?? "./bot_keys.json";
   const keys = loadOrGenerateBotKeys(keyFile, process.env.CAMPFIRE_DEVICE_ID);
   const client = new CampfireClient(process.env.CAMPFIRE_SERVER_URL!, {
@@ -146,6 +172,6 @@ if (import.meta.main) {
   await client.getMe();
   await client.ensureBotDeviceRegistered(keys.deviceId);
   const bot = new CampfireBot(client);
-  register(bot);
+  register(bot, { emitTray });
   await bot.run();
 }

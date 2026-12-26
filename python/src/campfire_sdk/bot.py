@@ -13,6 +13,7 @@ import httpx
 
 from campfire_sdk.client import CampfireClient, MissingChannelKeyError
 from campfire_sdk.models import (
+    TOY_IDS,
     BotCommandInvocation,
     BotInteraction,
     CommandOption,
@@ -20,6 +21,7 @@ from campfire_sdk.models import (
     DecryptedMessage,
     Embed,
     MessageEnvelope,
+    ToyEvent,
 )
 
 logger = logging.getLogger("campfire_sdk.bot")
@@ -27,6 +29,7 @@ logger = logging.getLogger("campfire_sdk.bot")
 CommandHandler = Callable[["BotContext", BotCommandInvocation], Awaitable[None]]
 MessageHandler = Callable[["BotContext", DecryptedMessage], Awaitable[None]]
 InteractionHandler = Callable[["BotContext", BotInteraction], Awaitable[None]]
+ToyEventHandler = Callable[["BotContext", DecryptedMessage, ToyEvent], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -50,6 +53,22 @@ class BotContext:
         return await self.client.send_message(
             self.channel_id,
             content,
+            epoch=target_epoch,
+            reply_to_id=self.reply_to_id if quote else None,
+        )
+
+    async def send_toy_event(
+        self,
+        toy_event: ToyEvent,
+        *,
+        quote: bool = False,
+        epoch: int | None = None,
+        use_latest_epoch: bool = False,
+    ) -> dict[str, Any]:
+        target_epoch = None if use_latest_epoch else (epoch if epoch is not None else self.epoch)
+        return await self.client.send_toy_event(
+            self.channel_id,
+            toy_event,
             epoch=target_epoch,
             reply_to_id=self.reply_to_id if quote else None,
         )
@@ -127,6 +146,7 @@ class CampfireBot:
         self._commands: dict[str, tuple[CommandSpec, CommandHandler]] = {}
         self._message_handlers: list[MessageHandler] = []
         self._interaction_handlers: list[tuple[str, InteractionHandler]] = []
+        self._toy_event_handlers: list[tuple[str | None, ToyEventHandler]] = []
         self._stop_event = asyncio.Event()
 
     @property
@@ -161,6 +181,19 @@ class CampfireBot:
 
         def decorator(fn: InteractionHandler) -> InteractionHandler:
             self._interaction_handlers.append((custom_id_prefix, fn))
+            return fn
+
+        return decorator
+
+    def on_toy_event(
+        self, toy_id: str | None = None
+    ) -> Callable[[ToyEventHandler], ToyEventHandler]:
+        """Register a handler for verified E2EE ``kind='toy_event'`` messages."""
+        if toy_id is not None and toy_id not in TOY_IDS:
+            raise ValueError(f"Unknown toy_id: {toy_id!r}; expected one of {sorted(TOY_IDS)}")
+
+        def decorator(fn: ToyEventHandler) -> ToyEventHandler:
+            self._toy_event_handlers.append((toy_id, fn))
             return fn
 
         return decorator
@@ -254,6 +287,16 @@ class CampfireBot:
                         if not prefix or action_id.startswith(prefix):
                             await handler(ctx, interaction)
                     return
+
+        # Verified room toy event envelope (kind == "toy_event")
+        if msg.envelope.kind == "toy_event" and msg.envelope.toy is not None:
+            matched = False
+            for target_toy_id, handler in self._toy_event_handlers:
+                if target_toy_id is None or target_toy_id == msg.envelope.toy.toy_id:
+                    matched = True
+                    await handler(ctx, msg, msg.envelope.toy)
+            if matched:
+                return
 
         # Structured command envelope
         if msg.envelope.kind == "command" and msg.envelope.command:
