@@ -17,6 +17,7 @@
  * - Reads bot token, API key, and key-file path from environment variables; never logs secrets.
  */
 
+import { lookup } from "node:dns/promises";
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import {
@@ -184,6 +185,7 @@ function expandIpv6(host: string): number[] | null {
 }
 
 function isForbiddenIpv6(host: string): boolean {
+  if (host.includes("%")) return true;
   const groups = expandIpv6(host);
   if (!groups) return true;
   // :: unspecified or ::1 loopback
@@ -198,14 +200,35 @@ function isForbiddenIpv6(host: string): boolean {
     const mapped = (((groups[6] << 16) | groups[7]) >>> 0);
     return isForbiddenIpv4Number(mapped);
   }
+  // 64:ff9b::/96 NAT64 well-known prefix
+  if (
+    groups[0] === 0x0064 &&
+    groups[1] === 0xff9b &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0
+  ) {
+    return true;
+  }
+  // 100::/64 discard prefix
+  if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) {
+    return true;
+  }
+  // 2001:0000::/32 Teredo
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) return true;
+  // 2001:2::/48 benchmarking
+  if (groups[0] === 0x2001 && groups[1] === 0x0002 && groups[2] === 0) return true;
+  // 2001:db8::/32 documentation
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
+  // 2002::/16 6to4
+  if (groups[0] === 0x2002) return true;
   // fc00::/7 unique local
   if ((groups[0] & 0xfe00) === 0xfc00) return true;
   // fe80::/10 link-local
   if ((groups[0] & 0xffc0) === 0xfe80) return true;
   // ff00::/8 multicast
   if ((groups[0] & 0xff00) === 0xff00) return true;
-  // 2001:db8::/32 documentation
-  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
   return false;
 }
 
@@ -216,8 +239,51 @@ function stripIpv6Brackets(host: string): string {
   return host;
 }
 
+function extractRawAuthorityHost(cleanedUrl: string): string {
+  const schemeSep = cleanedUrl.indexOf("://");
+  if (schemeSep < 0) return "";
+  const afterScheme = cleanedUrl.slice(schemeSep + 3);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority = authorityEnd >= 0 ? afterScheme.slice(0, authorityEnd) : afterScheme;
+  const atIdx = authority.lastIndexOf("@");
+  return atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+}
+
+export type DnsResolver = (hostname: string, port: number) => Promise<string[]>;
+
+async function defaultDnsResolver(hostname: string): Promise<string[]> {
+  const records = await lookup(hostname, { family: 0, all: true, verbatim: true });
+  return records.map((r) => r.address);
+}
+
+function validateResolvedIp(hostname: string, rawAddr: string): void {
+  const addr = String(rawAddr).trim();
+  if (!addr || addr.includes("%")) {
+    throw new Error(`AI endpoint hostname '${hostname}' resolved to invalid IP '${addr}'`);
+  }
+  const kind = isIP(addr);
+  if (kind === 4) {
+    const v4 = parseIpv4AsNumber(addr);
+    if (v4 === null || isForbiddenIpv4Number(v4)) {
+      throw new Error(
+        `AI endpoint hostname '${hostname}' resolved to forbidden IP '${addr}' (SSRF policy)`,
+      );
+    }
+    return;
+  }
+  if (kind === 6) {
+    if (isForbiddenIpv6(addr)) {
+      throw new Error(
+        `AI endpoint hostname '${hostname}' resolved to forbidden IP '${addr}' (SSRF policy)`,
+      );
+    }
+    return;
+  }
+  throw new Error(`AI endpoint hostname '${hostname}' resolved to invalid IP '${addr}'`);
+}
+
 /**
- * Validate an AI provider endpoint URL with strict SSRF guardrails.
+ * Validate an AI provider endpoint URL with strict SSRF guardrails (synchronous checks).
  */
 export function validateEndpointUrl(
   url: string,
@@ -229,6 +295,11 @@ export function validateEndpointUrl(
   if (!cleaned) throw new Error("AI endpoint URL cannot be empty");
   if (/[\s\x00-\x1f\x7f]/.test(cleaned)) {
     throw new Error("AI endpoint URL contains forbidden whitespace or control characters");
+  }
+
+  const rawAuthorityHost = extractRawAuthorityHost(cleaned);
+  if (rawAuthorityHost.includes("%")) {
+    throw new Error("AI endpoint hostname must not contain '%' zone IDs or percent-encoding");
   }
 
   let parsed: URL;
@@ -252,6 +323,9 @@ export function validateEndpointUrl(
   const rawHost = stripIpv6Brackets(parsed.hostname.toLowerCase()).replace(/\.+$/, "");
   if (!rawHost) {
     throw new Error("AI endpoint URL must include a hostname");
+  }
+  if (rawHost.includes("%")) {
+    throw new Error("AI endpoint hostname must not contain '%' zone IDs or percent-encoding");
   }
 
   const effectivePort = parsed.port
@@ -303,10 +377,84 @@ export function validateEndpointUrl(
 }
 
 /**
- * Redact common API keys, tokens, JWTs, bearer headers, and private keys.
+ * Validate an AI provider endpoint URL including DNS resolution of ALL A/AAAA records.
+ * Fail-closed on empty or failed DNS resolution.
  */
-export function scrubSecrets(text: string): string {
+export async function validateEndpointUrlWithDns(
+  url: string,
+  options: {
+    provider: string;
+    allowLocalOllama?: boolean;
+    resolveDns?: boolean;
+    dnsResolver?: DnsResolver;
+  },
+): Promise<string> {
+  const safeUrl = validateEndpointUrl(url, {
+    provider: options.provider,
+    allowLocalOllama: options.allowLocalOllama,
+  });
+  const resolveDns = options.resolveDns ?? true;
+  if (!resolveDns) return safeUrl;
+
+  const normProvider = normalizeProvider(options.provider);
+  const parsed = new URL(safeUrl);
+  const rawHost = stripIpv6Brackets(parsed.hostname.toLowerCase()).replace(/\.+$/, "");
+  const effectivePort = parsed.port
+    ? Number.parseInt(parsed.port, 10)
+    : parsed.protocol.toLowerCase() === "http:"
+      ? 80
+      : 443;
+
+  if (
+    normProvider === "ollama" &&
+    Boolean(options.allowLocalOllama) &&
+    DEFAULT_LOCAL_OLLAMA_HOSTS.has(rawHost)
+  ) {
+    return safeUrl;
+  }
+  if (isIP(rawHost) !== 0 || parseIpv4AsNumber(rawHost) !== null) {
+    return safeUrl;
+  }
+
+  const resolver = options.dnsResolver ?? defaultDnsResolver;
+  let resolved: string[];
+  try {
+    resolved = await resolver(rawHost, effectivePort);
+  } catch {
+    throw new Error(`AI endpoint hostname '${rawHost}' could not be resolved`);
+  }
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new Error(`AI endpoint hostname '${rawHost}' resolved to no IP addresses`);
+  }
+  for (const addr of resolved) {
+    validateResolvedIp(rawHost, addr);
+  }
+  return safeUrl;
+}
+
+function expandSecretVariants(extraSecrets: readonly string[]): string[] {
+  const variants = new Set<string>();
+  for (const secret of extraSecrets) {
+    if (!secret) continue;
+    variants.add(secret);
+    const encoded = encodeURIComponent(secret);
+    if (encoded) {
+      variants.add(encoded);
+      const encodedPlus = encoded.replaceAll("%20", "+");
+      if (encodedPlus) variants.add(encodedPlus);
+    }
+  }
+  return [...variants].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Redact exact secrets (raw + URL-encoded) and common API keys, tokens, JWTs, and private keys.
+ */
+export function scrubSecrets(text: string, extraSecrets: readonly string[] = []): string {
   let out = text;
+  for (const variant of expandSecretVariants(extraSecrets)) {
+    out = out.replaceAll(variant, "[REDACTED_SECRET]");
+  }
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     out = out.replace(pattern, replacement);
   }
@@ -622,10 +770,13 @@ export async function callAiProvider(
   systemPrompt: string,
   userPayload: string,
   fetchImpl: typeof fetch = fetch,
+  options: { resolveDns?: boolean; dnsResolver?: DnsResolver } = {},
 ): Promise<ProviderResult> {
-  const safeUrl = validateEndpointUrl(config.endpointUrl, {
+  const safeUrl = await validateEndpointUrlWithDns(config.endpointUrl, {
     provider: config.provider,
     allowLocalOllama: config.allowLocalOllama,
+    resolveDns: options.resolveDns ?? true,
+    dnsResolver: options.dnsResolver,
   });
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   let body: Record<string, unknown>;
@@ -668,18 +819,28 @@ export async function callAiProvider(
     };
   }
 
-  const resp = await fetchImpl(safeUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    redirect: "manual",
-    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
-  });
+  let resp: Response;
+  try {
+    resp = await fetchImpl(safeUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      redirect: "manual",
+      signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "AI provider request failed";
+    throw new Error(scrubSecrets(msg, [config.apiKey]));
+  }
   if (resp.status >= 300 && resp.status < 400) {
-    throw new Error(`AI provider redirect blocked (status=${resp.status})`);
+    throw new Error(
+      scrubSecrets(`AI provider redirect blocked (status=${resp.status})`, [config.apiKey]),
+    );
   }
   if (!resp.ok) {
-    throw new Error(`AI provider request failed (status=${resp.status})`);
+    throw new Error(
+      scrubSecrets(`AI provider request failed (status=${resp.status})`, [config.apiKey]),
+    );
   }
   const data = (await resp.json()) as Record<string, any>;
   return extractProviderResult(config.provider, data);
@@ -713,7 +874,8 @@ export function register(
     options.providerFn ?? ((cfg, sysPrompt, userText) => callAiProvider(cfg, sysPrompt, userText));
 
   async function answer(ctx: BotContext, userId: string, rawPrompt: string): Promise<void> {
-    const scrubbed = scrubSecrets(rawPrompt).trim();
+    const extraSecrets = [config.apiKey];
+    const scrubbed = scrubSecrets(rawPrompt, extraSecrets).trim();
     if (!scrubbed) {
       await ctx.reply("Please provide a prompt after the command.", true);
       return;
@@ -739,15 +901,16 @@ export function register(
       result = await callProvider(config, systemPrompt, framedUser);
     } catch {
       limiter.reconcile(estTokens, 0, nowSec);
-      await ctx.reply(
+      const errMsg = scrubSecrets(
         `AI provider error (${config.provider}). Check agent configuration and try again.`,
-        true,
+        extraSecrets,
       );
+      await ctx.reply(errMsg, true);
       return;
     }
 
     limiter.reconcile(estTokens, result.totalTokens, nowSec);
-    const replyText = truncateReply(scrubSecrets(result.text));
+    const replyText = truncateReply(scrubSecrets(result.text, extraSecrets));
     await ctx.reply(
       {
         title: badgeLabelForConfig(config),

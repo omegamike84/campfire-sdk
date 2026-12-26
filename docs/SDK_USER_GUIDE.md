@@ -725,17 +725,19 @@ export CAMPFIRE_AI_MODEL="llama3.2"
 export CAMPFIRE_OLLAMA_ALLOW_LOCAL="1"
 ```
 
+This standalone example reads `CAMPFIRE_TOKEN` (unlike the companion app wrapper, which uses `CAMPFIRE_BOT_TOKEN`).
+
 Python:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 examples/python/personal_ai_agent.py
 ```
 
 TypeScript (Node 24+):
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 node ../examples/ts/personal_ai_agent.ts
 ```
 
@@ -759,14 +761,14 @@ export CAMPFIRE_AI_API_KEY="<your-api-key>"
 Python:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 examples/python/personal_ai_agent.py
 ```
 
 TypeScript (Node 24+):
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 node ../examples/ts/personal_ai_agent.ts
 ```
 

@@ -1001,10 +1001,15 @@ async def test_group_dm_client_helpers() -> None:
 def test_personal_ai_agent_ssrf_prompt_scrub_invocation_and_limits() -> None:
     agent = _load_example("personal_ai_agent.py")
 
-    # SSRF guard: cloud HTTPS allowed
+    def public_dns(_h: str, _p: int) -> list[str]:
+        return ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+
+    # SSRF guard: cloud HTTPS allowed when DNS resolves to public IPs
     assert (
         agent.validate_endpoint_url(
-            "https://api.openai.com/v1/chat/completions", provider="openai"
+            "https://api.openai.com/v1/chat/completions",
+            provider="openai",
+            dns_resolver=public_dns,
         )
         == "https://api.openai.com/v1/chat/completions"
     )
@@ -1030,16 +1035,25 @@ def test_personal_ai_agent_ssrf_prompt_scrub_invocation_and_limits() -> None:
             "http://localhost:6379/api/chat", provider="ollama", allow_local_ollama=True
         )
 
-    # Blocked SSRF URLs (HTTP, metadata, RFC1918, mapped IPv6, obfuscated IPv4, creds, fragment)
+    # Blocked SSRF URLs (HTTP, metadata, RFC1918, mapped/transition IPv6, zone IDs, obfuscated IPv4)
     for bad_url in (
         "http://api.openai.com/v1/chat/completions",
         "https://169.254.169.254/latest/meta-data/",
         "https://metadata.google.internal/computeMetadata/v1/",
         "https://10.0.0.5/v1/chat/completions",
+        "https://100.64.0.1/v1/chat/completions",
         "https://172.16.0.10/v1/chat/completions",
         "https://192.168.1.20/v1/chat/completions",
         "https://[::ffff:127.0.0.1]/v1/chat",
         "https://[::ffff:169.254.169.254]/v1/chat",
+        "https://[64:ff9b::127.0.0.1]/v1/chat",
+        "https://[2002:7f00:0001::]/v1/chat",
+        "https://[2001:0000::1]/v1/chat",
+        "https://[100::1]/v1/chat",
+        "https://[2001:2::1]/v1/chat",
+        "https://[fe80::1%25eth0]/v1/chat",
+        "https://[fe80::1%eth0]/v1/chat",
+        "https://127%2e0%2e0%2e1/v1/chat",
         "https://2130706433/v1/chat",
         "https://0x7f000001/v1/chat",
         "https://internal.service.local/v1/chat",
@@ -1049,7 +1063,52 @@ def test_personal_ai_agent_ssrf_prompt_scrub_invocation_and_limits() -> None:
         "file:///etc/passwd",
     ):
         with pytest.raises(ValueError):
-            agent.validate_endpoint_url(bad_url, provider="openai", allow_local_ollama=True)
+            agent.validate_endpoint_url(
+                bad_url,
+                provider="openai",
+                allow_local_ollama=True,
+                dns_resolver=public_dns,
+            )
+
+    # Zone ID blocked even for local Ollama
+    with pytest.raises(ValueError, match="zone ID|percent-encoding"):
+        agent.validate_endpoint_url(
+            "http://[fe80::1%25eth0]:11434/api/chat",
+            provider="ollama",
+            allow_local_ollama=True,
+        )
+
+    # DNS SSRF validation: ALL A/AAAA records checked, fail-closed on empty/error
+    for bad_answers in (
+        ["169.254.169.254"],
+        ["127.0.0.1"],
+        ["93.184.216.34", "169.254.169.254"],
+        ["93.184.216.34", "127.0.0.1"],
+        ["100.64.0.1"],
+        ["64:ff9b::169.254.169.254"],
+        ["2002:7f00:0001::"],
+        ["2001:0000::1"],
+        ["100::1"],
+        ["2001:2::1"],
+        ["fe80::1%eth0"],
+        [],
+    ):
+        with pytest.raises(ValueError):
+            agent.validate_endpoint_url(
+                "https://llm.example.org/v1/chat/completions",
+                provider="openai_compat",
+                dns_resolver=lambda _h, _p, ans=bad_answers: ans,
+            )
+
+    def _failing_resolver(_h: str, _p: int) -> list[str]:
+        raise OSError("dns failure")
+
+    with pytest.raises(ValueError, match="could not be resolved"):
+        agent.validate_endpoint_url(
+            "https://llm.example.org/v1/chat/completions",
+            provider="openai_compat",
+            dns_resolver=_failing_resolver,
+        )
 
     # 3-Gate prompt framing + delimiter escaping
     wrapped = agent.wrap_untrusted_text(
@@ -1106,6 +1165,17 @@ def test_personal_ai_agent_ssrf_prompt_scrub_invocation_and_limits() -> None:
 
     pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----"
     assert agent.scrub_secrets(pem) == "[REDACTED_PRIVATE_KEY]"
+
+    # Exact non-prefixed API key scrubbing (raw + URL-encoded variant)
+    custom_key = "custom+gw/key=99887766"
+    custom_key_enc = "custom%2Bgw%2Fkey%3D99887766"
+    custom_scrubbed = agent.scrub_secrets(
+        f"echo raw={custom_key} enc={custom_key_enc}",
+        extra_secrets=(custom_key,),
+    )
+    assert custom_key not in custom_scrubbed
+    assert custom_key_enc not in custom_scrubbed
+    assert custom_scrubbed.count("[REDACTED_SECRET]") == 2
 
     # Cooldown & daily token budget
     limiter = agent.UsageLimiter(cooldown_seconds=10.0, daily_token_budget=100)
@@ -1293,9 +1363,133 @@ async def test_personal_ai_agent_mock_provider_and_signature_gate() -> None:
         api_key="AIzaSyDummyKeyForUnitTest1234567890",
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(gemini_handler)) as mock_http:
-        res = await agent.call_ai_provider(gem_cfg, "sys", "usr", client=mock_http)
+        res = await agent.call_ai_provider(
+            gem_cfg,
+            "sys",
+            "usr",
+            client=mock_http,
+            dns_resolver=lambda _h, _p: ["142.250.190.42"],
+        )
         assert res.text == "Gemini OK"
         assert res.total_tokens == 12
     assert len(seen_gemini) == 1
     assert "key=" not in str(seen_gemini[0].url)
     assert seen_gemini[0].headers.get("x-goog-api-key") == "AIzaSyDummyKeyForUnitTest1234567890"
+
+    # DNS SSRF block happens BEFORE outbound HTTP request
+    http_called = False
+
+    async def should_not_run(_request: httpx.Request) -> httpx.Response:
+        nonlocal http_called
+        http_called = True
+        return httpx.Response(200, json={})
+
+    for bad_ip in ("169.254.169.254", "127.0.0.1"):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(should_not_run)) as mock_http:
+            with pytest.raises(ValueError, match="forbidden IP"):
+                await agent.call_ai_provider(
+                    gem_cfg,
+                    "sys",
+                    "usr",
+                    client=mock_http,
+                    dns_resolver=lambda _h, _p, ip=bad_ip: [ip],
+                )
+    assert http_called is False
+
+    # Non-prefixed openai_compat API key is scrubbed from call_ai_provider errors AND replies
+    compat_key = "mygw+token/secret=424242"
+    compat_key_enc = "mygw%2Btoken%2Fsecret%3D424242"
+    compat_cfg = agent.AgentConfig(
+        provider="openai_compat",
+        model="local-model",
+        endpoint_url="https://gateway.example.org/v1/chat/completions",
+        api_key=compat_key,
+    )
+
+    async def leaking_error_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"upstream rejected {compat_key} and {compat_key_enc}", request=request
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(leaking_error_handler)
+    ) as mock_http:
+        with pytest.raises(RuntimeError) as exc_info:
+            await agent.call_ai_provider(
+                compat_cfg,
+                "sys",
+                "usr",
+                client=mock_http,
+                dns_resolver=lambda _h, _p: ["93.184.216.34"],
+            )
+    assert compat_key not in str(exc_info.value)
+    assert compat_key_enc not in str(exc_info.value)
+    assert "[REDACTED_SECRET]" in str(exc_info.value)
+
+    compat_sent: list[dict] = []
+
+    async def compat_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/api/v1/channels/{channel_id}/keys":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "user_id": alice_id,
+                        "username": "alice",
+                        "device_id": alice_dev,
+                        "ik_sig_pub": crypto.b64_encode(alice_sig.public_key),
+                        "dk_kem_pub": crypto.b64_encode(alice_kem.public_key),
+                        "device_self_sig": crypto.b64_encode(alice_self_sig),
+                        "fingerprint_sha384": alice_fp,
+                    }
+                ],
+            )
+        if (
+            request.method == "POST"
+            and request.url.path == f"/api/v1/channels/{channel_id}/messages"
+        ):
+            body = json.loads(request.content)
+            compat_sent.append(body)
+            return httpx.Response(201, json=body)
+        return httpx.Response(404)
+
+    async def echo_key_provider(_cfg, _sys: str, _usr: str):
+        return agent.ProviderResult(
+            text=f"oops echoed {compat_key} and {compat_key_enc}",
+            total_tokens=10,
+        )
+
+    async with CampfireClient(
+        "https://campfire.test",
+        bot_token="cfb_ai_compat",
+        user_id=bot_user_id,
+        sig_keypair=bot_sig,
+        kem_keypair=bot_kem,
+        transport=httpx.MockTransport(compat_handler),
+    ) as client:
+        client.set_channel_cek(channel_id, 1, cek)
+        bot = CampfireBot(client)
+        agent.register(
+            bot,
+            compat_cfg,
+            provider_fn=echo_key_provider,
+            clock=lambda: now_ref[0],
+        )
+        await bot.handle_event(_event_for("/ask echo check", alice_sig.private_key))
+
+    assert len(compat_sent) == 1
+    echo_plain = crypto.decrypt_message(
+        cek=cek,
+        channel_id=channel_id,
+        obj_uuid=compat_sent[0]["id"],
+        author_id=bot_user_id,
+        epoch=1,
+        nonce=crypto.b64_decode(compat_sent[0]["nonce"]),
+        ciphertext=crypto.b64_decode(compat_sent[0]["ciphertext"]),
+        reply_to_id=compat_sent[0]["reply_to_id"],
+    )
+    echo_parsed = parse_message_envelope(echo_plain)
+    assert echo_parsed.embed is not None
+    assert compat_key not in echo_parsed.embed.description
+    assert compat_key_enc not in echo_parsed.embed.description
+    assert "[REDACTED_SECRET]" in echo_parsed.embed.description

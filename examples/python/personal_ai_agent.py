@@ -22,13 +22,14 @@ import ipaddress
 import logging
 import os
 import re
+import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 import httpx
 from campfire_sdk import (
@@ -152,17 +153,29 @@ def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
     return None
 
 
+DnsResolver = Callable[[str, int], Sequence[str]]
+
+
+def _default_dns_resolver(hostname: str, port: int) -> list[str]:
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos if info[4]]
+
+
 def validate_endpoint_url(
     url: str,
     *,
     provider: str,
     allow_local_ollama: bool = False,
+    resolve_dns: bool = True,
+    dns_resolver: DnsResolver | None = None,
 ) -> str:
     """Validate an AI provider endpoint URL with strict SSRF guardrails.
 
-    - Requires ``https://`` by default and blocks credentials, fragments, loopback,
-      private, link-local (including cloud metadata ``169.254.169.254``), multicast,
-      reserved, and ``.local`` / ``.internal`` hostnames.
+    - Requires ``https://`` by default and blocks credentials, fragments, ``%`` zone IDs,
+      loopback, private, link-local (including cloud metadata ``169.254.169.254``), CGNAT,
+      multicast, reserved, IPv6 transition ranges, and ``.local`` / ``.internal`` hostnames.
+    - When ``resolve_dns=True`` (default), resolves the hostname and validates ALL A/AAAA
+      answers against forbidden IP ranges (fail-closed on empty or failed resolution).
     - Allows ``http://localhost:11434`` (or ``127.0.0.1:11434`` / ``[::1]:11434``)
       ONLY when ``provider == "ollama"`` and ``allow_local_ollama=True``.
     """
@@ -182,9 +195,12 @@ def validate_endpoint_url(
     if parts.fragment:
         raise ValueError("AI endpoint URL must not contain a fragment")
 
+    host_part = parts.netloc.rsplit("@", 1)[-1]
     hostname = (parts.hostname or "").lower().rstrip(".")
     if not hostname:
         raise ValueError("AI endpoint URL must include a hostname")
+    if "%" in host_part or "%" in hostname:
+        raise ValueError("AI endpoint hostname must not contain '%' zone IDs or percent-encoding")
 
     try:
         port = parts.port
@@ -219,12 +235,59 @@ def validate_endpoint_url(
     if parsed_ip is not None and _is_forbidden_ip(parsed_ip):
         raise ValueError(f"AI endpoint IP {hostname!r} is blocked by SSRF policy")
 
+    if resolve_dns and parsed_ip is None:
+        resolver = dns_resolver or _default_dns_resolver
+        try:
+            resolved = list(resolver(hostname, effective_port))
+        except OSError:
+            raise ValueError(
+                f"AI endpoint hostname {hostname!r} could not be resolved"
+            ) from None
+        if not resolved:
+            raise ValueError(
+                f"AI endpoint hostname {hostname!r} resolved to no IP addresses"
+            )
+        for raw_addr in resolved:
+            addr = str(raw_addr).strip()
+            if not addr or "%" in addr:
+                raise ValueError(
+                    f"AI endpoint hostname {hostname!r} resolved to invalid IP {addr!r}"
+                )
+            try:
+                resolved_ip = ipaddress.ip_address(addr)
+            except ValueError:
+                raise ValueError(
+                    f"AI endpoint hostname {hostname!r} resolved to invalid IP {addr!r}"
+                ) from None
+            if _is_forbidden_ip(resolved_ip):
+                raise ValueError(
+                    f"AI endpoint hostname {hostname!r} resolved to forbidden IP {addr!r} "
+                    "(SSRF policy)"
+                )
+
     return cleaned
 
 
-def scrub_secrets(text: str) -> str:
-    """Redact common API keys, tokens, JWTs, bearer headers, and private keys."""
+def _expand_secret_variants(extra_secrets: Sequence[str]) -> tuple[str, ...]:
+    variants: set[str] = set()
+    for secret in extra_secrets:
+        if not secret:
+            continue
+        variants.add(secret)
+        encoded = quote(secret, safe="")
+        if encoded:
+            variants.add(encoded)
+        encoded_plus = quote_plus(secret)
+        if encoded_plus:
+            variants.add(encoded_plus)
+    return tuple(sorted(variants, key=len, reverse=True))
+
+
+def scrub_secrets(text: str, *, extra_secrets: Sequence[str] = ()) -> str:
+    """Redact exact secrets (raw + URL-encoded) and common API keys/tokens/private keys."""
     result = text
+    for variant in _expand_secret_variants(extra_secrets):
+        result = result.replace(variant, "[REDACTED_SECRET]")
     for pattern, replacement in _SECRET_PATTERNS:
         result = pattern.sub(replacement, result)
     return result
@@ -413,6 +476,7 @@ class AgentConfig:
             self.endpoint_url,
             provider=norm,
             allow_local_ollama=self.allow_local_ollama,
+            resolve_dns=False,
         )
         object.__setattr__(self, "endpoint_url", validated)
         if norm != "ollama" and not self.api_key:
@@ -561,12 +625,16 @@ async def call_ai_provider(
     user_payload: str,
     *,
     client: httpx.AsyncClient | None = None,
+    resolve_dns: bool = True,
+    dns_resolver: DnsResolver | None = None,
 ) -> ProviderResult:
     """Call the configured BYOK AI provider with redirects disabled and safe headers."""
     safe_url = validate_endpoint_url(
         config.endpoint_url,
         provider=config.provider,
         allow_local_ollama=config.allow_local_ollama,
+        resolve_dns=resolve_dns,
+        dns_resolver=dns_resolver,
     )
     headers: dict[str, str] = {"Content-Type": "application/json"}
     body: dict[str, Any]
@@ -618,6 +686,17 @@ async def call_ai_provider(
         resp = await http.post(safe_url, headers=headers, json=body, follow_redirects=False)
         resp.raise_for_status()
         return _extract_provider_result(config.provider, resp.json())
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(
+            scrub_secrets(
+                f"AI provider request failed (status={exc.response.status_code})",
+                extra_secrets=(config.api_key,),
+            )
+        ) from None
+    except httpx.HTTPError as exc:
+        raise RuntimeError(
+            scrub_secrets(str(exc), extra_secrets=(config.api_key,))
+        ) from None
     finally:
         if owns_client:
             await http.aclose()
@@ -650,7 +729,8 @@ def register(
     )
 
     async def _answer(ctx: BotContext, user_id: str, raw_prompt: str) -> None:
-        scrubbed = scrub_secrets(raw_prompt).strip()
+        extra_secrets = (config.api_key,)
+        scrubbed = scrub_secrets(raw_prompt, extra_secrets=extra_secrets).strip()
         if not scrubbed:
             await ctx.reply("Please provide a prompt after the command.", quote=True)
             return
@@ -682,14 +762,15 @@ def register(
                 type(exc).__name__,
             )
             active_limiter.reconcile(est_tokens, 0, now=now)
-            await ctx.reply(
+            err_msg = scrub_secrets(
                 f"AI provider error ({config.provider}). Check agent configuration and try again.",
-                quote=True,
+                extra_secrets=extra_secrets,
             )
+            await ctx.reply(err_msg, quote=True)
             return
 
         active_limiter.reconcile(est_tokens, result.total_tokens, now=now)
-        reply_text = _truncate_reply(scrub_secrets(result.text))
+        reply_text = _truncate_reply(scrub_secrets(result.text, extra_secrets=extra_secrets))
         await ctx.reply(
             Embed(
                 title=config.badge_label,
