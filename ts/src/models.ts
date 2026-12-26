@@ -37,20 +37,42 @@ export const TOY_IDS: ReadonlySet<string> = new Set<string>([
 ]);
 export const TOY_ACTIONS: Readonly<Record<ToyId, ReadonlySet<string>>> = {
   dice_tray: new Set(["roll", "clear"]),
-  turn_tracker: new Set(["start", "advance", "set", "reset"]),
-  whiteboard: new Set(["stroke", "erase", "clear"]),
-  timer: new Set(["start", "pause", "resume", "reset"]),
+  turn_tracker: new Set([
+    "add",
+    "remove",
+    "sort_desc",
+    "next",
+    "set",
+    "start",
+    "advance",
+    "reset",
+    "clear",
+  ]),
+  whiteboard: new Set(["stroke", "undo", "clear"]),
+  timer: new Set(["start", "pause", "reset"]),
 };
+export const WHITEBOARD_COLOR_SLOTS: ReadonlySet<string> = new Set([
+  "accent",
+  "text_primary",
+  "success",
+  "warning",
+  "danger",
+]);
 export const MAX_TOY_ACTION_LEN = 32;
 export const MAX_TOY_DATA_BYTES = 8192;
 export const MAX_TOY_DATA_DEPTH = 4;
 export const MAX_TOY_SUMMARY_LEN = 512;
 export const MAX_TOY_DICE_RESULTS = 100;
-export const MAX_TOY_DICE_MODIFIER = 10_000;
-export const MAX_TOY_TRACKER_ORDER = 64;
-export const MAX_TOY_WHITEBOARD_POINTS = 256;
-export const MAX_TOY_WHITEBOARD_WIDTH = 32;
-export const MAX_TOY_TIMER_MS = 86_400_000;
+export const MAX_TOY_DICE_MODIFIER = 999;
+export const MAX_TOY_DICE_HISTORY = 50;
+export const MAX_TOY_TRACKER_ORDER = 32;
+export const MIN_TOY_TRACKER_SCORE = -99;
+export const MAX_TOY_TRACKER_SCORE = 999;
+export const MAX_TOY_WHITEBOARD_STROKES = 200;
+export const MAX_TOY_WHITEBOARD_POINTS = 128;
+export const MAX_TOY_WHITEBOARD_WIDTH = 10;
+export const MIN_TOY_TIMER_MS = 10_000;
+export const MAX_TOY_TIMER_MS = 10_800_000;
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const COMMAND_NAME_RE = /^[a-z0-9_-]{1,32}$/;
@@ -96,6 +118,131 @@ export function validateToyId(toyId: string): asserts toyId is ToyId {
     throw new Error(
       `Invalid ToyEvent.toy_id: ${toyId}; expected one of ${[...TOY_IDS].sort().join(", ")}`,
     );
+  }
+}
+
+function parseIsoToMs(value: string): number {
+  const parsed = Date.parse(value.trim());
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid ISO-8601 timestamp for timer.ends_at: ${value}`);
+  }
+  return Math.round(parsed);
+}
+
+function normalizeTrackerEntry(entry: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...entry };
+  const aliases: ReadonlyArray<[string, string]> = [
+    ["entry_id", "id"],
+    ["name", "label"],
+    ["initiative", "score"],
+  ];
+  for (const [alias, canonical] of aliases) {
+    if (alias in out) {
+      const val = out[alias];
+      delete out[alias];
+      if (!(canonical in out)) {
+        out[canonical] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeToyData(toyId: string, data: Record<string, unknown>): Record<string, unknown> {
+  let out: Record<string, unknown> = { ...data };
+  if (toyId === "turn_tracker") {
+    if (Array.isArray(out.order)) {
+      out.order = out.order.map((item) =>
+        item !== null && typeof item === "object" && !Array.isArray(item)
+          ? normalizeTrackerEntry(item as Record<string, unknown>)
+          : item,
+      );
+    }
+    out = normalizeTrackerEntry(out);
+  } else if (toyId === "timer" && !("ends_at_ms" in out) && "ends_at" in out) {
+    const rawEndsAt = out.ends_at;
+    delete out.ends_at;
+    if (rawEndsAt === null) {
+      out.ends_at_ms = null;
+    } else if (typeof rawEndsAt === "number" && Number.isInteger(rawEndsAt)) {
+      out.ends_at_ms = rawEndsAt;
+    } else if (typeof rawEndsAt === "string") {
+      out.ends_at_ms = parseIsoToMs(rawEndsAt);
+    } else {
+      throw new Error("timer.ends_at must be an ISO-8601 string, integer ms, or null");
+    }
+  }
+  return out;
+}
+
+function validateTrackerEntry(entry: Record<string, unknown>): void {
+  for (const idKey of ["id", "entry_id"]) {
+    if (idKey in entry && typeof entry[idKey] !== "string") {
+      throw new Error(`turn_tracker.${idKey} must be a string`);
+    }
+  }
+  for (const labelKey of ["label", "name"]) {
+    if (labelKey in entry && typeof entry[labelKey] !== "string") {
+      throw new Error(`turn_tracker.${labelKey} must be a string`);
+    }
+  }
+  for (const scoreKey of ["score", "initiative"]) {
+    if (scoreKey in entry) {
+      const score = entry[scoreKey];
+      if (
+        typeof score !== "number" ||
+        !Number.isInteger(score) ||
+        score < MIN_TOY_TRACKER_SCORE ||
+        score > MAX_TOY_TRACKER_SCORE
+      ) {
+        throw new Error(
+          `turn_tracker.${scoreKey} must be an int in ${MIN_TOY_TRACKER_SCORE}..${MAX_TOY_TRACKER_SCORE}`,
+        );
+      }
+    }
+  }
+}
+
+function validateWhiteboardStroke(stroke: Record<string, unknown>): void {
+  if ("color_slot" in stroke) {
+    const slot = stroke.color_slot;
+    if (typeof slot !== "string" || !WHITEBOARD_COLOR_SLOTS.has(slot)) {
+      throw new Error(
+        `whiteboard.color_slot must be one of ${[...WHITEBOARD_COLOR_SLOTS].sort().join(", ")}, got ${String(slot)}`,
+      );
+    }
+  }
+  if ("color" in stroke && (typeof stroke.color !== "string" || !HEX_COLOR_RE.test(stroke.color))) {
+    throw new Error(`whiteboard.color must be #RRGGBB hex, got ${String(stroke.color)}`);
+  }
+  if (
+    "width" in stroke &&
+    (typeof stroke.width !== "number" ||
+      !Number.isFinite(stroke.width) ||
+      stroke.width < 1 ||
+      stroke.width > MAX_TOY_WHITEBOARD_WIDTH)
+  ) {
+    throw new Error(`whiteboard.width must be 1..${MAX_TOY_WHITEBOARD_WIDTH}`);
+  }
+  if ("points" in stroke) {
+    if (!Array.isArray(stroke.points) || stroke.points.length > MAX_TOY_WHITEBOARD_POINTS) {
+      throw new Error(`whiteboard.points must be a list of <= ${MAX_TOY_WHITEBOARD_POINTS} points`);
+    }
+    for (const pt of stroke.points) {
+      if (
+        !Array.isArray(pt) ||
+        pt.length !== 2 ||
+        typeof pt[0] !== "number" ||
+        typeof pt[1] !== "number" ||
+        !Number.isFinite(pt[0]) ||
+        !Number.isFinite(pt[1])
+      ) {
+        throw new Error("whiteboard.points entries must be [x, y] finite number pairs");
+      }
+      if (pt[0] < 0 || pt[0] > 1 || pt[1] < 0 || pt[1] > 1) {
+        throw new Error("whiteboard.points coordinates must be in [0.0..1.0]");
+      }
+    }
   }
 }
 
@@ -145,18 +292,36 @@ export function validateToyEvent(toy: ToyEvent): void {
         );
       }
     }
-    if ("total" in d && (typeof d.total !== "number" || !Number.isInteger(d.total))) {
-      throw new Error("dice_tray.total must be an integer");
+    if ("total" in d) {
+      if (typeof d.total !== "number" || !Number.isInteger(d.total)) {
+        throw new Error("dice_tray.total must be an integer");
+      }
+      if ("results" in d && Array.isArray(d.results)) {
+        const mod = typeof d.modifier === "number" ? d.modifier : 0;
+        const expected = (d.results as number[]).reduce((acc, n) => acc + n, 0) + mod;
+        if (d.total !== expected) {
+          throw new Error(`dice_tray.total mismatch: expected ${expected}, got ${d.total}`);
+        }
+      }
+    }
+    if ("history" in d) {
+      if (!Array.isArray(d.history) || d.history.length > MAX_TOY_DICE_HISTORY) {
+        throw new Error(`dice_tray.history must be a list of <= ${MAX_TOY_DICE_HISTORY} entries`);
+      }
     }
   } else if (toy.toy_id === "turn_tracker") {
     if ("order" in d) {
       if (!Array.isArray(d.order) || d.order.length > MAX_TOY_TRACKER_ORDER) {
         throw new Error(`turn_tracker.order must be a list of <= ${MAX_TOY_TRACKER_ORDER} entries`);
       }
-      if (!d.order.every((item) => item !== null && typeof item === "object" && !Array.isArray(item))) {
-        throw new Error("turn_tracker.order entries must be objects");
+      for (const item of d.order) {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) {
+          throw new Error("turn_tracker.order entries must be objects");
+        }
+        validateTrackerEntry(item as Record<string, unknown>);
       }
     }
+    validateTrackerEntry(d);
     if (
       "active_index" in d &&
       (typeof d.active_index !== "number" || !Number.isInteger(d.active_index) || d.active_index < 0)
@@ -167,33 +332,18 @@ export function validateToyEvent(toy: ToyEvent): void {
       throw new Error("turn_tracker.round must be an integer >= 1");
     }
   } else if (toy.toy_id === "whiteboard") {
-    if ("color" in d && (typeof d.color !== "string" || !HEX_COLOR_RE.test(d.color))) {
-      throw new Error(`whiteboard.color must be #RRGGBB hex, got ${String(d.color)}`);
-    }
-    if (
-      "width" in d &&
-      (typeof d.width !== "number" ||
-        !Number.isFinite(d.width) ||
-        d.width < 1 ||
-        d.width > MAX_TOY_WHITEBOARD_WIDTH)
-    ) {
-      throw new Error(`whiteboard.width must be 1..${MAX_TOY_WHITEBOARD_WIDTH}`);
-    }
-    if ("points" in d) {
-      if (!Array.isArray(d.points) || d.points.length > MAX_TOY_WHITEBOARD_POINTS) {
-        throw new Error(`whiteboard.points must be a list of <= ${MAX_TOY_WHITEBOARD_POINTS} points`);
+    validateWhiteboardStroke(d);
+    if ("strokes" in d) {
+      if (!Array.isArray(d.strokes) || d.strokes.length > MAX_TOY_WHITEBOARD_STROKES) {
+        throw new Error(
+          `whiteboard.strokes must be a list of <= ${MAX_TOY_WHITEBOARD_STROKES} strokes`,
+        );
       }
-      for (const pt of d.points) {
-        if (
-          !Array.isArray(pt) ||
-          pt.length !== 2 ||
-          typeof pt[0] !== "number" ||
-          typeof pt[1] !== "number" ||
-          !Number.isFinite(pt[0]) ||
-          !Number.isFinite(pt[1])
-        ) {
-          throw new Error("whiteboard.points entries must be [x, y] finite number pairs");
+      for (const stroke of d.strokes) {
+        if (stroke === null || typeof stroke !== "object" || Array.isArray(stroke)) {
+          throw new Error("whiteboard.strokes entries must be objects");
         }
+        validateWhiteboardStroke(stroke as Record<string, unknown>);
       }
     }
   } else if (toy.toy_id === "timer") {
@@ -201,10 +351,12 @@ export function validateToyEvent(toy: ToyEvent): void {
       "duration_ms" in d &&
       (typeof d.duration_ms !== "number" ||
         !Number.isInteger(d.duration_ms) ||
-        d.duration_ms < 0 ||
+        d.duration_ms < MIN_TOY_TIMER_MS ||
         d.duration_ms > MAX_TOY_TIMER_MS)
     ) {
-      throw new Error(`timer.duration_ms must be an int in 0..${MAX_TOY_TIMER_MS}`);
+      throw new Error(
+        `timer.duration_ms must be an int in ${MIN_TOY_TIMER_MS}..${MAX_TOY_TIMER_MS}`,
+      );
     }
     if (
       "remaining_ms" in d &&
@@ -214,6 +366,24 @@ export function validateToyEvent(toy: ToyEvent): void {
         d.remaining_ms > MAX_TOY_TIMER_MS)
     ) {
       throw new Error(`timer.remaining_ms must be an int in 0..${MAX_TOY_TIMER_MS}`);
+    }
+    if (
+      "ends_at_ms" in d &&
+      d.ends_at_ms !== null &&
+      (typeof d.ends_at_ms !== "number" || !Number.isInteger(d.ends_at_ms) || d.ends_at_ms < 0)
+    ) {
+      throw new Error("timer.ends_at_ms must be a non-negative integer or null");
+    }
+    if ("ends_at" in d && d.ends_at !== null) {
+      if (typeof d.ends_at === "string") {
+        parseIsoToMs(d.ends_at);
+      } else if (
+        typeof d.ends_at !== "number" ||
+        !Number.isInteger(d.ends_at) ||
+        d.ends_at < 0
+      ) {
+        throw new Error("timer.ends_at must be an ISO-8601 string, non-negative int, or null");
+      }
     }
   }
 }
@@ -571,13 +741,16 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
           (rawToy.data === undefined ||
             (rawToy.data !== null && typeof rawToy.data === "object" && !Array.isArray(rawToy.data)))
         ) {
-          const candidate: ToyEvent = {
-            toy_id: rawToy.toy_id as ToyId,
-            action: rawToy.action,
-            data: rawToy.data ? { ...(rawToy.data as Record<string, unknown>) } : {},
-            summary_body: body,
-          };
           try {
+            const candidate: ToyEvent = {
+              toy_id: rawToy.toy_id as ToyId,
+              action: rawToy.action,
+              data: normalizeToyData(
+                rawToy.toy_id,
+                rawToy.data ? (rawToy.data as Record<string, unknown>) : {},
+              ),
+              summary_body: body,
+            };
             validateToyEvent(candidate);
             toy = candidate;
           } catch {
@@ -593,13 +766,13 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
             toyData[k] = v;
           }
         }
-        const candidate: ToyEvent = {
-          toy_id: obj.toy as ToyId,
-          action,
-          data: toyData,
-          summary_body: body,
-        };
         try {
+          const candidate: ToyEvent = {
+            toy_id: obj.toy as ToyId,
+            action,
+            data: normalizeToyData(obj.toy, toyData),
+            summary_body: body,
+          };
           validateToyEvent(candidate);
           toy = candidate;
         } catch {

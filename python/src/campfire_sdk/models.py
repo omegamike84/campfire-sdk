@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 MessageKind = Literal["text", "embed", "command", "interactive", "toy_event"]
@@ -39,20 +40,30 @@ ToyId = Literal["dice_tray", "turn_tracker", "whiteboard", "timer"]
 TOY_IDS: frozenset[str] = frozenset({"dice_tray", "turn_tracker", "whiteboard", "timer"})
 TOY_ACTIONS: dict[str, frozenset[str]] = {
     "dice_tray": frozenset({"roll", "clear"}),
-    "turn_tracker": frozenset({"start", "advance", "set", "reset"}),
-    "whiteboard": frozenset({"stroke", "erase", "clear"}),
-    "timer": frozenset({"start", "pause", "resume", "reset"}),
+    "turn_tracker": frozenset(
+        {"add", "remove", "sort_desc", "next", "set", "start", "advance", "reset", "clear"}
+    ),
+    "whiteboard": frozenset({"stroke", "undo", "clear"}),
+    "timer": frozenset({"start", "pause", "reset"}),
 }
+WHITEBOARD_COLOR_SLOTS: frozenset[str] = frozenset(
+    {"accent", "text_primary", "success", "warning", "danger"}
+)
 MAX_TOY_ACTION_LEN = 32
 MAX_TOY_DATA_BYTES = 8192
 MAX_TOY_DATA_DEPTH = 4
 MAX_TOY_SUMMARY_LEN = 512
 MAX_TOY_DICE_RESULTS = 100
-MAX_TOY_DICE_MODIFIER = 10_000
-MAX_TOY_TRACKER_ORDER = 64
-MAX_TOY_WHITEBOARD_POINTS = 256
-MAX_TOY_WHITEBOARD_WIDTH = 32
-MAX_TOY_TIMER_MS = 86_400_000
+MAX_TOY_DICE_MODIFIER = 999
+MAX_TOY_DICE_HISTORY = 50
+MAX_TOY_TRACKER_ORDER = 32
+MIN_TOY_TRACKER_SCORE = -99
+MAX_TOY_TRACKER_SCORE = 999
+MAX_TOY_WHITEBOARD_STROKES = 200
+MAX_TOY_WHITEBOARD_POINTS = 128
+MAX_TOY_WHITEBOARD_WIDTH = 10
+MIN_TOY_TIMER_MS = 10_000
+MAX_TOY_TIMER_MS = 10_800_000
 _TOY_ACTION_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 
@@ -86,6 +97,108 @@ def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     return math.isfinite(float(value))
+
+
+def _parse_iso_to_ms(value: str) -> int:
+    iso = value.strip()
+    if iso.endswith(("Z", "z")):
+        iso = iso[:-1] + "+00:00"
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(round(dt.timestamp() * 1000))
+
+
+def _normalize_tracker_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    for alias, canonical in (
+        ("entry_id", "id"),
+        ("name", "label"),
+        ("initiative", "score"),
+    ):
+        if alias in out:
+            val = out.pop(alias)
+            if canonical not in out:
+                out[canonical] = val
+    return out
+
+
+def _normalize_toy_data(toy_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    out = dict(data)
+    if toy_id == "turn_tracker":
+        if isinstance(out.get("order"), list):
+            out["order"] = [
+                _normalize_tracker_entry(item) if isinstance(item, dict) else item
+                for item in out["order"]
+            ]
+        out = _normalize_tracker_entry(out)
+    elif toy_id == "timer" and "ends_at_ms" not in out and "ends_at" in out:
+        raw_ends_at = out.pop("ends_at")
+        if raw_ends_at is None:
+            out["ends_at_ms"] = None
+        elif _is_strict_int(raw_ends_at):
+            out["ends_at_ms"] = raw_ends_at
+        elif isinstance(raw_ends_at, str):
+            out["ends_at_ms"] = _parse_iso_to_ms(raw_ends_at)
+        else:
+            raise ValueError("timer.ends_at must be an ISO-8601 string, integer ms, or null")
+    return out
+
+
+def _validate_tracker_entry(entry: dict[str, Any]) -> None:
+    for id_key in ("id", "entry_id"):
+        if id_key in entry and not isinstance(entry[id_key], str):
+            raise ValueError(f"turn_tracker.{id_key} must be a string")
+    for label_key in ("label", "name"):
+        if label_key in entry and not isinstance(entry[label_key], str):
+            raise ValueError(f"turn_tracker.{label_key} must be a string")
+    for score_key in ("score", "initiative"):
+        if score_key in entry:
+            score = entry[score_key]
+            if not _is_strict_int(score) or not (
+                MIN_TOY_TRACKER_SCORE <= score <= MAX_TOY_TRACKER_SCORE
+            ):
+                raise ValueError(
+                    f"turn_tracker.{score_key} must be an int in "
+                    f"{MIN_TOY_TRACKER_SCORE}..{MAX_TOY_TRACKER_SCORE}"
+                )
+
+
+def _validate_whiteboard_stroke(stroke: dict[str, Any]) -> None:
+    if "color_slot" in stroke:
+        slot = stroke["color_slot"]
+        if not isinstance(slot, str) or slot not in WHITEBOARD_COLOR_SLOTS:
+            raise ValueError(
+                f"whiteboard.color_slot must be one of {sorted(WHITEBOARD_COLOR_SLOTS)}, "
+                f"got {slot!r}"
+            )
+    if "color" in stroke and (
+        not isinstance(stroke["color"], str) or not _HEX_COLOR_RE.fullmatch(stroke["color"])
+    ):
+        raise ValueError(f"whiteboard.color must be #RRGGBB hex, got {stroke['color']!r}")
+    if "width" in stroke:
+        w = stroke["width"]
+        if not _is_finite_number(w) or not (1 <= float(w) <= MAX_TOY_WHITEBOARD_WIDTH):
+            raise ValueError(f"whiteboard.width must be 1..{MAX_TOY_WHITEBOARD_WIDTH}")
+    if "points" in stroke:
+        pts = stroke["points"]
+        if not isinstance(pts, list) or len(pts) > MAX_TOY_WHITEBOARD_POINTS:
+            raise ValueError(
+                f"whiteboard.points must be a list of <= {MAX_TOY_WHITEBOARD_POINTS} points"
+            )
+        for pt in pts:
+            if (
+                not isinstance(pt, list)
+                or len(pt) != 2
+                or not _is_finite_number(pt[0])
+                or not _is_finite_number(pt[1])
+            ):
+                raise ValueError(
+                    "whiteboard.points entries must be [x, y] finite number pairs"
+                )
+            x, y = float(pt[0]), float(pt[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError("whiteboard.points coordinates must be in [0.0..1.0]")
 
 
 def _validate_hex_color(color: str | None) -> str | None:
@@ -329,8 +442,22 @@ class ToyEvent:
                         f"dice_tray.modifier must be an int in "
                         f"-{MAX_TOY_DICE_MODIFIER}..{MAX_TOY_DICE_MODIFIER}"
                     )
-            if "total" in d and not _is_strict_int(d["total"]):
-                raise ValueError("dice_tray.total must be an integer")
+            if "total" in d:
+                total = d["total"]
+                if not _is_strict_int(total):
+                    raise ValueError("dice_tray.total must be an integer")
+                if "results" in d:
+                    expected = sum(d["results"]) + d.get("modifier", 0)
+                    if total != expected:
+                        raise ValueError(
+                            f"dice_tray.total mismatch: expected {expected}, got {total}"
+                        )
+            if "history" in d:
+                history = d["history"]
+                if not isinstance(history, list) or len(history) > MAX_TOY_DICE_HISTORY:
+                    raise ValueError(
+                        f"dice_tray.history must be a list of <= {MAX_TOY_DICE_HISTORY} entries"
+                    )
         elif self.toy_id == "turn_tracker":
             if "order" in d:
                 order = d["order"]
@@ -338,8 +465,11 @@ class ToyEvent:
                     raise ValueError(
                         f"turn_tracker.order must be a list of <= {MAX_TOY_TRACKER_ORDER} entries"
                     )
-                if not all(isinstance(item, dict) for item in order):
-                    raise ValueError("turn_tracker.order entries must be objects")
+                for item in order:
+                    if not isinstance(item, dict):
+                        raise ValueError("turn_tracker.order entries must be objects")
+                    _validate_tracker_entry(item)
+            _validate_tracker_entry(d)
             if "active_index" in d and (
                 not _is_strict_int(d["active_index"]) or d["active_index"] < 0
             ):
@@ -347,39 +477,43 @@ class ToyEvent:
             if "round" in d and (not _is_strict_int(d["round"]) or d["round"] < 1):
                 raise ValueError("turn_tracker.round must be an integer >= 1")
         elif self.toy_id == "whiteboard":
-            if "color" in d and (
-                not isinstance(d["color"], str) or not _HEX_COLOR_RE.fullmatch(d["color"])
-            ):
-                raise ValueError(f"whiteboard.color must be #RRGGBB hex, got {d['color']!r}")
-            if "width" in d:
-                w = d["width"]
-                if not _is_finite_number(w) or not (1 <= float(w) <= MAX_TOY_WHITEBOARD_WIDTH):
-                    raise ValueError(f"whiteboard.width must be 1..{MAX_TOY_WHITEBOARD_WIDTH}")
-            if "points" in d:
-                pts = d["points"]
-                if not isinstance(pts, list) or len(pts) > MAX_TOY_WHITEBOARD_POINTS:
+            _validate_whiteboard_stroke(d)
+            if "strokes" in d:
+                strokes = d["strokes"]
+                if not isinstance(strokes, list) or len(strokes) > MAX_TOY_WHITEBOARD_STROKES:
                     raise ValueError(
-                        f"whiteboard.points must be a list of <= {MAX_TOY_WHITEBOARD_POINTS} points"
+                        f"whiteboard.strokes must be a list of <= "
+                        f"{MAX_TOY_WHITEBOARD_STROKES} strokes"
                     )
-                for pt in pts:
-                    if (
-                        not isinstance(pt, list)
-                        or len(pt) != 2
-                        or not _is_finite_number(pt[0])
-                        or not _is_finite_number(pt[1])
-                    ):
-                        raise ValueError(
-                            "whiteboard.points entries must be [x, y] finite number pairs"
-                        )
+                for stroke in strokes:
+                    if not isinstance(stroke, dict):
+                        raise ValueError("whiteboard.strokes entries must be objects")
+                    _validate_whiteboard_stroke(stroke)
         elif self.toy_id == "timer":
             if "duration_ms" in d:
                 dur = d["duration_ms"]
-                if not _is_strict_int(dur) or not (0 <= dur <= MAX_TOY_TIMER_MS):
-                    raise ValueError(f"timer.duration_ms must be an int in 0..{MAX_TOY_TIMER_MS}")
+                if not _is_strict_int(dur) or not (MIN_TOY_TIMER_MS <= dur <= MAX_TOY_TIMER_MS):
+                    raise ValueError(
+                        f"timer.duration_ms must be an int in "
+                        f"{MIN_TOY_TIMER_MS}..{MAX_TOY_TIMER_MS}"
+                    )
             if "remaining_ms" in d:
                 rem = d["remaining_ms"]
                 if not _is_strict_int(rem) or not (0 <= rem <= MAX_TOY_TIMER_MS):
                     raise ValueError(f"timer.remaining_ms must be an int in 0..{MAX_TOY_TIMER_MS}")
+            if "ends_at_ms" in d:
+                ends_at_ms = d["ends_at_ms"]
+                if ends_at_ms is not None and (not _is_strict_int(ends_at_ms) or ends_at_ms < 0):
+                    raise ValueError("timer.ends_at_ms must be a non-negative integer or null")
+            if "ends_at" in d:
+                ends_at = d["ends_at"]
+                if ends_at is not None:
+                    if isinstance(ends_at, str):
+                        _parse_iso_to_ms(ends_at)
+                    elif not _is_strict_int(ends_at) or ends_at < 0:
+                        raise ValueError(
+                            "timer.ends_at must be an ISO-8601 string, non-negative int, or null"
+                        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -397,10 +531,11 @@ class ToyEvent:
             raise ValueError("ToyEvent requires string 'toy_id' and 'action'")
         if not isinstance(data, dict):
             raise ValueError("ToyEvent.data must be a dict")
+        normalized = _normalize_toy_data(toy_id, data)
         return cls(
             toy_id=toy_id,  # type: ignore[arg-type]
             action=action,
-            data=dict(data),
+            data=normalized,
             summary_body=summary_body,
         )
 
@@ -549,10 +684,11 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
                 k: v for k, v in data.items() if k not in {"v", "kind", "body", "toy", "action"}
             }
             try:
+                normalized = _normalize_toy_data(raw_toy, toy_data)
                 toy = ToyEvent(
                     toy_id=raw_toy,  # type: ignore[arg-type]
                     action=raw_action,
-                    data=toy_data,
+                    data=normalized,
                     summary_body=body,
                 )
             except (KeyError, ValueError, TypeError):

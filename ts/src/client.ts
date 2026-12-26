@@ -377,14 +377,17 @@ export class CampfireClient {
   }
 
   async addGroupDmMember(dmId: string, userId: string): Promise<DmThread> {
-    const r = await this.request<any>("POST", `/api/v1/dms/${dmId}/members`, {
+    const r = await this.request<any>("POST", `/api/v1/dms/${encodeURIComponent(dmId)}/members`, {
       body: { user_id: userId },
     });
     return this.parseDmThread(r);
   }
 
   async removeGroupDmMember(dmId: string, userId: string): Promise<void> {
-    await this.request<void>("DELETE", `/api/v1/dms/${dmId}/members/${userId}`);
+    await this.request<void>(
+      "DELETE",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/members/${encodeURIComponent(userId)}`,
+    );
   }
 
   async updateGroupDmName(
@@ -397,7 +400,7 @@ export class CampfireClient {
         "nameCiphertextB64 and nameNonceB64 must both be provided or both omitted",
       );
     }
-    const r = await this.request<any>("PATCH", `/api/v1/dms/${dmId}`, {
+    const r = await this.request<any>("PATCH", `/api/v1/dms/${encodeURIComponent(dmId)}`, {
       body: {
         name_ciphertext_b64: nameCiphertextB64,
         name_nonce_b64: nameNonceB64,

@@ -35,6 +35,7 @@ import re
 import stat
 import struct
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +54,13 @@ MAX_SINGLE_ENTRY_BYTES = 32 * MIB
 
 ALLOWED_EXTENSIONS = frozenset({".json", ".glb", ".tmj", ".png", ".webp"})
 ALLOWED_ZIP_METHODS = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+
+# ZIP / ZIP64 signatures and extra field tag
+ZIP_LFH_SIG = b"PK\x03\x04"
+ZIP_EOCD_SIG = b"PK\x05\x06"
+ZIP64_EOCD_SIG = struct.pack("<I", 0x06064B50)  # b"PK\x06\x06"
+ZIP64_LOCATOR_SIG = struct.pack("<I", 0x07064B50)  # b"PK\x06\x07"
+ZIP64_EXTRA_TAG = 0x0001
 
 SCENE_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -324,6 +332,8 @@ def validate_entry_path(raw_name: str) -> tuple[str | None, str | None]:
         return None, f"Entry path must not start with '/': {raw_name!r}"
     if WINDOWS_DRIVE_RE.match(raw_name):
         return None, f"Entry path must not contain a drive prefix: {raw_name!r}"
+    if ":" in raw_name:
+        return None, f"Entry path must not contain ':': {raw_name!r}"
 
     parts = raw_name.split("/")
     for part in parts:
@@ -803,9 +813,19 @@ def validate_tmj_bytes(
         if resolved in seen_images:
             return
         seen_images.add(resolved)
-        dims = parse_image_dimensions(entries[resolved])
+        img_bytes = entries[resolved]
+        ext = posixpath.splitext(resolved)[1].lower()
+        if ext == ".png":
+            dims = parse_png_dimensions(img_bytes)
+        elif ext == ".webp":
+            dims = parse_webp_dimensions(img_bytes)
+        else:
+            dims = None
         if dims is None:
-            errors.append(f"{label}: Tileset image {resolved!r} has invalid/corrupt header.")
+            errors.append(
+                f"{label}: Tileset image {resolved!r} has invalid/corrupt or mismatched "
+                f"{ext} header (only PNG/WebP allowed)."
+            )
             return
         w, h = dims
         if w > MAX_IMAGE_DIMENSION or h > MAX_IMAGE_DIMENSION:
@@ -879,6 +899,89 @@ def _read_entry_bounded(
     return b"".join(chunks), None
 
 
+def _has_zip64_extra_field(extra: bytes) -> bool:
+    """Return True if a ZIP extra-field buffer contains the ZIP64 tag (0x0001)."""
+    pos = 0
+    total = len(extra)
+    while pos + 4 <= total:
+        tag, size = struct.unpack("<HH", extra[pos : pos + 4])
+        pos += 4
+        if tag == ZIP64_EXTRA_TAG:
+            return True
+        if pos + size > total:
+            break
+        pos += size
+    return False
+
+
+def _detect_zip64_eocd_errors(path: Path) -> list[str]:
+    """Reject ZIP64 EOCD64 records/locators (0x06064b50/0x07064b50) before opening zipfile."""
+    errors: list[str] = []
+    file_size = path.stat().st_size
+    if file_size < 22:
+        return errors
+    tail_len = min(file_size, 65557 + 128)
+    with open(path, "rb") as fh:
+        fh.seek(file_size - tail_len)
+        tail = fh.read(tail_len)
+
+        eocd_rel = tail.rfind(ZIP_EOCD_SIG)
+        if eocd_rel < 0:
+            return errors
+        eocd_abs = file_size - tail_len + eocd_rel
+        if eocd_rel + 22 <= len(tail):
+            cd_size, cd_offset = struct.unpack("<II", tail[eocd_rel + 12 : eocd_rel + 20])
+            if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+                errors.append("Archive uses disallowed ZIP64 EOCD sentinel values.")
+            if cd_offset != 0xFFFFFFFF and cd_size != 0xFFFFFFFF:
+                post_cd_start = cd_offset + cd_size
+                if 0 <= post_cd_start <= eocd_abs:
+                    fh.seek(post_cd_start)
+                    post_cd = fh.read(file_size - post_cd_start)
+                    if ZIP64_EOCD_SIG in post_cd:
+                        errors.append(
+                            "Archive contains disallowed ZIP64 EOCD record (0x06064b50)."
+                        )
+                    if ZIP64_LOCATOR_SIG in post_cd:
+                        errors.append(
+                            "Archive contains disallowed ZIP64 EOCD locator (0x07064b50)."
+                        )
+        if eocd_rel >= 20 and tail[eocd_rel - 20 : eocd_rel - 16] == ZIP64_LOCATOR_SIG:
+            msg = "Archive contains disallowed ZIP64 EOCD locator (0x07064b50)."
+            if msg not in errors:
+                errors.append(msg)
+    return errors
+
+
+def _detect_zip64_entry_errors(path: Path, infos: list[zipfile.ZipInfo]) -> list[str]:
+    """Reject ZIP64 size sentinels and extra-field tag 0x0001 in CD and local file headers."""
+    errors: list[str] = []
+    with open(path, "rb") as fh:
+        for info in infos:
+            if info.file_size == 0xFFFFFFFF or info.compress_size == 0xFFFFFFFF:
+                errors.append(f"Entry {info.filename!r} uses disallowed ZIP64 size sentinel.")
+            if _has_zip64_extra_field(info.extra):
+                errors.append(
+                    f"Entry {info.filename!r} contains disallowed ZIP64 extra field (0x0001)."
+                )
+            # Also inspect the Local File Header extra field for tag 0x0001
+            fh.seek(info.header_offset)
+            lfh = fh.read(30)
+            if len(lfh) == 30 and lfh[:4] == ZIP_LFH_SIG:
+                lfh_name_len, lfh_extra_len = struct.unpack("<HH", lfh[26:30])
+                if lfh_extra_len > 0:
+                    fh.seek(info.header_offset + 30 + lfh_name_len)
+                    lfh_extra = fh.read(lfh_extra_len)
+                    if _has_zip64_extra_field(lfh_extra):
+                        msg = (
+                            f"Entry {info.filename!r} contains disallowed ZIP64 extra field "
+                            f"(0x0001) in local header."
+                        )
+                        if msg not in errors:
+                            errors.append(msg)
+    return errors
+
+
 def validate_cfroom(path: str | Path) -> ValidationReport:
     """Validate a ``.cfroom`` bundle and return a detailed :class:`ValidationReport`."""
     p = Path(path)
@@ -898,6 +1001,11 @@ def validate_cfroom(path: str | Path) -> ValidationReport:
         )
         return report
 
+    zip64_eocd_errors = _detect_zip64_eocd_errors(p)
+    if zip64_eocd_errors:
+        report.errors.extend(zip64_eocd_errors)
+        return report
+
     try:
         zf_ctx = zipfile.ZipFile(p, "r")
     except (zipfile.BadZipFile, OSError) as exc:
@@ -910,6 +1018,11 @@ def validate_cfroom(path: str | Path) -> ValidationReport:
 
     with zf_ctx as zf:
         infos = zf.infolist()
+        zip64_entry_errors = _detect_zip64_entry_errors(p, infos)
+        if zip64_entry_errors:
+            report.errors.extend(zip64_entry_errors)
+            return report
+
         if len(infos) > MAX_ENTRIES:
             report.errors.append(
                 f"Archive entry count {len(infos)} exceeds cap of {MAX_ENTRIES}."
@@ -1070,7 +1183,13 @@ def pack_cfroom(source_dir: str | Path, output_path: str | Path) -> ValidationRe
     files_to_pack.sort(key=lambda pair: pair[0])
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out.with_suffix(out.suffix + ".tmp")
+    with tempfile.NamedTemporaryFile(
+        dir=out.parent,
+        prefix=f".{out.stem}.",
+        suffix=out.suffix + ".tmp",
+        delete=False,
+    ) as tmp_fh:
+        tmp_out = Path(tmp_fh.name)
 
     try:
         with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:

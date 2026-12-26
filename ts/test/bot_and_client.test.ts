@@ -478,9 +478,53 @@ test("ToyEvent validation bounds, roundtrip, and flat v0.8 fallback", () => {
   assert.equal(flat.toy?.action, "start");
   assert.equal(flat.toy?.data.duration_ms, 300000);
 
+  // Aligned turn_tracker actions & defensive alias normalization
+  for (const act of ["add", "remove", "sort_desc", "next", "set", "start", "advance", "reset", "clear"]) {
+    validateToyEvent({ toy_id: "turn_tracker", action: act, data: {} });
+  }
+  const ttAlias = parseMessageEnvelope(
+    Buffer.from(
+      JSON.stringify({
+        v: 1,
+        kind: "toy_event",
+        toy: "turn_tracker",
+        action: "add",
+        order: [{ entry_id: "e1", name: "Bob", initiative: 18 }],
+      }),
+    ),
+  );
+  assert.deepEqual(ttAlias.toy?.data.order, [{ id: "e1", label: "Bob", score: 18 }]);
+
+  // Whiteboard undo + color_slot
+  validateToyEvent({
+    toy_id: "whiteboard",
+    action: "stroke",
+    data: { color_slot: "accent", width: 5, points: [[0, 0], [1, 1]] },
+  });
+  validateToyEvent({ toy_id: "whiteboard", action: "undo", data: {} });
+
+  // Timer ISO ends_at parsed defensively to ends_at_ms
+  const timerIso = parseMessageEnvelope(
+    Buffer.from(
+      JSON.stringify({
+        v: 1,
+        kind: "toy_event",
+        toy: "timer",
+        action: "start",
+        duration_ms: 60_000,
+        remaining_ms: 60_000,
+        ends_at: "2026-12-26T19:00:00Z",
+      }),
+    ),
+  );
+  assert.equal("ends_at" in (timerIso.toy?.data ?? {}), false);
+  assert.equal(typeof timerIso.toy?.data.ends_at_ms, "number");
+
   // Bounds checks
   assert.throws(() => validateToyEvent({ toy_id: "bogus" as any, action: "start", data: {} }), /toy_id/);
   assert.throws(() => validateToyEvent({ toy_id: "timer", action: "explode", data: {} }), /action/);
+  assert.throws(() => validateToyEvent({ toy_id: "timer", action: "resume", data: {} }), /action/);
+  assert.throws(() => validateToyEvent({ toy_id: "whiteboard", action: "erase", data: {} }), /action/);
   assert.throws(
     () =>
       validateToyEvent({
@@ -505,11 +549,15 @@ test("ToyEvent validation bounds, roundtrip, and flat v0.8 fallback", () => {
     /bytes/,
   );
   assert.throws(
+    () => validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { color_slot: "neon" } }),
+    /color_slot/,
+  );
+  assert.throws(
     () => validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { color: "red" } }),
     /color/,
   );
   assert.throws(
-    () => validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { width: 99 } }),
+    () => validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { width: 11 } }),
     /width/,
   );
   assert.throws(
@@ -518,7 +566,33 @@ test("ToyEvent validation bounds, roundtrip, and flat v0.8 fallback", () => {
     /finite/,
   );
   assert.throws(
-    () => validateToyEvent({ toy_id: "timer", action: "start", data: { duration_ms: 86_400_001 } }),
+    () => validateToyEvent({ toy_id: "whiteboard", action: "stroke", data: { points: [[1.2, 0]] } }),
+    /0\.0\.\.1\.0/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({
+        toy_id: "whiteboard",
+        action: "stroke",
+        data: { points: Array.from({ length: 129 }, () => [0.1, 0.1]) },
+      }),
+    /128/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({
+        toy_id: "whiteboard",
+        action: "stroke",
+        data: { strokes: Array.from({ length: 201 }, () => ({})) },
+      }),
+    /200/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "timer", action: "start", data: { duration_ms: 9_999 } }),
+    /duration_ms/,
+  );
+  assert.throws(
+    () => validateToyEvent({ toy_id: "timer", action: "start", data: { duration_ms: 10_800_001 } }),
     /duration_ms/,
   );
   assert.throws(
@@ -527,12 +601,48 @@ test("ToyEvent validation bounds, roundtrip, and flat v0.8 fallback", () => {
   );
   assert.throws(
     () =>
+      validateToyEvent({
+        toy_id: "turn_tracker",
+        action: "set",
+        data: { order: Array.from({ length: 33 }, (_, i) => ({ id: String(i), label: "X", score: i })) },
+      }),
+    /32/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({
+        toy_id: "turn_tracker",
+        action: "set",
+        data: { order: [{ id: "1", label: "X", score: -100 }] },
+      }),
+    /score/,
+  );
+  assert.throws(
+    () =>
       validateToyEvent({ toy_id: "dice_tray", action: "roll", data: { results: Array(101).fill(1) } }),
     /results/,
   );
   assert.throws(
-    () => validateToyEvent({ toy_id: "dice_tray", action: "roll", data: { modifier: 10_001 } }),
+    () => validateToyEvent({ toy_id: "dice_tray", action: "roll", data: { modifier: 1_000 } }),
     /modifier/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({
+        toy_id: "dice_tray",
+        action: "roll",
+        data: { results: [3, 4], modifier: 2, total: 99 },
+      }),
+    /total mismatch/,
+  );
+  assert.throws(
+    () =>
+      validateToyEvent({
+        toy_id: "dice_tray",
+        action: "roll",
+        data: { history: Array.from({ length: 51 }, () => ({})) },
+      }),
+    /history/,
   );
 });
 
@@ -750,4 +860,25 @@ test("CampfireBot onToyEvent signature gate and Group DM client helpers", async 
   await client.removeGroupDmMember(dmId, u4);
   await assert.rejects(() => client.updateGroupDmName(dmId, null, "AQIDBAUGBwgJCgsM"), /both/);
   assert.deepEqual(dmCalls, ["CREATE", "ADD", "PATCH", "DELETE"]);
+
+  // Verify Group DM URL path segments are percent-encoded
+  const encodedPaths: string[] = [];
+  const encodeClient = new CampfireClient("https://campfire.test", {
+    botToken: "cfb_enc",
+    fetchImpl: async (input) => {
+      const rawUrl = String(input);
+      encodedPaths.push(rawUrl.replace("https://campfire.test", ""));
+      return new Response(rawUrl.includes("/members/") ? null : JSON.stringify(mockDm([aliceId])), {
+        status: rawUrl.includes("/members/") ? 204 : 200,
+      });
+    },
+  });
+  await encodeClient.addGroupDmMember("dm/a?b", "user/x#y");
+  await encodeClient.updateGroupDmName("dm/a?b", null, null);
+  await encodeClient.removeGroupDmMember("dm/a?b", "user/x#y");
+  assert.deepEqual(encodedPaths, [
+    "/api/v1/dms/dm%2Fa%3Fb/members",
+    "/api/v1/dms/dm%2Fa%3Fb",
+    "/api/v1/dms/dm%2Fa%3Fb/members/user%2Fx%23y",
+  ]);
 });

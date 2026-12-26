@@ -290,6 +290,8 @@ def test_pack_validate_2d(tmp_path: Path) -> None:
         ("bad\nname.png", "control"),
         ("bad\x7fname.png", "control"),
         ("C:/windows/file.png", "drive prefix"),
+        ("foo:bar.png", "':'"),
+        ("sub/stream:data.json", "':'"),
         ("evil.gd", "Disallowed file extension"),
         ("evil.gdshader", "Disallowed file extension"),
         ("evil.exe", "Disallowed file extension"),
@@ -315,6 +317,39 @@ def test_validate_entry_path_rejects_null_byte() -> None:
     norm, err = cfroom_cli.validate_entry_path("bad\x00name.png")
     assert norm is None
     assert err is not None and "null" in err.lower()
+
+
+def test_archive_rejects_zip64_extra_field_and_eocd64(tmp_path: Path) -> None:
+    # 1. ZIP64 extra field tag 0x0001 inside Central Directory / Local File Header
+    z_extra = tmp_path / "zip64_extra.cfroom"
+    with zipfile.ZipFile(z_extra, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo("manifest.json")
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.extra = struct.pack("<HHQ", 0x0001, 8, 123)
+        zf.writestr(info, json.dumps(_valid_manifest()).encode("utf-8"))
+    report_extra = cfroom_cli.validate_cfroom(z_extra)
+    assert not report_extra.ok
+    assert any("0x0001" in err for err in report_extra.errors), report_extra.errors
+
+    # 2. EOCD64 record (0x06064b50) + locator (0x07064b50) injected before standard EOCD
+    z_base = _write_zip(
+        tmp_path / "base.cfroom",
+        [("manifest.json", json.dumps(_valid_manifest()).encode("utf-8"), 0o100644)],
+    )
+    raw = bytearray(z_base.read_bytes())
+    eocd_off = raw.rfind(b"PK\x05\x06")
+    assert eocd_off >= 0
+    eocd64_record = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, 0, 0)
+    eocd64_locator = struct.pack("<IIQI", 0x07064B50, 0, eocd_off, 1)
+    z_eocd64 = tmp_path / "zip64_eocd.cfroom"
+    z_eocd64.write_bytes(
+        bytes(raw[:eocd_off]) + eocd64_record + eocd64_locator + bytes(raw[eocd_off:])
+    )
+    report_eocd64 = cfroom_cli.validate_cfroom(z_eocd64)
+    assert not report_eocd64.ok
+    assert any("0x06064b50" in err or "0x07064b50" in err for err in report_eocd64.errors), (
+        report_eocd64.errors
+    )
 
 
 def test_archive_rejects_symlink(tmp_path: Path) -> None:
@@ -593,6 +628,32 @@ def test_tmj_validation_caps_and_external_uris() -> None:
         json.dumps(bad).encode(), "map.tmj", {"huge.png": _make_png(2049, 16)}, errs, []
     )
     assert any("2049x16" in e for e in errs)
+
+    # Reject JPEG magic bytes disguised as .png or .webp tileset
+    fake_jpeg = (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xc0\x00\x0b\x08\x00\x10\x00\x10\x01\xff\xd9"
+    )
+    errs = []
+    bad = _valid_tmj(image="disguised.png")
+    cfroom_cli.validate_tmj_bytes(
+        json.dumps(bad).encode(), "map.tmj", {"disguised.png": fake_jpeg}, errs, []
+    )
+    assert any("PNG/WebP" in e for e in errs)
+
+    errs = []
+    bad = _valid_tmj(image="disguised.webp")
+    cfroom_cli.validate_tmj_bytes(
+        json.dumps(bad).encode(), "map.tmj", {"disguised.webp": fake_jpeg}, errs, []
+    )
+    assert any("PNG/WebP" in e for e in errs)
+
+    # Reject WebP magic bytes inside .png tileset
+    errs = []
+    bad = _valid_tmj(image="mismatch.png")
+    cfroom_cli.validate_tmj_bytes(
+        json.dumps(bad).encode(), "map.tmj", {"mismatch.png": _make_webp_vp8l(32, 32)}, errs, []
+    )
+    assert any("PNG/WebP" in e for e in errs)
 
     # Total RGBA8 VRAM > 32 MiB (3 x 2048x2048 = 48 MiB)
     errs = []

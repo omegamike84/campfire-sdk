@@ -605,7 +605,10 @@ def test_toy_event_validation_bounds_and_roundtrip() -> None:
     assert flat.toy.action == "start"
     assert flat.toy.data["duration_ms"] == 300000
 
-    # Valid turn_tracker & whiteboard events
+    # Valid turn_tracker (all canonical actions + alias normalization on parse)
+    for act in ("add", "remove", "sort_desc", "next", "set", "start", "advance", "reset", "clear"):
+        assert ToyEvent(toy_id="turn_tracker", action=act, data={}).action == act
+
     tt = ToyEvent(
         toy_id="turn_tracker",
         action="start",
@@ -618,24 +621,64 @@ def test_toy_event_validation_bounds_and_roundtrip() -> None:
     )
     assert parse_message_envelope(build_toy_event_envelope(tt).to_bytes()).toy == tt
 
+    tt_alias = parse_message_envelope(
+        json.dumps(
+            {
+                "v": 1,
+                "kind": "toy_event",
+                "toy": "turn_tracker",
+                "action": "add",
+                "order": [{"entry_id": "e1", "name": "Bob", "initiative": 18}],
+            }
+        ).encode("utf-8")
+    )
+    assert tt_alias.toy is not None
+    assert tt_alias.toy.data["order"] == [{"id": "e1", "label": "Bob", "score": 18}]
+
+    # Valid whiteboard with color_slot, width 1..10, and normalized [0..1] coords
     wb = ToyEvent(
         toy_id="whiteboard",
         action="stroke",
         data={
             "board_id": str(uuid4()),
             "stroke_id": str(uuid4()),
+            "color_slot": "accent",
             "color": "#ff9e3d",
             "width": 3,
             "points": [[0.1, 0.2], [0.3, 0.4]],
         },
     )
     assert parse_message_envelope(build_toy_event_envelope(wb).to_bytes()).toy == wb
+    assert ToyEvent(toy_id="whiteboard", action="undo", data={}).action == "undo"
+
+    # Timer accepts ISO ends_at defensively and converts to canonical ends_at_ms
+    timer_iso = parse_message_envelope(
+        json.dumps(
+            {
+                "v": 1,
+                "kind": "toy_event",
+                "toy": "timer",
+                "action": "start",
+                "duration_ms": 60_000,
+                "remaining_ms": 60_000,
+                "ends_at": "2026-12-26T19:00:00Z",
+            }
+        ).encode("utf-8")
+    )
+    assert timer_iso.toy is not None
+    assert "ends_at" not in timer_iso.toy.data
+    assert isinstance(timer_iso.toy.data["ends_at_ms"], int)
+    assert timer_iso.toy.data["ends_at_ms"] > 0
 
     # Invalid toy_id / action / bounds
     with pytest.raises(ValueError, match="toy_id"):
         ToyEvent(toy_id="unknown_toy", action="start", data={})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="action"):
         ToyEvent(toy_id="timer", action="explode", data={})
+    with pytest.raises(ValueError, match="action"):
+        ToyEvent(toy_id="timer", action="resume", data={})
+    with pytest.raises(ValueError, match="action"):
+        ToyEvent(toy_id="whiteboard", action="erase", data={})
     with pytest.raises(ValueError, match="summary_body"):
         ToyEvent(toy_id="dice_tray", action="roll", data={}, summary_body="x" * 513)
     with pytest.raises(ValueError, match="depth"):
@@ -644,18 +687,48 @@ def test_toy_event_validation_bounds_and_roundtrip() -> None:
         ToyEvent(toy_id="dice_tray", action="roll", data={"blob": "a" * 8200})
     with pytest.raises(ValueError, match="finite"):
         ToyEvent(toy_id="whiteboard", action="stroke", data={"points": [[float("nan"), 0.1]]})
+    with pytest.raises(ValueError, match="0.0..1.0"):
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"points": [[1.5, 0.1]]})
+    with pytest.raises(ValueError, match="128"):
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"points": [[0.1, 0.1]] * 129})
+    with pytest.raises(ValueError, match="200"):
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"strokes": [{}] * 201})
+    with pytest.raises(ValueError, match="color_slot"):
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"color_slot": "neon"})
     with pytest.raises(ValueError, match="color"):
         ToyEvent(toy_id="whiteboard", action="stroke", data={"color": "red"})
     with pytest.raises(ValueError, match="width"):
-        ToyEvent(toy_id="whiteboard", action="stroke", data={"width": 64})
+        ToyEvent(toy_id="whiteboard", action="stroke", data={"width": 11})
     with pytest.raises(ValueError, match="duration_ms"):
-        ToyEvent(toy_id="timer", action="start", data={"duration_ms": 86_400_001})
+        ToyEvent(toy_id="timer", action="start", data={"duration_ms": 9_999})
+    with pytest.raises(ValueError, match="duration_ms"):
+        ToyEvent(toy_id="timer", action="start", data={"duration_ms": 10_800_001})
     with pytest.raises(ValueError, match="round"):
         ToyEvent(toy_id="turn_tracker", action="start", data={"round": 0})
+    with pytest.raises(ValueError, match="32"):
+        ToyEvent(
+            toy_id="turn_tracker",
+            action="set",
+            data={"order": [{"id": str(i), "label": "X", "score": i} for i in range(33)]},
+        )
+    with pytest.raises(ValueError, match="score"):
+        ToyEvent(
+            toy_id="turn_tracker",
+            action="set",
+            data={"order": [{"id": "1", "label": "X", "score": -100}]},
+        )
     with pytest.raises(ValueError, match="results"):
         ToyEvent(toy_id="dice_tray", action="roll", data={"results": [1] * 101})
     with pytest.raises(ValueError, match="modifier"):
-        ToyEvent(toy_id="dice_tray", action="roll", data={"modifier": 10_001})
+        ToyEvent(toy_id="dice_tray", action="roll", data={"modifier": 1_000})
+    with pytest.raises(ValueError, match="total mismatch"):
+        ToyEvent(
+            toy_id="dice_tray",
+            action="roll",
+            data={"results": [3, 4], "modifier": 2, "total": 99},
+        )
+    with pytest.raises(ValueError, match="history"):
+        ToyEvent(toy_id="dice_tray", action="roll", data={"history": [{}] * 51})
     with pytest.raises(ValueError, match="integers"):
         ToyEvent(toy_id="dice_tray", action="roll", data={"results": [True]})
 
