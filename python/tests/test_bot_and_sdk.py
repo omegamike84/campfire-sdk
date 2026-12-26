@@ -1,0 +1,557 @@
+"""Unit, security, bot, and reference-example tests for campfire-sdk (Python)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from campfire_sdk import (
+    ActionButton,
+    CampfireBot,
+    CampfireClient,
+    CommandOption,
+    CommandSpec,
+    DeviceKey,
+    Embed,
+    EmbedField,
+    TofuKeyMismatchError,
+    TofuPinStore,
+    build_command_envelope,
+    build_embed_envelope,
+    crypto,
+    load_or_generate_bot_keys,
+    parse_message_envelope,
+    validate_ws_url,
+)
+from campfire_sdk.cli import main as cli_main
+
+
+def _load_example(name: str):
+    path = Path(__file__).resolve().parents[2] / "examples" / "python" / name
+    spec = importlib.util.spec_from_file_location(name.removesuffix(".py"), path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_embed_envelope_and_unknown_kind_fallback() -> None:
+    embed = Embed(
+        title="Roll Result",
+        description="4d6kh3+2",
+        color="#f59e0b",
+        fields=(EmbedField(name="Total", value="17", inline=True),),
+        buttons=(
+            ActionButton(
+                custom_id="roll_again:4d6kh3+2",
+                label="Roll Again",
+                style="primary",
+            ),
+        ),
+    )
+    env = build_embed_envelope(embed)
+    wire = json.loads(env.to_bytes())
+    assert wire["embed"]["buttons"][0] == {
+        "id": "roll_again:4d6kh3+2",
+        "label": "Roll Again",
+        "style": "accent",
+    }
+    assert wire["buttons"][0]["id"] == "roll_again:4d6kh3+2"
+    parsed = parse_message_envelope(env.to_bytes())
+    assert parsed.kind == "embed"
+    assert parsed.embed is not None
+    assert parsed.embed.title == "Roll Result"
+    assert parsed.buttons[0].id == "roll_again:4d6kh3+2"
+    assert parsed.buttons[0].custom_id == "roll_again:4d6kh3+2"
+    assert parsed.buttons[0].style == "accent"
+
+    # Legacy alias normalization
+    assert ActionButton(custom_id="b1", label="S", style="secondary").to_dict()["style"] == (
+        "default"
+    )
+    assert ActionButton(custom_id="b2", label="Ok", style="success").to_dict()["style"] == (
+        "accent"
+    )
+    assert ActionButton.from_dict({"id": "x1", "label": "Go", "style": "primary"}).style == "accent"
+
+    # Canonical command envelope accepts string args
+    cmd_env = build_command_envelope("roll", "2d6+3")
+    parsed_cmd = parse_message_envelope(cmd_env.to_bytes())
+    assert parsed_cmd.kind == "command"
+    assert parsed_cmd.command == "roll"
+    assert parsed_cmd.args == "2d6+3"
+    assert parsed_cmd.body == "/roll 2d6+3"
+
+    # Unknown kind preserves plain-body fallback
+    unknown = parse_message_envelope(b'{"v":1,"kind":"future_toy","body":"fallback text"}')
+    assert unknown.kind == "future_toy"
+    assert unknown.body == "fallback text"
+
+
+def test_ws_url_rejects_query_string_tokens() -> None:
+    assert validate_ws_url("wss://chat.example/api/v1/ws") == "wss://chat.example/api/v1/ws"
+    for bad in (
+        "wss://chat.example/api/v1/ws?token=secret",
+        "wss://chat.example/api/v1/ws?access_token=abc",
+        "ws://localhost:8000/api/v1/ws?jwt=xyz",
+        "ws://localhost:8000/api/v1/ws?auth=123",
+    ):
+        with pytest.raises(ValueError, match="forbidden"):
+            validate_ws_url(bad)
+
+
+def test_tofu_store_verifies_device_self_sig_and_detects_key_change(tmp_path: Path) -> None:
+    store_path = tmp_path / "tofu.json"
+    store = TofuPinStore(store_path)
+
+    sig_kp = crypto.sig_keygen()
+    kem_kp = crypto.kem_keygen()
+    did = str(uuid4())
+    good_sig = crypto.sign_device_self_sig(
+        sig_kp.private_key, did, sig_kp.public_key, kem_kp.public_key
+    )
+    fp = crypto.sig_fingerprint_sha384(sig_kp.public_key).hex()
+    dk = DeviceKey(
+        user_id=str(uuid4()),
+        username="alice",
+        device_id=did,
+        ik_sig_pub=sig_kp.public_key,
+        dk_kem_pub=kem_kp.public_key,
+        device_self_sig=good_sig,
+        fingerprint_sha384=fp,
+    )
+    store.verify_device_key(dk)
+    assert store_path.exists()
+    if os.name == "posix":
+        assert (store_path.stat().st_mode & 0o777) == 0o600
+
+    # Tampered key for same device_id must be rejected
+    sig_kp2 = crypto.sig_keygen()
+    sig2 = crypto.sign_device_self_sig(
+        sig_kp2.private_key, did, sig_kp2.public_key, kem_kp.public_key
+    )
+    dk_changed = DeviceKey(
+        user_id=dk.user_id,
+        username="alice",
+        device_id=did,
+        ik_sig_pub=sig_kp2.public_key,
+        dk_kem_pub=kem_kp.public_key,
+        device_self_sig=sig2,
+        fingerprint_sha384=crypto.sig_fingerprint_sha384(sig_kp2.public_key).hex(),
+    )
+    with pytest.raises(TofuKeyMismatchError):
+        store.verify_device_key(dk_changed)
+
+
+def test_dice_roller_parser_bounds_and_no_eval() -> None:
+    dice = _load_example("dice_roller_bot.py")
+    spec = dice.parse_dice_expression("4d6kh3+2")
+    assert spec.canonical == "4d6kh3+2"
+    res = dice.roll_dice("4d6kh3+2")
+    assert len(res.rolls) == 4
+    assert len(res.kept) == 3
+    assert 5 <= res.total <= 20
+
+    assert dice.parse_dice_expression("d20").canonical == "1d20"
+
+    for bad in ("0d6", "101d6", "2d1", "2d1001", "2d6kh3", "__import__('os').system('id')", "1+1"):
+        with pytest.raises(ValueError):
+            dice.parse_dice_expression(bad)
+
+
+def test_reminders_bounds_sanitization_and_per_user_cap() -> None:
+    rem = _load_example("reminders_bot.py")
+    assert rem.parse_duration_seconds("10s") == 10
+    assert rem.parse_duration_seconds("5m") == 300
+    assert rem.parse_duration_seconds("30d") == 30 * 86400
+    for bad in ("9s", "31d", "0m", "abc", "-10s"):
+        with pytest.raises(ValueError):
+            rem.parse_duration_seconds(bad)
+
+    assert rem.sanitize_reminder_text("  hi\x00there\n ") == "hi there"
+    with pytest.raises(ValueError):
+        rem.sanitize_reminder_text("x" * 241)
+
+    store = rem.ReminderStore(max_per_user=20)
+    entries = [
+        store.create(
+            user_id="u1", channel_id="c1", epoch=1, duration_seconds=60, text=f"task {i}"
+        )
+        for i in range(20)
+    ]
+    with pytest.raises(ValueError, match="Maximum 20"):
+        store.create(user_id="u1", channel_id="c1", epoch=1, duration_seconds=60, text="overflow")
+    # Other user cannot cancel u1's reminder
+    assert not store.cancel(entries[0].id, user_id="u2")
+    assert store.cancel(entries[0].id, user_id="u1")
+
+
+async def test_bot_command_sync_and_e2ee_dice_and_reminders_dispatch() -> None:
+    dice = _load_example("dice_roller_bot.py")
+    rem = _load_example("reminders_bot.py")
+
+    bot_sig = crypto.sig_keygen()
+    bot_kem = crypto.kem_keygen()
+    user_sig = crypto.sig_keygen()
+    user_kem = crypto.kem_keygen()
+    channel_id = str(uuid4())
+    bot_user_id = str(uuid4())
+    alice_id = str(uuid4())
+    alice_dev = str(uuid4())
+    alice_self_sig = crypto.sign_device_self_sig(
+        user_sig.private_key, alice_dev, user_sig.public_key, user_kem.public_key
+    )
+    alice_fp = crypto.sig_fingerprint_sha384(user_sig.public_key).hex()
+    cek = os.urandom(32)
+    cek_v2 = os.urandom(32)
+
+    captured_commands: list[dict] = []
+    sent_messages: list[dict] = []
+    key_fetches = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal key_fetches
+        if request.method == "PUT" and request.url.path == "/api/v1/bots/me/commands":
+            assert request.headers.get("authorization") == "Bearer cfb_test_token"
+            captured_commands.extend(json.loads(request.content)["commands"])
+            return httpx.Response(200, json={"ok": True, "count": len(captured_commands)})
+        if request.method == "GET" and request.url.path == f"/api/v1/channels/{channel_id}/keys":
+            key_fetches += 1
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "user_id": alice_id,
+                        "username": "alice",
+                        "device_id": alice_dev,
+                        "ik_sig_pub": crypto.b64_encode(user_sig.public_key),
+                        "dk_kem_pub": crypto.b64_encode(user_kem.public_key),
+                        "device_self_sig": crypto.b64_encode(alice_self_sig),
+                        "fingerprint_sha384": alice_fp,
+                    }
+                ],
+            )
+        if (
+            request.method == "POST"
+            and request.url.path == f"/api/v1/channels/{channel_id}/messages"
+        ):
+            body = json.loads(request.content)
+            # Server invariant: zero plaintext fields on wire!
+            assert "body" not in body and "content" not in body and "text" not in body
+            sent_messages.append(body)
+            return httpx.Response(201, json=body)
+        return httpx.Response(404)
+
+    async with CampfireClient(
+        "https://campfire.test",
+        bot_token="cfb_test_token",
+        user_id=bot_user_id,
+        sig_keypair=bot_sig,
+        kem_keypair=bot_kem,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        client.set_channel_cek(channel_id, 1, cek)
+        bot = CampfireBot(client)
+        dice.register(bot)
+        store = rem.register(bot)
+
+        assert await bot.sync_commands() is True
+        assert {c["name"] for c in captured_commands} == {"roll", "remind", "reminders"}
+        for cmd in captured_commands:
+            assert "options" not in cmd
+            assert isinstance(cmd["args_schema"], dict)
+            assert "options" in cmd["args_schema"]
+
+        # Encrypt a `/roll 2d6+3` message from Alice — triggers rate-limited key fetch!
+        msg_id = str(uuid4())
+        enc = crypto.encrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=msg_id,
+            author_id=alice_id,
+            epoch=1,
+            plaintext=b'{"v":1,"kind":"command","command":"roll","body":"/roll 2d6+3"}',
+        )
+        sig = crypto.sign_message(user_sig.private_key, enc.aad, enc.nonce, enc.ciphertext)
+        await bot.handle_event(
+            {
+                "type": "message_created",
+                "payload": {
+                    "id": msg_id,
+                    "channel_id": channel_id,
+                    "author_id": alice_id,
+                    "sender_device_id": alice_dev,
+                    "epoch": 1,
+                    "nonce": crypto.b64_encode(enc.nonce),
+                    "ciphertext": crypto.b64_encode(enc.ciphertext),
+                    "sender_sig": crypto.b64_encode(sig),
+                },
+            }
+        )
+        assert key_fetches == 1
+        assert len(sent_messages) == 1
+
+        # Forged/unknown sender message MUST be dropped and NOT spam /keys!
+        evil_sig = crypto.sig_keygen()
+        forged_id = str(uuid4())
+        forged_enc = crypto.encrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=forged_id,
+            author_id=alice_id,
+            epoch=1,
+            plaintext=b'{"v":1,"kind":"text","body":"/roll 1d20"}',
+        )
+        forged_signature = crypto.sign_message(
+            evil_sig.private_key, forged_enc.aad, forged_enc.nonce, forged_enc.ciphertext
+        )
+        await bot.handle_event(
+            {
+                "type": "message_created",
+                "payload": {
+                    "id": forged_id,
+                    "channel_id": channel_id,
+                    "author_id": alice_id,
+                    "sender_device_id": str(uuid4()),
+                    "epoch": 1,
+                    "nonce": crypto.b64_encode(forged_enc.nonce),
+                    "ciphertext": crypto.b64_encode(forged_enc.ciphertext),
+                    "sender_sig": crypto.b64_encode(forged_signature),
+                },
+            }
+        )
+        assert key_fetches == 1  # cooldown prevented spamming
+        assert len(sent_messages) == 1  # dropped!
+
+        # Decrypt bot's reply and verify E2EE Embed + canonical `id` button + valid hybrid sig!
+        reply_wire = sent_messages[0]
+        reply_aad = crypto.build_message_aad(
+            channel_id, reply_wire["id"], bot_user_id, 1, reply_wire["reply_to_id"]
+        )
+        reply_nonce = crypto.b64_decode(reply_wire["nonce"])
+        reply_ct = crypto.b64_decode(reply_wire["ciphertext"])
+        reply_sig = crypto.b64_decode(reply_wire["sender_sig"])
+        assert crypto.verify_message_sig(
+            bot_sig.public_key, reply_aad, reply_nonce, reply_ct, reply_sig
+        )
+        reply_plain = crypto.decrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=reply_wire["id"],
+            author_id=bot_user_id,
+            epoch=1,
+            nonce=reply_nonce,
+            ciphertext=reply_ct,
+            reply_to_id=reply_wire["reply_to_id"],
+        )
+        raw_reply_json = json.loads(reply_plain)
+        assert raw_reply_json["embed"]["buttons"][0]["id"] == "roll_again:2d6+3"
+        assert raw_reply_json["embed"]["buttons"][0]["style"] == "accent"
+        parsed = parse_message_envelope(reply_plain)
+        assert parsed.kind == "embed"
+        assert parsed.embed is not None
+        assert parsed.embed.buttons[0].custom_id == "roll_again:2d6+3"
+
+        # Click "Roll Again" via E2EE kind=="interactive" message reply
+        inter_id = str(uuid4())
+        inter_enc = crypto.encrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=inter_id,
+            author_id=alice_id,
+            epoch=1,
+            plaintext=json.dumps(
+                {
+                    "v": 1,
+                    "kind": "interactive",
+                    "body": "Clicked Roll Again",
+                    "interaction": {
+                        "action_id": "roll_again:2d6+3",
+                        "target_message_id": reply_wire["id"],
+                    },
+                }
+            ).encode("utf-8"),
+        )
+        inter_sig = crypto.sign_message(
+            user_sig.private_key, inter_enc.aad, inter_enc.nonce, inter_enc.ciphertext
+        )
+        await bot.handle_event(
+            {
+                "type": "message_created",
+                "payload": {
+                    "id": inter_id,
+                    "channel_id": channel_id,
+                    "author_id": alice_id,
+                    "sender_device_id": alice_dev,
+                    "epoch": 1,
+                    "nonce": crypto.b64_encode(inter_enc.nonce),
+                    "ciphertext": crypto.b64_encode(inter_enc.ciphertext),
+                    "sender_sig": crypto.b64_encode(inter_sig),
+                },
+            }
+        )
+        assert len(sent_messages) == 2
+
+        # Schedule a reminder — verify full UUID ID and cancellation
+        await bot.handle_event(
+            {
+                "type": "bot_command",
+                "payload": {
+                    "command": "remind",
+                    "channel_id": channel_id,
+                    "user_id": alice_id,
+                    "epoch": 1,
+                    "args": {"duration": "2h", "text": "Check campfire logs"},
+                },
+            }
+        )
+        items = store.list_for_user(alice_id)
+        assert len(items) == 1
+        rid = items[0].id
+        assert len(rid) == 36  # full UUID, not truncated
+        # Rotate CEK epoch to 2 and verify latest epoch helper returns 2
+        client.set_channel_cek(channel_id, 2, cek_v2)
+        assert client.get_latest_channel_cek(channel_id) == (2, cek_v2)
+
+        await bot.handle_event(
+            {
+                "type": "bot_interaction",
+                "payload": {
+                    "interaction_id": "int-2",
+                    "custom_id": f"cancel_reminder:{rid}",
+                    "channel_id": channel_id,
+                    "user_id": alice_id,
+                    "epoch": 1,
+                },
+            }
+        )
+        assert store.list_for_user(alice_id) == []
+
+
+async def test_fetch_envelopes_rejects_unverified_sender_and_bootstraps_keys(
+    tmp_path: Path,
+) -> None:
+    key_path = tmp_path / "bot_keys.json"
+    bundle = load_or_generate_bot_keys(key_path, device_id=str(uuid4()))
+    if os.name == "posix":
+        assert (key_path.stat().st_mode & 0o777) == 0o600
+    reloaded = load_or_generate_bot_keys(key_path)
+    assert reloaded.sig_keypair.public_key == bundle.sig_keypair.public_key
+    assert reloaded.kem_keypair.public_key == bundle.kem_keypair.public_key
+    assert reloaded.device_id == bundle.device_id
+
+    channel_id = str(uuid4())
+    sender_sig = crypto.sig_keygen()
+    sender_dev = str(uuid4())
+    cek = os.urandom(32)
+    wrapped = crypto.wrap_cek_envelope(
+        cek=cek,
+        channel_id=channel_id,
+        epoch=1,
+        sender_device_id=sender_dev,
+        recipient_device_id=bundle.device_id or str(uuid4()),
+        recipient_dk_kem_pub=bundle.kem_keypair.public_key,
+        sender_ik_sig_priv=sender_sig.private_key,
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/api/v1/channels/{channel_id}/envelopes/me":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "channel_id": channel_id,
+                        "epoch": 1,
+                        "sender_user_id": str(uuid4()),
+                        "sender_device_id": sender_dev,
+                        "sender_ik_sig_pub": crypto.b64_encode(sender_sig.public_key),
+                        "recipient_device_id": bundle.device_id,
+                        "kem_ciphertext": crypto.b64_encode(wrapped.kem_ciphertext),
+                        "wrapped_cek": crypto.b64_encode(wrapped.wrapped_cek),
+                        "sender_sig": crypto.b64_encode(wrapped.sender_sig),
+                    }
+                ],
+            )
+        if request.url.path == f"/api/v1/channels/{channel_id}/keys":
+            # Sender is NOT in channel keys -> must refuse to blindly pin!
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v1/users/me":
+            return httpx.Response(200, json={"id": "bot-uid-1", "username": "bot", "is_bot": True})
+        return httpx.Response(404)
+
+    async with CampfireClient(
+        "https://campfire.test",
+        bot_token="cfb_tok",
+        device_id=bundle.device_id,
+        sig_keypair=bundle.sig_keypair,
+        kem_keypair=bundle.kem_keypair,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        me = await client.get_me()
+        assert me["id"] == "bot-uid-1"
+        assert client.user_id == "bot-uid-1"
+        with pytest.raises(TofuKeyMismatchError):
+            await client.fetch_and_unwrap_envelopes(channel_id)
+        # Sender MUST NOT have been pinned in TOFU store
+        assert client.tofu.get(f"device:{sender_dev.lower()}") is None
+
+
+def test_cli_verify_vectors_and_command_spec(capsys, monkeypatch, tmp_path: Path) -> None:
+    rc = cli_main(["verify-vectors"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["all_passed"] is True
+    spec = CommandSpec(
+        name="ping",
+        description="Check bot liveness",
+        options=(CommandOption(name="target", description="Optional host"),),
+    )
+    payload = spec.to_dict()
+    assert payload["name"] == "ping"
+    assert "options" not in payload
+    assert payload["args_schema"]["options"][0]["name"] == "target"
+
+    # CLI secret helpers: env/file preferred, --token / --cek-hex emit stderr warnings
+    from campfire_sdk.cli import _resolve_cek_hex, _resolve_token, build_parser
+
+    parser = build_parser()
+    tok_file = tmp_path / "tok.txt"
+    tok_file.write_text("cfb_from_file\n", encoding="utf-8")
+    assert _resolve_token(
+        parser.parse_args(["listen", "--server", "https://x", "--token-file", str(tok_file)])
+    ) == "cfb_from_file"
+
+    monkeypatch.setenv("MY_TOK", "cfb_from_env")
+    assert _resolve_token(
+        parser.parse_args(["listen", "--server", "https://x", "--token-env", "MY_TOK"])
+    ) == "cfb_from_env"
+
+    monkeypatch.setenv("CAMPFIRE_CEK_HEX", "aa" * 32)
+    args_warn = parser.parse_args(
+        [
+            "send",
+            "--server",
+            "https://x",
+            "--channel",
+            "c1",
+            "--message",
+            "hi",
+            "--token",
+            "cfb_cli",
+            "--cek-hex",
+            "bb" * 32,
+        ]
+    )
+    assert _resolve_token(args_warn) == "cfb_cli"
+    assert _resolve_cek_hex(args_warn) == "bb" * 32
+    stderr = capsys.readouterr().err
+    assert "--token" in stderr
+    assert "--cek-hex" in stderr

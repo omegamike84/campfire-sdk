@@ -1,0 +1,563 @@
+# Campfire SDK User Guide
+
+This guide tells developers how to install, test, and use `campfire-sdk`.
+The guide uses simple active sentences modeled after ASD-STE100.
+
+The SDK supports post-quantum end-to-end encryption (`mlkem768-mldsa65-aes256gcm-v1`):
+
+- **Hybrid KEM:** `X25519 + ML-KEM-768` with `HKDF-SHA384`
+- **Hybrid Signature:** `Ed25519 + ML-DSA-65`
+- **Symmetric AEAD:** `AES-256-GCM` with canonical AAD
+- **Password and Recovery KDF:** `Argon2id` (`64 MiB`, `t=3`, `p=4`)
+- **WebSocket Auth:** First-frame JSON auth only (query-string tokens are rejected)
+
+---
+
+## 1. Prerequisites
+
+Install these tools before you start:
+
+- **Python:** 3.12 or newer (for `campfire-sdk/python`)
+- **Node.js:** 24.0 or newer with OpenSSL 4.x / 3.5+ (for `campfire-sdk/ts`)
+- **OpenSSL:** 3.5 or newer (for Python `ML-KEM-768` and `ML-DSA-65`)
+- **Campfire Server:** Running instance at `https://<your-server>`
+
+Check your tool versions:
+
+```bash
+python3 --version
+node --version
+openssl version
+```
+
+---
+
+## 2. Install the SDK
+
+### Python SDK
+
+1. Open a terminal in the `campfire-sdk/python` directory.
+2. Create a virtual environment.
+3. Install the package in editable mode.
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/python
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+### TypeScript SDK
+
+The TypeScript SDK has zero runtime npm dependencies.
+Node.js 24 runs TypeScript files directly.
+
+1. Open a terminal in the `campfire-sdk/ts` directory.
+2. Check the package directory.
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+ls src test
+```
+
+---
+
+## 3. Verify the Post-Quantum Test Vectors
+
+Run the vector tests before you connect to a server.
+These tests confirm that your runtime matches `vectors/pqc_v1_vectors.json` byte for byte.
+
+### Python Vector Test
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 -m campfire_sdk.cli verify-vectors
+```
+
+Expected output contains `"all_passed": true`.
+
+Run the full Python test suite:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 -m pytest -v python/tests
+```
+
+### TypeScript Vector Test
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+node --test test/*.test.ts
+```
+
+Expected output shows all tests passed and zero failures.
+
+---
+
+## 4. Check Server Information and Generate Keys
+
+### Fetch Server Info
+
+Use `info` to check the server PQC suite and SHA-384 fingerprint.
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 -m campfire_sdk.cli info \
+  --server https://camp.example.org
+```
+
+The output shows:
+
+- `server_version`
+- `api_version`
+- `pqc_suite_version`
+- `server_sig_fingerprint_sha384`
+- `capabilities` (look for `bots_e2ee` and `slash_commands`)
+
+### Generate a Local Keypair
+
+Use `keygen` to generate a Hybrid `Ed25519 + ML-DSA-65` and `X25519 + ML-KEM-768` keypair.
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 -m campfire_sdk.cli keygen > bot_keys_preview.json
+chmod 600 bot_keys_preview.json
+```
+
+**Caution:** Do not commit key files to Git. Keep key file permissions at `0600`.
+
+---
+
+## 5. Create a Bot and Grant Channel Access
+
+A bot has no access to any channel by default.
+An owner or admin must create the bot and grant each channel explicitly.
+A bot cannot join Direct Messages, Friends endpoints, or LiveKit voice rooms.
+
+### Option A: Use the Desktop Client Admin Panel
+
+1. Open Campfire Desktop and sign in as an Owner or Admin.
+2. Open **Admin Panel**.
+3. Select **Bots**.
+4. Enter a lowercase username and a display name.
+5. Select **Create Bot**.
+6. Copy the one-time `cfb_` bot token. The server will not show it again.
+7. Select a channel and click **Grant Channel** so the bot can read and write that channel.
+
+### Option B: Use the REST API (`curl`)
+
+Set your server URL and admin access token:
+
+```bash
+export CAMPFIRE_SERVER_URL="https://camp.example.org"
+export ADMIN_JWT="<your-admin-access-token>"
+```
+
+1. Create the bot:
+
+```bash
+curl -sS -X POST "$CAMPFIRE_SERVER_URL/api/v1/admin/bots" \
+  -H "Authorization: Bearer $ADMIN_JWT" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "dicebot",
+    "display_name": "Dice Bot",
+    "token_label": "production"
+  }' | jq .
+```
+
+Save the returned `token` (`cfb_...`), `device_id`, and `bot.id`.
+
+2. List channels to find the target `channel_id`:
+
+```bash
+curl -sS "$CAMPFIRE_SERVER_URL/api/v1/channels" \
+  -H "Authorization: Bearer $ADMIN_JWT" | jq '.[] | {id, name, type}'
+```
+
+3. Grant the channel to the bot:
+
+```bash
+export BOT_ID="<bot.id>"
+export CHANNEL_ID="<channel_id>"
+
+curl -sS -X POST "$CAMPFIRE_SERVER_URL/api/v1/admin/bots/$BOT_ID/channels/$CHANNEL_ID" \
+  -H "Authorization: Bearer $ADMIN_JWT" | jq .
+```
+
+4. After the bot registers its PQ device key (Step 6), wrap the channel's `CEK` to the bot from an active member client.
+   Desktop clients do this automatically when the channel epoch updates or an admin rotates the channel key.
+
+---
+
+## 6. Run the Reference Example Bots
+
+Both example bots load or create a `0600` key file (`CAMPFIRE_KEY_FILE`), verify `/api/v1/users/me`, register the bot device key, and sync commands via `PUT /api/v1/bots/me/commands`.
+
+### Set Environment Variables
+
+```bash
+export CAMPFIRE_SERVER_URL="https://camp.example.org"
+export CAMPFIRE_TOKEN="cfb_<your-bot-token>"
+export CAMPFIRE_KEY_FILE="./dicebot_keys.json"
+```
+
+Do not put `CAMPFIRE_TOKEN` directly on the command line. Use environment variables or `--token-file`.
+
+### Run the Tabletop Dice Roller Bot
+
+Python:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 examples/python/dice_roller_bot.py
+```
+
+TypeScript (Node 24+):
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+node ../examples/ts/dice_roller_bot.ts
+```
+
+Test commands in the granted channel:
+
+- `/roll 1d20`
+- `/roll 4d6kh3+2`
+- Click **Roll Again** on the E2EE embed card.
+
+Limits enforced by the Dice Roller bot:
+
+- Dice count: `1` to `100`
+- Sides per die: `2` to `1000`
+- No `eval()` is used; random values use the OS CSPRNG.
+
+### Run the Scheduled Reminders Bot
+
+Python:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 examples/python/reminders_bot.py
+```
+
+TypeScript (Node 24+):
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+node ../examples/ts/reminders_bot.ts
+```
+
+Test commands in the granted channel:
+
+- `/remind 30s Check the oven`
+- `/remind 15m Start the session`
+- `/reminders`
+- Click **Cancel** on the reminder embed card.
+
+Limits enforced by the Reminders bot:
+
+- Duration range: `10s` to `30d`
+- Maximum message length: `240` characters
+- Maximum active reminders per user: `20`
+- Delivery uses the latest cached `CEK` epoch so reminders survive key rotation.
+
+---
+
+## 7. Write a Custom E2EE Bot
+
+A custom bot registers commands, handles button interactions, and replies with encrypted embeds.
+The SDK drops any incoming message whose Hybrid PQ signature is invalid.
+
+### Python Example (`ping_bot.py`)
+
+Create `ping_bot.py`:
+
+```python
+import asyncio
+import os
+
+from campfire_sdk import (
+    ActionButton,
+    BotCommandInvocation,
+    BotContext,
+    BotInteraction,
+    CampfireBot,
+    CampfireClient,
+    CommandOption,
+    Embed,
+    EmbedField,
+    load_or_generate_bot_keys,
+)
+
+
+def register(bot: CampfireBot) -> None:
+    @bot.command(
+        "ping",
+        "Check bot latency and status",
+        options=(
+            CommandOption(name="note", description="Optional text", required=False),
+        ),
+    )
+    async def cmd_ping(ctx: BotContext, inv: BotCommandInvocation) -> None:
+        note = str(inv.args.get("note") or inv.raw_args or "Ready")
+        embed = Embed(
+            title="Pong",
+            description="Bot received your encrypted command.",
+            fields=(EmbedField(name="Note", value=note, inline=True),),
+            footer="Signed with Ed25519 + ML-DSA-65",
+            buttons=(
+                ActionButton(id="ping_again", label="Ping Again", style="accent"),
+            ),
+        )
+        await ctx.reply(embed, quote=True)
+
+    @bot.on_interaction("ping_again")
+    async def on_ping_again(ctx: BotContext, interaction: BotInteraction) -> None:
+        await ctx.reply(f"Button {interaction.action_id} pressed.")
+
+
+async def main() -> None:
+    server = os.environ["CAMPFIRE_SERVER_URL"]
+    token = os.environ["CAMPFIRE_TOKEN"]
+    keys = load_or_generate_bot_keys(os.environ.get("CAMPFIRE_KEY_FILE", "./bot_keys.json"))
+    async with CampfireClient(
+        server,
+        bot_token=token,
+        device_id=keys.device_id,
+        sig_keypair=keys.sig_keypair,
+        kem_keypair=keys.kem_keypair,
+    ) as client:
+        await client.get_me()
+        await client.ensure_bot_device_registered(device_id=keys.device_id)
+        bot = CampfireBot(client)
+        register(bot)
+        await bot.run()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Run it:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 ping_bot.py
+```
+
+Or run a script that defines `register(bot)` with the CLI:
+
+```bash
+export CAMPFIRE_TOKEN="cfb_<your-bot-token>"
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 -m campfire_sdk.cli bot-run \
+  --server "$CAMPFIRE_SERVER_URL" \
+  --script ./ping_bot.py
+```
+
+### TypeScript Example (`ping_bot.ts`)
+
+Create `ping_bot.ts`:
+
+```ts
+import {
+  CampfireBot,
+  CampfireClient,
+  loadOrGenerateBotKeys,
+} from "./src/index.ts";
+
+const keys = loadOrGenerateBotKeys(process.env.CAMPFIRE_KEY_FILE ?? "./bot_keys.json");
+const client = new CampfireClient(process.env.CAMPFIRE_SERVER_URL!, {
+  botToken: process.env.CAMPFIRE_TOKEN!,
+  deviceId: keys.deviceId,
+  sigKeypair: keys.sigKeypair,
+  kemKeypair: keys.kemKeypair,
+});
+
+await client.getMe();
+await client.ensureBotDeviceRegistered(keys.deviceId);
+
+const bot = new CampfireBot(client);
+
+bot.command(
+  {
+    name: "ping",
+    description: "Check bot status",
+    options: [{ name: "note", description: "Optional text", type: "string", required: false }],
+  },
+  async (ctx, inv) => {
+    const note = String(inv.args.note ?? (inv.raw_args || "Ready"));
+    await ctx.reply(
+      {
+        title: "Pong",
+        description: "Bot received your encrypted command.",
+        fields: [{ name: "Note", value: note, inline: true }],
+        footer: "Signed with Ed25519 + ML-DSA-65",
+        buttons: [{ id: "ping_again", label: "Ping Again", style: "accent" }],
+      },
+      true,
+    );
+  },
+);
+
+bot.onInteraction("ping_again", async (ctx, interaction) => {
+  await ctx.reply(`Button ${interaction.action_id} pressed.`);
+});
+
+await bot.run();
+```
+
+Run it:
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk/ts
+node ping_bot.ts
+```
+
+---
+
+## 8. Send Messages and Listen to Events from the CLI
+
+Use `--token-file` or `CAMPFIRE_TOKEN` so secrets do not appear in shell history or process lists.
+
+```bash
+printf '%s' 'cfb_<your-bot-token>' > ~/.campfire_token
+chmod 600 ~/.campfire_token
+```
+
+Stream WebSocket event types (uses first-frame auth):
+
+```bash
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 -m campfire_sdk.cli listen \
+  --server https://camp.example.org \
+  --token-file ~/.campfire_token
+```
+
+Send an encrypted message when you already have the channel `CEK` and signing key:
+
+```bash
+export CAMPFIRE_IK_SIG_PRIV_B64="<base64-private-sig-key>"
+export CAMPFIRE_CEK_HEX="<64-hex-char-cek>"
+
+cd /home/michael/Projects/campfire/campfire-sdk
+PYTHONPATH=python/src python3 -m campfire_sdk.cli send \
+  --server https://camp.example.org \
+  --token-file ~/.campfire_token \
+  --channel "<channel_id>" \
+  --epoch 1 \
+  --message "Hello from the SDK"
+```
+
+---
+
+## 9. Canonical E2EE Message Formats
+
+All bot messages are encrypted with `AES-256-GCM` and signed with `Ed25519 + ML-DSA-65`.
+The server stores only ciphertext.
+
+### Command Message (`kind: "command"`)
+
+```json
+{
+  "v": 1,
+  "kind": "command",
+  "body": "/roll 2d6+3",
+  "command": "roll",
+  "args": "2d6+3"
+}
+```
+
+### Embed Message (`kind: "embed"`)
+
+Limits: maximum `25` fields and maximum `5` buttons.
+Allowed button styles: `accent`, `default`, `danger`.
+
+```json
+{
+  "v": 1,
+  "kind": "embed",
+  "body": "Roll Result: 11",
+  "embed": {
+    "title": "Roll Result",
+    "description": "Rolled `2d6+3`",
+    "fields": [
+      { "name": "Total", "value": "11", "inline": true }
+    ],
+    "footer": "Campfire Dice Bot"
+  },
+  "buttons": [
+    { "id": "roll_again:2d6+3", "label": "Roll Again", "style": "accent" }
+  ]
+}
+```
+
+### Interactive Button Click (`kind: "interactive"`)
+
+```json
+{
+  "v": 1,
+  "kind": "interactive",
+  "body": "Roll Again",
+  "interaction": {
+    "action_id": "roll_again:2d6+3",
+    "target_message_id": "<message-uuid>"
+  }
+}
+```
+
+---
+
+## 10. Rotate Tokens, Revoke Channels, and Delete a Bot
+
+### Mint a New Token
+
+```bash
+curl -sS -X POST "$CAMPFIRE_SERVER_URL/api/v1/admin/bots/$BOT_ID/tokens" \
+  -H "Authorization: Bearer $ADMIN_JWT" \
+  -H "Content-Type: application/json" \
+  -d '{"label": "rotated-2026-12"}' | jq .
+```
+
+### Revoke an Old Token
+
+This disconnects the bot WebSocket immediately.
+
+```bash
+curl -sS -X DELETE "$CAMPFIRE_SERVER_URL/api/v1/admin/bots/$BOT_ID/tokens/<token_id>" \
+  -H "Authorization: Bearer $ADMIN_JWT" | jq .
+```
+
+### Remove a Bot from a Channel
+
+This marks the channel for `CEK` rotation (`cek_rotation_pending = true`) and emits `cek_rotation_required` with reason `"bot_removed"`.
+
+```bash
+curl -sS -X DELETE "$CAMPFIRE_SERVER_URL/api/v1/admin/bots/$BOT_ID/channels/$CHANNEL_ID" \
+  -H "Authorization: Bearer $ADMIN_JWT" | jq .
+```
+
+### Delete a Bot
+
+This revokes all tokens and keys, removes all channel grants, triggers `CEK` rotation on every affected channel, and disconnects active sockets.
+
+```bash
+curl -sS -X DELETE "$CAMPFIRE_SERVER_URL/api/v1/admin/bots/$BOT_ID" \
+  -H "Authorization: Bearer $ADMIN_JWT" | jq .
+```
+
+---
+
+## 11. Troubleshooting
+
+| Symptom | Cause | Action |
+| :--- | :--- | :--- |
+| `401 Unauthorized` | Token is revoked, expired, or bot has no registered device key yet. | Call `GET /api/v1/users/me` and `POST /api/v1/keys/devices` first, or mint a new token. |
+| `403 Forbidden` on channel | Bot does not have a channel grant. | Grant the channel via **Admin Panel → Bots** or `POST /api/v1/admin/bots/{id}/channels/{channel_id}`. |
+| `403 Forbidden` on DM / Friends / Join | Bots cannot access DMs, Friends, or LiveKit voice rooms by design. | Use granted `text` (or message-only `campfire`/`video`) channels. |
+| `422 Unprocessable Entity` on `/bots/me/commands` | Command payload exceeds 25 commands, `args_schema` > 4096 bytes, depth > 4, or extra field present. | Use `name`, `description`, and `args_schema` only. Keep schema small and flat. |
+| Bot receives ciphertext but cannot decrypt | No `CEK` envelope was wrapped to the bot device yet. | Wait for an active channel member or admin client to rotate/share the channel `CEK`. |
+| `TofuKeyMismatchError` | Server or peer identity key changed after first pin. | Stop the bot. Confirm the key change with the server admin out of band before updating the TOFU pin file. |
+| Message silently ignored by bot | `signature_valid` is `false` (unknown or tampered sender key). | Confirm the sender registered a valid Hybrid PQ device key with `device_self_sig`. |
+| Node.js `ERR_CRYPTO_INVALID_ARG_VALUE` | Node.js is older than 24 or lacks OpenSSL PQ support. | Upgrade to Node.js 24+ and re-run `node --test test/*.test.ts`. |

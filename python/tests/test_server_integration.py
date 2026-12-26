@@ -1,0 +1,383 @@
+"""End-to-end in-process FastAPI integration test: campfire-sdk <-> campfire-server."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import secrets
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+
+pytest.importorskip("campfire_server")
+
+from campfire_server.config import Settings  # noqa: E402
+from campfire_server.db import Base, Invite, Message  # noqa: E402
+from campfire_server.main import create_app  # noqa: E402
+from campfire_server.security.tokens import (  # noqa: E402
+    DEFAULT_KDF_PARAMS,
+    hash_invite_code,
+    invite_code_prefix,
+)
+from campfire_server.ws_hub import AppWsHub  # noqa: E402
+from sqlalchemy import Engine, create_engine, event, select  # noqa: E402
+from sqlalchemy.orm import Session as SyncSession  # noqa: E402
+from sqlalchemy.pool import StaticPool  # noqa: E402
+
+from campfire_sdk import (  # noqa: E402
+    CampfireBot,
+    CampfireClient,
+    build_command_envelope,
+    crypto,
+    load_or_generate_bot_keys,
+    parse_message_envelope,
+)
+
+
+class _AsyncSessionAdapter:
+    def __init__(self, sync_session: SyncSession) -> None:
+        self._s = sync_session
+
+    def add(self, instance: object) -> None:
+        self._s.add(instance)
+
+    def add_all(self, instances: Any) -> None:
+        self._s.add_all(instances)
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._s.execute(statement, *args, **kwargs)
+
+    async def get(self, entity: Any, ident: Any, *args: Any, **kwargs: Any) -> Any:
+        return self._s.get(entity, ident, *args, **kwargs)
+
+    async def flush(self) -> None:
+        self._s.flush()
+
+    async def commit(self) -> None:
+        self._s.commit()
+
+    async def rollback(self) -> None:
+        self._s.rollback()
+
+    async def refresh(self, instance: object) -> None:
+        self._s.refresh(instance)
+
+    async def delete(self, instance: object) -> None:
+        self._s.delete(instance)
+
+    async def close(self) -> None:
+        self._s.close()
+
+
+class _SqliteTestDb:
+    def __init__(self) -> None:
+        self.engine: Engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+
+        @event.listens_for(self.engine, "connect")
+        def _enable_sqlite_fks(dbapi_conn: Any, _connection_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        Base.metadata.create_all(self.engine)
+
+    @asynccontextmanager
+    async def session_factory(self):
+        raw = SyncSession(bind=self.engine, expire_on_commit=False)
+        try:
+            yield _AsyncSessionAdapter(raw)
+        finally:
+            raw.close()
+
+    def sync_session(self) -> SyncSession:
+        return SyncSession(bind=self.engine, expire_on_commit=False)
+
+    def dispose(self) -> None:
+        self.engine.dispose()
+
+
+class _FakeLiveKitService:
+    def mint_join_token(self, **kwargs: Any) -> str:
+        return f"fake-lk-token-{kwargs['user_id']}"
+
+    async def ensure_room_max_participants(self, room_name: str, max_participants: int) -> None:
+        return None
+
+    async def update_participant_attributes(
+        self, room_name: str, identity: str, attributes: dict[str, str]
+    ) -> None:
+        return None
+
+    async def remove_participant(self, room_name: str, identity: str) -> None:
+        return None
+
+
+def _load_dice_example():
+    path = Path(__file__).resolve().parents[2] / "examples" / "python" / "dice_roller_bot.py"
+    spec = importlib.util.spec_from_file_location("dice_roller_bot_it", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+async def _register_human(
+    transport: httpx.ASGITransport,
+    sqlite_db: _SqliteTestDb,
+    *,
+    username: str,
+    display_name: str,
+    role: str = "member",
+) -> CampfireClient:
+    invite_code = f"INV-{secrets.token_urlsafe(12)}"
+    with sqlite_db.sync_session() as db:
+        db.add(
+            Invite(
+                id=uuid4(),
+                code_hash=hash_invite_code(invite_code),
+                code_prefix=invite_code_prefix(invite_code),
+                grants_role=role,
+                max_uses=1,
+            )
+        )
+        db.commit()
+
+    ik = crypto.sig_keygen()
+    dk = crypto.kem_keygen()
+    device_id = str(uuid4())
+    auth_salt = os.urandom(16)
+    recovery_salt = os.urandom(16)
+    pw_keys = crypto.derive_password_keys(f"pw-{username}-12345".encode(), auth_salt)
+    rk_keys = crypto.derive_recovery_keys(f"rk-{username}-99999".encode(), recovery_salt)
+    self_sig = crypto.sign_device_self_sig(ik.private_key, device_id, ik.public_key, dk.public_key)
+    pw_nonce = os.urandom(12)
+    rk_nonce = os.urandom(12)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://campfire.local") as http:
+        resp = await http.post(
+            "/api/v1/auth/register",
+            json={
+                "username": username,
+                "display_name": display_name,
+                "invite_code": invite_code,
+                "auth_salt": crypto.b64_encode(auth_salt),
+                "auth_secret_b64": crypto.b64_encode(pw_keys.auth_secret),
+                "recovery_salt": crypto.b64_encode(recovery_salt),
+                "recovery_auth_secret_b64": crypto.b64_encode(rk_keys.recovery_auth_secret),
+                "device_id": device_id,
+                "device_label_ciphertext": crypto.b64_encode(b"desktop"),
+                "ik_sig_pub": crypto.b64_encode(ik.public_key),
+                "dk_kem_pub": crypto.b64_encode(dk.public_key),
+                "device_self_sig": crypto.b64_encode(self_sig),
+                "key_backup": {
+                    "kdf_params_json": DEFAULT_KDF_PARAMS,
+                    "password_wrapped_vault": crypto.b64_encode(
+                        pw_nonce + crypto.aead_encrypt(pw_keys.vault_key, pw_nonce, b"v")
+                    ),
+                    "recovery_wrapped_vault": crypto.b64_encode(
+                        rk_nonce + crypto.aead_encrypt(rk_keys.recovery_vault_key, rk_nonce, b"v")
+                    ),
+                },
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        data = resp.json()
+    return CampfireClient(
+        "http://campfire.local",
+        access_token=data["access_token"],
+        device_id=device_id,
+        user_id=data["user"]["id"],
+        sig_keypair=ik,
+        kem_keypair=dk,
+        transport=transport,
+    )
+
+
+async def test_sdk_bot_full_e2ee_roundtrip_against_campfire_server(tmp_path: Path) -> None:
+    sqlite_db = _SqliteTestDb()
+    settings = Settings(
+        _env_file=None,
+        secret_key="44" * 32,
+        dev_mode=False,
+        community_name="SDK Integration Test",
+        home_domain="camp.local",
+        require_invite=True,
+        uploads_dir=tmp_path / "uploads",
+        livekit_api_key="campfire-sdk-it-lk-key",
+        livekit_api_secret="campfire-sdk-it-livekit-secret-not-placeholder-32ch",
+        livekit_public_url="wss://camp.local/livekit",
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=sqlite_db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+        ws_hub=AppWsHub(),
+    )
+    transport = httpx.ASGITransport(app=app)
+    dice = _load_dice_example()
+
+    try:
+        owner = await _register_human(
+            transport, sqlite_db, username="owner", display_name="Owner", role="owner"
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://campfire.local"
+            ) as admin_http:
+                owner_headers = owner._auth_headers()
+
+                # Create #general channel
+                ch_resp = await admin_http.post(
+                    "/api/v1/channels",
+                    json={
+                        "name": "general",
+                        "type": "text",
+                        "creator_device_id": owner.device_id,
+                    },
+                    headers=owner_headers,
+                )
+                assert ch_resp.status_code == 201, ch_resp.text
+                channel_id = ch_resp.json()["id"]
+
+                # Create bot via POST /api/v1/admin/bots
+                bot_resp = await admin_http.post(
+                    "/api/v1/admin/bots",
+                    json={
+                        "username": "dice-bot",
+                        "display_name": "Dice Bot",
+                        "token_label": "it",
+                        "expires_in_days": 30,
+                    },
+                    headers=owner_headers,
+                )
+                assert bot_resp.status_code == 201, bot_resp.text
+                bot_info = bot_resp.json()
+                bot_id = bot_info["bot"]["id"]
+                bot_device_id = bot_info["device_id"]
+                bot_token = bot_info["token"]
+
+                # Persist & load bot keys with 0o600 permissions
+                key_file = tmp_path / "dice_bot_keys.json"
+                keys = load_or_generate_bot_keys(key_file, device_id=bot_device_id)
+                if os.name == "posix":
+                    assert (key_file.stat().st_mode & 0o777) == 0o600
+
+                async with CampfireClient(
+                    "http://campfire.local",
+                    bot_token=bot_token,
+                    device_id=keys.device_id,
+                    sig_keypair=keys.sig_keypair,
+                    kem_keypair=keys.kem_keypair,
+                    transport=transport,
+                ) as bot_client:
+                    # Pre-key bootstrap: /api/v1/users/me works before device key exists!
+                    me = await bot_client.get_me()
+                    assert me["id"] == bot_id
+                    assert me["is_bot"] is True
+
+                    # Register bot PQ device key via POST /api/v1/keys/devices
+                    reg_res = await bot_client.ensure_bot_device_registered(
+                        device_id=bot_device_id
+                    )
+                    assert reg_res["device_id"] == bot_device_id
+
+                    # Grant bot access to #general
+                    grant_resp = await admin_http.post(
+                        f"/api/v1/admin/bots/{bot_id}/channels/{channel_id}",
+                        headers=owner_headers,
+                    )
+                    assert grant_resp.status_code == 201, grant_resp.text
+
+                    # Owner wraps CEK to all channel devices (including bot)
+                    cek = await owner.wrap_and_upload_cek(channel_id, 1)
+
+                    # Bot registers slash commands via PUT /api/v1/bots/me/commands (NO 422!)
+                    bot = CampfireBot(bot_client)
+                    dice.register(bot)
+                    assert await bot.sync_commands() is True
+
+                    # Verify server published merged commands for #general
+                    ch_cmds = await admin_http.get(
+                        f"/api/v1/channels/{channel_id}/commands", headers=owner_headers
+                    )
+                    assert ch_cmds.status_code == 200
+                    assert ch_cmds.json()["bots"][0]["commands"][0]["name"] == "roll"
+
+                    # Owner sends canonical E2EE `/roll 2d6+3` command with string `args`
+                    cmd_env = build_command_envelope("roll", "2d6+3", body="/roll 2d6+3")
+                    sent_cmd = await owner.send_message(channel_id, cmd_env, epoch=1)
+
+                    # Bot verifies sender key via /channels/{id}/keys, unwraps CEK, & replies!
+                    await bot.handle_event({"type": "message_created", "payload": sent_cmd})
+                    assert bot_client.get_channel_cek(channel_id, 1) == cek
+
+                    # Owner reads messages and finds bot's E2EE embed reply with `id` button
+                    msgs = await owner.list_messages(channel_id)
+                    bot_replies = [m for m in msgs if m.author_id == bot_id]
+                    assert len(bot_replies) == 1
+                    first_reply = bot_replies[0]
+                    assert first_reply.signature_valid is True
+                    assert first_reply.envelope.kind == "embed"
+                    assert first_reply.envelope.embed is not None
+                    btn = first_reply.envelope.embed.buttons[0]
+                    assert btn.id == "roll_again:2d6+3"
+                    assert btn.style == "accent"
+
+                    # Owner clicks "Roll Again" sending canonical E2EE `kind: "interactive"` reply
+                    inter_payload = parse_message_envelope(
+                        json.dumps(
+                            {
+                                "v": 1,
+                                "kind": "interactive",
+                                "body": "Roll Again",
+                                "interaction": {
+                                    "action_id": btn.id,
+                                    "target_message_id": first_reply.id,
+                                },
+                            }
+                        ).encode("utf-8")
+                    )
+                    sent_inter = await owner.send_message(
+                        channel_id,
+                        inter_payload,
+                        epoch=1,
+                        reply_to_id=first_reply.id,
+                    )
+                    await bot.handle_event({"type": "message_created", "payload": sent_inter})
+
+                    msgs_after = await owner.list_messages(channel_id)
+                    bot_replies_after = [m for m in msgs_after if m.author_id == bot_id]
+                    assert len(bot_replies_after) == 2
+                    assert all(m.signature_valid for m in bot_replies_after)
+
+                    # Assert ZERO plaintext leaked into database messages table
+                    with sqlite_db.sync_session() as db:
+                        rows = db.execute(
+                            select(Message).where(Message.channel_id == UUID(channel_id))
+                        ).scalars().all()
+                        assert len(rows) == 4
+                        for row in rows:
+                            blob = bytes(row.ciphertext)
+                            for marker in (
+                                b"/roll",
+                                b"2d6+3",
+                                b"Roll Again",
+                                b"Campfire Dice Roller",
+                                b"roll_again",
+                            ):
+                                assert marker not in blob
+        finally:
+            await owner.close()
+    finally:
+        sqlite_db.dispose()

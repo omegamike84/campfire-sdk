@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  typescript:
+    name: TypeScript SDK (Node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run TypeScript SDK tests & PQC vectors
+        run: cd ts && node --test test/*.test.ts
+
+  python:
+    name: Python SDK (OpenSSL 3.5+)
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SDK and test dependencies
+        run: pip install --no-cache-dir -e "./python[dev]" ruff
+      - name: Lint Python SDK and examples
+        run: ruff check python examples/python
+      - name: Verify PQC test vectors via CLI
+        run: PYTHONPATH=python/src python -m campfire_sdk.cli verify-vectors
+      - name: Run Python SDK tests
+        run: PYTHONPATH=python/src python -m pytest -v python/tests

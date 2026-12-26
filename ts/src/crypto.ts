@@ -1,0 +1,1055 @@
+/**
+ * CampfireCrypto v1 — Post-Quantum Hybrid Cryptographic Primitives (TypeScript / Node 24+).
+ *
+ * Implements `pqc_suite_version = "mlkem768-mldsa65-aes256gcm-v1"` with ZERO
+ * runtime npm dependencies using Node 24+ native OpenSSL (`ml-kem-768`, `ml-dsa-65`,
+ * `x25519`, `ed25519`, `encapsulate`, `decapsulate`, `aes-256-gcm`, `createHmac`,
+ * `argon2Sync`).
+ *
+ * Key format note (Node 24.22 / OpenSSL 4.1):
+ * - Public keys (`dk_kem_pub` = 1216 B, `ik_sig_pub` = 1984 B), KEM ciphertexts
+ *   (1120 B), and signatures (3373 B) match the raw CampfireCrypto v1 wire format
+ *   byte-for-byte.
+ * - Private key import supports BOTH expanded FIPS keys (`2400 B` ML-KEM-768 /
+ *   `4032 B` ML-DSA-65, as in `pqc_v1_vectors.json`) AND compact FIPS seeds
+ *   (`64 B` ML-KEM-768 / `32 B` ML-DSA-65, which Node 24's `raw-seed` exports
+ *   for newly generated keys).
+ *
+ * Apache-2.0 License.
+ */
+
+import * as nodeCrypto from "node:crypto";
+import { readFileSync } from "node:fs";
+
+// ---------------------------------------------------------------------------
+// Wire-Format Constants
+// ---------------------------------------------------------------------------
+
+export const PQC_SUITE_VERSION = "mlkem768-mldsa65-aes256gcm-v1";
+
+export const X25519_PUB_LEN = 32;
+export const X25519_PRIV_LEN = 32;
+export const X25519_SS_LEN = 32;
+
+export const MLKEM768_PUB_LEN = 1184;
+export const MLKEM768_PRIV_LEN = 2400;
+export const MLKEM768_SEED_LEN = 64;
+export const MLKEM768_CT_LEN = 1088;
+export const MLKEM768_SS_LEN = 32;
+
+export const HYBRID_KEM_PUB_LEN = X25519_PUB_LEN + MLKEM768_PUB_LEN; // 1216 B
+export const HYBRID_KEM_PRIV_LEN = X25519_PRIV_LEN + MLKEM768_PRIV_LEN; // 2432 B
+export const HYBRID_KEM_SEED_PRIV_LEN = X25519_PRIV_LEN + MLKEM768_SEED_LEN; // 96 B
+export const HYBRID_KEM_CT_LEN = X25519_PUB_LEN + MLKEM768_CT_LEN; // 1120 B
+export const HYBRID_KEM_SS_LEN = 32;
+
+export const ED25519_PUB_LEN = 32;
+export const ED25519_PRIV_LEN = 32;
+export const ED25519_SIG_LEN = 64;
+
+export const MLDSA65_PUB_LEN = 1952;
+export const MLDSA65_PRIV_LEN = 4032;
+export const MLDSA65_SEED_LEN = 32;
+export const MLDSA65_SIG_LEN = 3309;
+
+export const HYBRID_SIG_PUB_LEN = ED25519_PUB_LEN + MLDSA65_PUB_LEN; // 1984 B
+export const HYBRID_SIG_PRIV_LEN = ED25519_PRIV_LEN + MLDSA65_PRIV_LEN; // 4064 B
+export const HYBRID_SIG_SEED_PRIV_LEN = ED25519_PRIV_LEN + MLDSA65_SEED_LEN; // 64 B
+export const HYBRID_SIG_LEN = ED25519_SIG_LEN + MLDSA65_SIG_LEN; // 3373 B
+
+export const AES256GCM_KEY_LEN = 32;
+export const AES256GCM_NONCE_LEN = 12;
+export const AES256GCM_TAG_LEN = 16;
+export const FINGERPRINT_SHA384_LEN = 48;
+
+export const ARGON2_MEMORY_KIB = 65536;
+export const ARGON2_TIME_COST = 3;
+export const ARGON2_PARALLELISM = 4;
+export const ARGON2_MIN_MEMORY_KIB = 65536;
+export const ARGON2_MAX_MEMORY_KIB = 1_048_576;
+export const ARGON2_MIN_TIME_COST = 3;
+export const ARGON2_MAX_TIME_COST = 20;
+export const ARGON2_MIN_PARALLELISM = 1;
+export const ARGON2_MAX_PARALLELISM = 16;
+export const ARGON2_HASH_LEN = 32;
+export const ARGON2_SALT_LEN = 16;
+
+// Domain Separation Labels
+export const KEM_HKDF_SALT = Buffer.from("campfire-hybrid-kem-v1", "utf8");
+export const OBJ_KEY_INFO_PREFIX = Buffer.from("campfire-obj-key-v1:", "utf8");
+export const MSG_AAD_PREFIX = Buffer.from("campfire-msg-aad-v1|", "utf8");
+export const MSG_SIG_DOMAIN = Buffer.from("campfire-msg-sig-v1|", "utf8");
+export const MSG_EDIT_AAD_PREFIX = Buffer.from("campfire-msg-edit-aad-v1|", "utf8");
+export const MSG_EDIT_SIG_DOMAIN = Buffer.from("campfire-msg-edit-sig-v1|", "utf8");
+export const DEVICE_SELF_SIG_DOMAIN = Buffer.from("campfire-device-sig-v1|", "utf8");
+export const POLL_QUESTION_AAD_PREFIX = Buffer.from("campfire-poll-q-aad-v1|", "utf8");
+export const POLL_OPTION_AAD_PREFIX = Buffer.from("campfire-poll-opt-aad-v1|", "utf8");
+export const POLL_SIG_DOMAIN = Buffer.from("campfire-poll-sig-v1|", "utf8");
+export const EMOJI_BLOB_AAD_PREFIX = Buffer.from("campfire-emoji-blob-aad-v1|", "utf8");
+export const EMOJI_FEK_AAD_PREFIX = Buffer.from("campfire-emoji-fek-aad-v1|", "utf8");
+export const EMOJI_SIG_DOMAIN = Buffer.from("campfire-emoji-sig-v1|", "utf8");
+export const MEK_INFO_PREFIX = Buffer.from("campfire-livekit-e2ee-v1|", "utf8");
+export const AUTH_SECRET_INFO = Buffer.from("campfire-auth-v1", "utf8");
+export const VAULT_KEY_INFO = Buffer.from("campfire-vault-v1", "utf8");
+export const RECOVERY_AUTH_INFO = Buffer.from("campfire-recovery-auth-v1", "utf8");
+export const RECOVERY_VAULT_INFO = Buffer.from("campfire-recovery-vault-v1", "utf8");
+export const RECOVERY_RESET_SIG_DOMAIN = Buffer.from("campfire-recovery-reset-v1|", "utf8");
+export const RECOVERY_RESET_SIG_DOMAIN_V2 = Buffer.from("campfire-recovery-reset-v2|", "utf8");
+export const CEK_ENVELOPE_AAD_PREFIX = Buffer.from("campfire-cek-env-aad-v1|", "utf8");
+export const CEK_ENVELOPE_SIG_DOMAIN = Buffer.from("campfire-cek-env-sig-v1|", "utf8");
+
+// ASN.1 DER SPKI / PKCS#8 Headers verified against Node 24.22.3 / OpenSSL 4.1.1
+const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+const MLKEM768_SPKI_PREFIX = Buffer.from("308204b2300b0609608648016503040402038204a100", "hex");
+const MLKEM768_PKCS8_EXPANDED_PREFIX = Buffer.from(
+  "30820978020100300b06096086480165030404020482096404820960",
+  "hex",
+);
+const MLKEM768_PKCS8_SEED_PREFIX = Buffer.from(
+  "3054020100300b060960864801650304040204428040",
+  "hex",
+);
+
+const MLDSA65_SPKI_PREFIX = Buffer.from("308207b2300b0609608648016503040312038207a100", "hex");
+const MLDSA65_PKCS8_EXPANDED_PREFIX = Buffer.from(
+  "30820fd8020100300b060960864801650304031204820fc404820fc0",
+  "hex",
+);
+const MLDSA65_PKCS8_SEED_PREFIX = Buffer.from(
+  "3034020100300b060960864801650304031204228020",
+  "hex",
+);
+
+const ZERO_X25519_BYTES = Buffer.alloc(X25519_SS_LEN, 0);
+const PIPE_BYTE = Buffer.from("|", "utf8");
+
+export class CampfireCryptoError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CampfireCryptoError";
+  }
+}
+
+export class DecryptionError extends CampfireCryptoError {
+  constructor(message: string) {
+    super(message);
+    this.name = "DecryptionError";
+  }
+}
+
+export interface HybridKemKeypair {
+  publicKey: Buffer; // 1216 B
+  privateKey: Buffer; // 2432 B (expanded) or 96 B (x25519_priv || mlkem768_seed)
+}
+
+export interface HybridSigKeypair {
+  publicKey: Buffer; // 1984 B
+  privateKey: Buffer; // 4064 B (expanded) or 64 B (ed25519_priv || mldsa65_seed)
+}
+
+export interface PasswordDerivedKeys {
+  master: Buffer;
+  authSecret: Buffer;
+  vaultKey: Buffer;
+}
+
+export interface RecoveryDerivedKeys {
+  master: Buffer;
+  recoveryAuthSecret: Buffer;
+  recoveryVaultKey: Buffer;
+}
+
+export interface EncryptedMessage {
+  nonce: Buffer;
+  ciphertext: Buffer;
+  aad: Buffer;
+}
+
+export interface WrappedCekEnvelope {
+  kemCiphertext: Buffer;
+  wrappedCek: Buffer;
+  senderSig: Buffer;
+  aad: Buffer;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: Base64, HKDF-SHA384 (no 1024-byte info cap!), HMAC-SHA384
+// ---------------------------------------------------------------------------
+
+export function b64Encode(data: Uint8Array): string {
+  return Buffer.from(data).toString("base64");
+}
+
+export function b64Decode(value: string): Buffer {
+  return Buffer.from(value, "base64");
+}
+
+export function hkdfSha384(
+  ikm: Uint8Array,
+  salt: Uint8Array,
+  info: Uint8Array,
+  length = 32,
+): Buffer {
+  if (ikm.length === 0) {
+    throw new Error("HKDF IKM must be non-empty");
+  }
+  if (length <= 0 || length > 255 * 48) {
+    throw new Error(`Invalid HKDF-SHA384 output length: ${length}`);
+  }
+  // RFC 5869 §2.2: empty salt equals HashLen (48) zero bytes.
+  const actualSalt = salt.length === 0 ? Buffer.alloc(48, 0) : salt;
+  const prk = nodeCrypto.createHmac("sha384", actualSalt).update(ikm).digest();
+  const blocks = Math.ceil(length / 48);
+  const okm = Buffer.alloc(blocks * 48);
+  let prev: Buffer = Buffer.alloc(0);
+  for (let i = 1; i <= blocks; i++) {
+    prev = nodeCrypto
+      .createHmac("sha384", prk)
+      .update(prev)
+      .update(info)
+      .update(Buffer.from([i]))
+      .digest();
+    prev.copy(okm, (i - 1) * 48);
+  }
+  return okm.subarray(0, length);
+}
+
+export function hmacSha384(key: Uint8Array, message: Uint8Array): Buffer {
+  return nodeCrypto.createHmac("sha384", key).update(message).digest();
+}
+
+function toUtf8NoPipe(value: string | Uint8Array, fieldName: string): Buffer {
+  const buf = typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value);
+  if (buf.includes(0x7c)) {
+    throw new Error(`AAD field '${fieldName}' must not contain '|'`);
+  }
+  return buf;
+}
+
+function loadMlkemPrivateKey(mlPriv: Uint8Array): nodeCrypto.KeyObject {
+  if (mlPriv.length === MLKEM768_PRIV_LEN) {
+    const der = Buffer.concat([MLKEM768_PKCS8_EXPANDED_PREFIX, mlPriv]);
+    return nodeCrypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  }
+  if (mlPriv.length === MLKEM768_SEED_LEN) {
+    const der = Buffer.concat([MLKEM768_PKCS8_SEED_PREFIX, mlPriv]);
+    return nodeCrypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  }
+  throw new Error(
+    `ML-KEM-768 private key must be ${MLKEM768_PRIV_LEN} B (expanded) or ${MLKEM768_SEED_LEN} B (seed), got ${mlPriv.length}`,
+  );
+}
+
+function loadMldsaPrivateKey(mlPriv: Uint8Array): nodeCrypto.KeyObject {
+  if (mlPriv.length === MLDSA65_PRIV_LEN) {
+    const der = Buffer.concat([MLDSA65_PKCS8_EXPANDED_PREFIX, mlPriv]);
+    return nodeCrypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  }
+  if (mlPriv.length === MLDSA65_SEED_LEN) {
+    const der = Buffer.concat([MLDSA65_PKCS8_SEED_PREFIX, mlPriv]);
+    return nodeCrypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  }
+  throw new Error(
+    `ML-DSA-65 private key must be ${MLDSA65_PRIV_LEN} B (expanded) or ${MLDSA65_SEED_LEN} B (seed), got ${mlPriv.length}`,
+  );
+}
+
+function loadX25519PrivateKey(xPriv: Uint8Array): nodeCrypto.KeyObject {
+  if (xPriv.length !== X25519_PRIV_LEN) {
+    throw new Error(`X25519 private key must be ${X25519_PRIV_LEN} B, got ${xPriv.length}`);
+  }
+  return nodeCrypto.createPrivateKey({
+    key: Buffer.concat([X25519_PKCS8_PREFIX, xPriv]),
+    format: "der",
+    type: "pkcs8",
+  });
+}
+
+function loadX25519PublicKey(xPub: Uint8Array): nodeCrypto.KeyObject {
+  if (xPub.length !== X25519_PUB_LEN) {
+    throw new Error(`X25519 public key must be ${X25519_PUB_LEN} B, got ${xPub.length}`);
+  }
+  return nodeCrypto.createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, xPub]),
+    format: "der",
+    type: "spki",
+  });
+}
+
+function loadEd25519PrivateKey(edPriv: Uint8Array): nodeCrypto.KeyObject {
+  if (edPriv.length !== ED25519_PRIV_LEN) {
+    throw new Error(`Ed25519 private key must be ${ED25519_PRIV_LEN} B, got ${edPriv.length}`);
+  }
+  return nodeCrypto.createPrivateKey({
+    key: Buffer.concat([ED25519_PKCS8_PREFIX, edPriv]),
+    format: "der",
+    type: "pkcs8",
+  });
+}
+
+function loadEd25519PublicKey(edPub: Uint8Array): nodeCrypto.KeyObject {
+  if (edPub.length !== ED25519_PUB_LEN) {
+    throw new Error(`Ed25519 public key must be ${ED25519_PUB_LEN} B, got ${edPub.length}`);
+  }
+  return nodeCrypto.createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, edPub]),
+    format: "der",
+    type: "spki",
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Hybrid KEM: X25519 + ML-KEM-768
+// ---------------------------------------------------------------------------
+
+export function kemKeygen(): HybridKemKeypair {
+  const xKp = nodeCrypto.generateKeyPairSync("x25519");
+  const mlKp = nodeCrypto.generateKeyPairSync("ml-kem-768");
+  const xPub = xKp.publicKey.export({ format: "raw-public" });
+  const xPriv = xKp.privateKey.export({ format: "raw-private" });
+  const mlPub = mlKp.publicKey.export({ format: "raw-public" });
+  // Node 24 OpenSSL 4.1 exports the 64-byte FIPS 203 seed via `raw-seed`
+  const mlPriv = mlKp.privateKey.export({ format: "raw-seed" });
+  return {
+    publicKey: Buffer.concat([xPub, mlPub]),
+    privateKey: Buffer.concat([xPriv, mlPriv]),
+  };
+}
+
+export function kemPublicFromPrivate(dkKemPriv: Uint8Array): Buffer {
+  const xKey = loadX25519PrivateKey(dkKemPriv.subarray(0, X25519_PRIV_LEN));
+  const mlKey = loadMlkemPrivateKey(dkKemPriv.subarray(X25519_PRIV_LEN));
+  const xPub = nodeCrypto.createPublicKey(xKey).export({ format: "raw-public" });
+  const mlPub = nodeCrypto.createPublicKey(mlKey).export({ format: "raw-public" });
+  return Buffer.concat([xPub, mlPub]);
+}
+
+export function kemEncapsulate(dkKemPub: Uint8Array): {
+  kemCiphertext: Buffer;
+  sharedSecret: Buffer;
+} {
+  if (dkKemPub.length !== HYBRID_KEM_PUB_LEN) {
+    throw new Error(`dk_kem_pub must be ${HYBRID_KEM_PUB_LEN} B, got ${dkKemPub.length}`);
+  }
+  const xPeerPub = loadX25519PublicKey(dkKemPub.subarray(0, X25519_PUB_LEN));
+  const mlPeerPub = nodeCrypto.createPublicKey({
+    key: Buffer.concat([MLKEM768_SPKI_PREFIX, dkKemPub.subarray(X25519_PUB_LEN)]),
+    format: "der",
+    type: "spki",
+  });
+
+  const xEphem = nodeCrypto.generateKeyPairSync("x25519");
+  const xEphemPub = xEphem.publicKey.export({ format: "raw-public" });
+  const xSs = nodeCrypto.diffieHellman({ privateKey: xEphem.privateKey, publicKey: xPeerPub });
+  if (xSs.equals(ZERO_X25519_BYTES)) {
+    throw new Error("Rejected all-zero X25519 shared secret (RFC 7748 Section 6.1)");
+  }
+
+  const { ciphertext: mlCt, sharedKey: mlSs } = nodeCrypto.encapsulate(mlPeerPub);
+  const kemCiphertext = Buffer.concat([xEphemPub, mlCt]);
+  const sharedSecret = hkdfSha384(
+    Buffer.concat([xSs, mlSs]),
+    KEM_HKDF_SALT,
+    Buffer.concat([kemCiphertext, dkKemPub]),
+    HYBRID_KEM_SS_LEN,
+  );
+  return { kemCiphertext, sharedSecret };
+}
+
+export function kemDecapsulate(
+  dkKemPriv: Uint8Array,
+  kemCiphertext: Uint8Array,
+  dkKemPub?: Uint8Array,
+): Buffer {
+  if (kemCiphertext.length !== HYBRID_KEM_CT_LEN) {
+    throw new Error(`kem_ciphertext must be ${HYBRID_KEM_CT_LEN} B, got ${kemCiphertext.length}`);
+  }
+  const pub = dkKemPub ? Buffer.from(dkKemPub) : kemPublicFromPrivate(dkKemPriv);
+  if (pub.length !== HYBRID_KEM_PUB_LEN) {
+    throw new Error(`dk_kem_pub must be ${HYBRID_KEM_PUB_LEN} B, got ${pub.length}`);
+  }
+  const xPriv = loadX25519PrivateKey(dkKemPriv.subarray(0, X25519_PRIV_LEN));
+  const mlPriv = loadMlkemPrivateKey(dkKemPriv.subarray(X25519_PRIV_LEN));
+  const xEphemPub = loadX25519PublicKey(kemCiphertext.subarray(0, X25519_PUB_LEN));
+  const mlCt = kemCiphertext.subarray(X25519_PUB_LEN);
+
+  const xSs = nodeCrypto.diffieHellman({ privateKey: xPriv, publicKey: xEphemPub });
+  if (xSs.equals(ZERO_X25519_BYTES)) {
+    throw new Error("Rejected all-zero X25519 shared secret (RFC 7748 Section 6.1)");
+  }
+  const mlSs = nodeCrypto.decapsulate(mlPriv, mlCt);
+  return hkdfSha384(
+    Buffer.concat([xSs, mlSs]),
+    KEM_HKDF_SALT,
+    Buffer.concat([kemCiphertext, pub]),
+    HYBRID_KEM_SS_LEN,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Hybrid Signatures: Ed25519 + ML-DSA-65
+// ---------------------------------------------------------------------------
+
+export function sigKeygen(): HybridSigKeypair {
+  const edKp = nodeCrypto.generateKeyPairSync("ed25519");
+  const mlKp = nodeCrypto.generateKeyPairSync("ml-dsa-65");
+  const edPub = edKp.publicKey.export({ format: "raw-public" });
+  const edPriv = edKp.privateKey.export({ format: "raw-private" });
+  const mlPub = mlKp.publicKey.export({ format: "raw-public" });
+  // Node 24 OpenSSL 4.1 exports the 32-byte FIPS 204 seed via `raw-seed`
+  const mlPriv = mlKp.privateKey.export({ format: "raw-seed" });
+  return {
+    publicKey: Buffer.concat([edPub, mlPub]),
+    privateKey: Buffer.concat([edPriv, mlPriv]),
+  };
+}
+
+export function sigPublicFromPrivate(ikSigPriv: Uint8Array): Buffer {
+  const edKey = loadEd25519PrivateKey(ikSigPriv.subarray(0, ED25519_PRIV_LEN));
+  const mlKey = loadMldsaPrivateKey(ikSigPriv.subarray(ED25519_PRIV_LEN));
+  const edPub = nodeCrypto.createPublicKey(edKey).export({ format: "raw-public" });
+  const mlPub = nodeCrypto.createPublicKey(mlKey).export({ format: "raw-public" });
+  return Buffer.concat([edPub, mlPub]);
+}
+
+export function sigSign(
+  ikSigPriv: Uint8Array,
+  message: Uint8Array,
+  domainPrefix: Uint8Array = MSG_SIG_DOMAIN,
+): Buffer {
+  const signingInput = Buffer.concat([domainPrefix, message]);
+  const edKey = loadEd25519PrivateKey(ikSigPriv.subarray(0, ED25519_PRIV_LEN));
+  const mlKey = loadMldsaPrivateKey(ikSigPriv.subarray(ED25519_PRIV_LEN));
+  const edSig = nodeCrypto.sign(null, signingInput, edKey);
+  const mlSig = nodeCrypto.sign(null, signingInput, mlKey);
+  return Buffer.concat([edSig, mlSig]);
+}
+
+export function sigVerify(
+  ikSigPub: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array,
+  domainPrefix: Uint8Array = MSG_SIG_DOMAIN,
+): boolean {
+  if (ikSigPub.length !== HYBRID_SIG_PUB_LEN || signature.length !== HYBRID_SIG_LEN) {
+    return false;
+  }
+  const signingInput = Buffer.concat([domainPrefix, message]);
+  let edOk = false;
+  try {
+    const edPub = loadEd25519PublicKey(ikSigPub.subarray(0, ED25519_PUB_LEN));
+    edOk = nodeCrypto.verify(null, signingInput, edPub, signature.subarray(0, ED25519_SIG_LEN));
+  } catch {
+    edOk = false;
+  }
+  let mlOk = false;
+  try {
+    const mlPub = nodeCrypto.createPublicKey({
+      key: Buffer.concat([MLDSA65_SPKI_PREFIX, ikSigPub.subarray(ED25519_PUB_LEN)]),
+      format: "der",
+      type: "spki",
+    });
+    mlOk = nodeCrypto.verify(null, signingInput, mlPub, signature.subarray(ED25519_SIG_LEN));
+  } catch {
+    mlOk = false;
+  }
+  return edOk && mlOk;
+}
+
+export function sigFingerprintSha384(ikSigPub: Uint8Array): Buffer {
+  if (ikSigPub.length !== HYBRID_SIG_PUB_LEN) {
+    throw new Error(`ik_sig_pub must be ${HYBRID_SIG_PUB_LEN} B, got ${ikSigPub.length}`);
+  }
+  return nodeCrypto.createHash("sha384").update(ikSigPub).digest();
+}
+
+// ---------------------------------------------------------------------------
+// 3. Canonical AADs, Device/Message/Edit/CEK Signatures & AES-256-GCM
+// ---------------------------------------------------------------------------
+
+export function buildDeviceSelfSigMessage(
+  deviceId: string,
+  ikSigPub: Uint8Array,
+  dkKemPub: Uint8Array,
+): Buffer {
+  const did = toUtf8NoPipe(deviceId.toLowerCase(), "device_id");
+  if (did.length === 0) throw new Error("device_id must be non-empty");
+  if (ikSigPub.length !== HYBRID_SIG_PUB_LEN) {
+    throw new Error(`ik_sig_pub must be ${HYBRID_SIG_PUB_LEN} B`);
+  }
+  if (dkKemPub.length !== HYBRID_KEM_PUB_LEN) {
+    throw new Error(`dk_kem_pub must be ${HYBRID_KEM_PUB_LEN} B`);
+  }
+  return Buffer.concat([did, PIPE_BYTE, ikSigPub, PIPE_BYTE, dkKemPub]);
+}
+
+export function signDeviceSelfSig(
+  ikSigPriv: Uint8Array,
+  deviceId: string,
+  ikSigPub: Uint8Array,
+  dkKemPub: Uint8Array,
+): Buffer {
+  return sigSign(ikSigPriv, buildDeviceSelfSigMessage(deviceId, ikSigPub, dkKemPub), DEVICE_SELF_SIG_DOMAIN);
+}
+
+export function verifyDeviceSelfSig(
+  deviceId: string,
+  ikSigPub: Uint8Array,
+  dkKemPub: Uint8Array,
+  deviceSelfSig: Uint8Array,
+): boolean {
+  try {
+    return sigVerify(
+      ikSigPub,
+      buildDeviceSelfSigMessage(deviceId, ikSigPub, dkKemPub),
+      deviceSelfSig,
+      DEVICE_SELF_SIG_DOMAIN,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function deriveObjectKey(cek: Uint8Array, nonce: Uint8Array, objUuid: string): Buffer {
+  if (cek.length !== AES256GCM_KEY_LEN) throw new Error(`CEK must be ${AES256GCM_KEY_LEN} B`);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`Nonce must be ${AES256GCM_NONCE_LEN} B`);
+  }
+  if (!objUuid) throw new Error("obj_uuid must be non-empty");
+  return hkdfSha384(
+    cek,
+    nonce,
+    Buffer.concat([OBJ_KEY_INFO_PREFIX, Buffer.from(objUuid, "utf8")]),
+    AES256GCM_KEY_LEN,
+  );
+}
+
+export function buildMessageAad(
+  channelId: string,
+  objUuid: string,
+  authorId: string,
+  epoch: number,
+  replyToId?: string | null,
+): Buffer {
+  if (epoch < 1) throw new Error(`epoch must be >= 1, got ${epoch}`);
+  const ch = toUtf8NoPipe(channelId, "channel_id");
+  const obj = toUtf8NoPipe(objUuid, "obj_uuid");
+  const auth = toUtf8NoPipe(authorId, "author_id");
+  if (!ch.length || !obj.length || !auth.length) {
+    throw new Error("channel_id, obj_uuid, and author_id must be non-empty");
+  }
+  const rep = replyToId ? toUtf8NoPipe(replyToId, "reply_to_id") : Buffer.alloc(0);
+  return Buffer.concat([
+    MSG_AAD_PREFIX,
+    ch,
+    PIPE_BYTE,
+    obj,
+    PIPE_BYTE,
+    auth,
+    PIPE_BYTE,
+    Buffer.from(String(epoch), "ascii"),
+    PIPE_BYTE,
+    rep,
+  ]);
+}
+
+export function buildMessageEditAad(
+  channelId: string,
+  messageId: string,
+  authorId: string,
+  epoch: number,
+): Buffer {
+  if (epoch < 1) throw new Error(`epoch must be >= 1, got ${epoch}`);
+  const ch = toUtf8NoPipe(channelId, "channel_id");
+  const mid = toUtf8NoPipe(messageId, "message_id");
+  const auth = toUtf8NoPipe(authorId, "author_id");
+  if (!ch.length || !mid.length || !auth.length) {
+    throw new Error("channel_id, message_id, and author_id must be non-empty");
+  }
+  return Buffer.concat([
+    MSG_EDIT_AAD_PREFIX,
+    ch,
+    PIPE_BYTE,
+    mid,
+    PIPE_BYTE,
+    auth,
+    PIPE_BYTE,
+    Buffer.from(String(epoch), "ascii"),
+  ]);
+}
+
+export function buildCekEnvelopeAad(
+  channelId: string,
+  epoch: number,
+  senderDeviceId: string,
+  recipientDeviceId: string,
+): Buffer {
+  if (epoch < 1) throw new Error(`epoch must be >= 1, got ${epoch}`);
+  const ch = toUtf8NoPipe(channelId, "channel_id");
+  const sender = toUtf8NoPipe(senderDeviceId, "sender_device_id");
+  const recipient = toUtf8NoPipe(recipientDeviceId, "recipient_device_id");
+  if (!ch.length || !sender.length || !recipient.length) {
+    throw new Error("channel_id, sender_device_id, and recipient_device_id must be non-empty");
+  }
+  return Buffer.concat([
+    CEK_ENVELOPE_AAD_PREFIX,
+    ch,
+    PIPE_BYTE,
+    Buffer.from(String(epoch), "ascii"),
+    PIPE_BYTE,
+    sender,
+    PIPE_BYTE,
+    recipient,
+  ]);
+}
+
+export function buildRecoveryResetMessage(
+  challengeId: string,
+  challengeNonceB64: string,
+  newAuthSaltB64: string,
+  newAuthSecretB64: string,
+): Buffer {
+  const ch = toUtf8NoPipe(challengeId, "challenge_id");
+  const nonce = toUtf8NoPipe(challengeNonceB64, "challenge_nonce_b64");
+  const salt = toUtf8NoPipe(newAuthSaltB64, "new_auth_salt_b64");
+  const secret = toUtf8NoPipe(newAuthSecretB64, "new_auth_secret_b64");
+  if (!ch.length || !nonce.length || !salt.length || !secret.length) {
+    throw new Error("Recovery reset message fields must be non-empty");
+  }
+  return Buffer.concat([ch, PIPE_BYTE, nonce, PIPE_BYTE, salt, PIPE_BYTE, secret]);
+}
+
+export function aeadEncrypt(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  plaintext: Uint8Array,
+  aad: Uint8Array = Buffer.alloc(0),
+): Buffer {
+  if (key.length !== AES256GCM_KEY_LEN) throw new Error(`AES key must be ${AES256GCM_KEY_LEN} B`);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`AES nonce must be ${AES256GCM_NONCE_LEN} B`);
+  }
+  const cipher = nodeCrypto.createCipheriv("aes-256-gcm", key, nonce);
+  if (aad.length > 0) cipher.setAAD(aad);
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([encrypted, tag]);
+}
+
+export function aeadDecrypt(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  ciphertext: Uint8Array,
+  aad: Uint8Array = Buffer.alloc(0),
+): Buffer {
+  if (key.length !== AES256GCM_KEY_LEN) throw new Error(`AES key must be ${AES256GCM_KEY_LEN} B`);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`AES nonce must be ${AES256GCM_NONCE_LEN} B`);
+  }
+  if (ciphertext.length < AES256GCM_TAG_LEN) {
+    throw new DecryptionError("Ciphertext shorter than 16-byte GCM tag");
+  }
+  const body = ciphertext.subarray(0, ciphertext.length - AES256GCM_TAG_LEN);
+  const tag = ciphertext.subarray(ciphertext.length - AES256GCM_TAG_LEN);
+  try {
+    const decipher = nodeCrypto.createDecipheriv("aes-256-gcm", key, nonce);
+    if (aad.length > 0) decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(body), decipher.final()]);
+  } catch {
+    throw new DecryptionError("AES-256-GCM authentication failed");
+  }
+}
+
+export function encryptMessage(params: {
+  cek: Uint8Array;
+  channelId: string;
+  objUuid: string;
+  authorId: string;
+  epoch: number;
+  plaintext: Uint8Array;
+  replyToId?: string | null;
+  nonce?: Uint8Array;
+}): EncryptedMessage {
+  const actualNonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  const kObj = deriveObjectKey(params.cek, actualNonce, params.objUuid);
+  const aad = buildMessageAad(
+    params.channelId,
+    params.objUuid,
+    params.authorId,
+    params.epoch,
+    params.replyToId,
+  );
+  const ciphertext = aeadEncrypt(kObj, actualNonce, params.plaintext, aad);
+  return { nonce: actualNonce, ciphertext, aad };
+}
+
+export function decryptMessage(params: {
+  cek: Uint8Array;
+  channelId: string;
+  objUuid: string;
+  authorId: string;
+  epoch: number;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
+  replyToId?: string | null;
+}): Buffer {
+  const kObj = deriveObjectKey(params.cek, params.nonce, params.objUuid);
+  const aad = buildMessageAad(
+    params.channelId,
+    params.objUuid,
+    params.authorId,
+    params.epoch,
+    params.replyToId,
+  );
+  return aeadDecrypt(kObj, params.nonce, params.ciphertext, aad);
+}
+
+export function signMessage(
+  ikSigPriv: Uint8Array,
+  aad: Uint8Array,
+  nonce: Uint8Array,
+  ciphertext: Uint8Array,
+): Buffer {
+  return sigSign(ikSigPriv, Buffer.concat([aad, PIPE_BYTE, nonce, ciphertext]), MSG_SIG_DOMAIN);
+}
+
+export function verifyMessageSig(
+  ikSigPub: Uint8Array,
+  aad: Uint8Array,
+  nonce: Uint8Array,
+  ciphertext: Uint8Array,
+  senderSig: Uint8Array,
+): boolean {
+  return sigVerify(
+    ikSigPub,
+    Buffer.concat([aad, PIPE_BYTE, nonce, ciphertext]),
+    senderSig,
+    MSG_SIG_DOMAIN,
+  );
+}
+
+export function encryptMessageEdit(params: {
+  cek: Uint8Array;
+  channelId: string;
+  messageId: string;
+  authorId: string;
+  epoch: number;
+  plaintext: Uint8Array;
+  nonce?: Uint8Array;
+}): EncryptedMessage {
+  const actualNonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  const kObj = deriveObjectKey(params.cek, actualNonce, params.messageId);
+  const aad = buildMessageEditAad(
+    params.channelId,
+    params.messageId,
+    params.authorId,
+    params.epoch,
+  );
+  const ciphertext = aeadEncrypt(kObj, actualNonce, params.plaintext, aad);
+  return { nonce: actualNonce, ciphertext, aad };
+}
+
+export function signMessageEdit(
+  ikSigPriv: Uint8Array,
+  aad: Uint8Array,
+  nonce: Uint8Array,
+  ciphertext: Uint8Array,
+): Buffer {
+  return sigSign(
+    ikSigPriv,
+    Buffer.concat([aad, PIPE_BYTE, nonce, ciphertext]),
+    MSG_EDIT_SIG_DOMAIN,
+  );
+}
+
+export function wrapCekEnvelope(params: {
+  cek: Uint8Array;
+  channelId: string;
+  epoch: number;
+  senderDeviceId: string;
+  recipientDeviceId: string;
+  recipientDkKemPub: Uint8Array;
+  senderIkSigPriv: Uint8Array;
+  wrapNonce?: Uint8Array;
+}): WrappedCekEnvelope {
+  if (params.cek.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`CEK must be ${AES256GCM_KEY_LEN} B`);
+  }
+  const { kemCiphertext, sharedSecret } = kemEncapsulate(params.recipientDkKemPub);
+  const aad = buildCekEnvelopeAad(
+    params.channelId,
+    params.epoch,
+    params.senderDeviceId,
+    params.recipientDeviceId,
+  );
+  const nonce = params.wrapNonce
+    ? Buffer.from(params.wrapNonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  const wrappedCek = Buffer.concat([nonce, aeadEncrypt(sharedSecret, nonce, params.cek, aad)]);
+  const sigPayload = Buffer.concat([aad, PIPE_BYTE, kemCiphertext, wrappedCek]);
+  const senderSig = sigSign(params.senderIkSigPriv, sigPayload, CEK_ENVELOPE_SIG_DOMAIN);
+  return { kemCiphertext, wrappedCek, senderSig, aad };
+}
+
+export function unwrapCekEnvelope(params: {
+  channelId: string;
+  epoch: number;
+  senderDeviceId: string;
+  recipientDeviceId: string;
+  recipientDkKemPriv: Uint8Array;
+  senderIkSigPub: Uint8Array;
+  kemCiphertext: Uint8Array;
+  wrappedCek: Uint8Array;
+  senderSig: Uint8Array;
+  recipientDkKemPub?: Uint8Array;
+}): Buffer {
+  if (params.wrappedCek.length < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+    throw new DecryptionError("wrapped_cek shorter than nonce + GCM tag");
+  }
+  const aad = buildCekEnvelopeAad(
+    params.channelId,
+    params.epoch,
+    params.senderDeviceId,
+    params.recipientDeviceId,
+  );
+  const sigPayload = Buffer.concat([aad, PIPE_BYTE, params.kemCiphertext, params.wrappedCek]);
+  if (!sigVerify(params.senderIkSigPub, sigPayload, params.senderSig, CEK_ENVELOPE_SIG_DOMAIN)) {
+    throw new DecryptionError("CEK envelope hybrid signature verification failed");
+  }
+  const ss = kemDecapsulate(
+    params.recipientDkKemPriv,
+    params.kemCiphertext,
+    params.recipientDkKemPub,
+  );
+  const nonce = params.wrappedCek.subarray(0, AES256GCM_NONCE_LEN);
+  const ct = params.wrappedCek.subarray(AES256GCM_NONCE_LEN);
+  const cek = aeadDecrypt(ss, nonce, ct, aad);
+  if (cek.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`Unexpected unwrapped CEK length: ${cek.length}`);
+  }
+  return cek;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Media Epoch Key (MEK)
+// ---------------------------------------------------------------------------
+
+export function deriveMek(cek: Uint8Array, channelId: string, epoch: number): Buffer {
+  if (cek.length !== AES256GCM_KEY_LEN) throw new Error(`CEK must be ${AES256GCM_KEY_LEN} B`);
+  if (epoch < 1) throw new Error(`epoch must be >= 1, got ${epoch}`);
+  const ch = toUtf8NoPipe(channelId, "channel_id");
+  if (!ch.length) throw new Error("channel_id must be non-empty");
+  return hkdfSha384(
+    cek,
+    Buffer.alloc(0),
+    Buffer.concat([MEK_INFO_PREFIX, ch, PIPE_BYTE, Buffer.from(String(epoch), "ascii")]),
+    AES256GCM_KEY_LEN,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Password & Recovery KDF (Argon2id + HKDF-SHA384)
+// ---------------------------------------------------------------------------
+
+function deriveArgon2idMaster(
+  secretBytes: Uint8Array,
+  salt: Uint8Array,
+  params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
+): Buffer {
+  const memoryKib = params?.memoryKib ?? ARGON2_MEMORY_KIB;
+  const timeCost = params?.timeCost ?? ARGON2_TIME_COST;
+  const parallelism = params?.parallelism ?? ARGON2_PARALLELISM;
+  if (salt.length !== ARGON2_SALT_LEN) {
+    throw new Error(`Argon2id salt must be ${ARGON2_SALT_LEN} B, got ${salt.length}`);
+  }
+  if (memoryKib < ARGON2_MIN_MEMORY_KIB || memoryKib > ARGON2_MAX_MEMORY_KIB) {
+    throw new Error(`Argon2id memory_kib out of bounds: ${memoryKib}`);
+  }
+  if (timeCost < ARGON2_MIN_TIME_COST || timeCost > ARGON2_MAX_TIME_COST) {
+    throw new Error(`Argon2id time_cost out of bounds: ${timeCost}`);
+  }
+  if (parallelism < ARGON2_MIN_PARALLELISM || parallelism > ARGON2_MAX_PARALLELISM) {
+    throw new Error(`Argon2id parallelism out of bounds: ${parallelism}`);
+  }
+  return nodeCrypto.argon2Sync("argon2id", {
+    message: secretBytes,
+    nonce: salt,
+    memory: memoryKib,
+    passes: timeCost,
+    parallelism,
+    tagLength: ARGON2_HASH_LEN,
+  });
+}
+
+export function derivePasswordKeys(
+  passwordBytes: Uint8Array,
+  salt: Uint8Array,
+  params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
+): PasswordDerivedKeys {
+  const master = deriveArgon2idMaster(passwordBytes, salt, params);
+  return {
+    master,
+    authSecret: hkdfSha384(master, Buffer.alloc(0), AUTH_SECRET_INFO, ARGON2_HASH_LEN),
+    vaultKey: hkdfSha384(master, Buffer.alloc(0), VAULT_KEY_INFO, ARGON2_HASH_LEN),
+  };
+}
+
+export function deriveRecoveryKeys(
+  recoveryKeyBytes: Uint8Array,
+  salt: Uint8Array,
+  params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
+): RecoveryDerivedKeys {
+  const master = deriveArgon2idMaster(recoveryKeyBytes, salt, params);
+  return {
+    master,
+    recoveryAuthSecret: hkdfSha384(master, Buffer.alloc(0), RECOVERY_AUTH_INFO, ARGON2_HASH_LEN),
+    recoveryVaultKey: hkdfSha384(master, Buffer.alloc(0), RECOVERY_VAULT_INFO, ARGON2_HASH_LEN),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Cross-Language Test Vector Verification
+// ---------------------------------------------------------------------------
+
+export function verifyPqcVectors(source: string | Record<string, any>): Record<string, boolean> {
+  const vectors =
+    typeof source === "string"
+      ? (JSON.parse(readFileSync(source, "utf8")) as Record<string, any>)
+      : source;
+  if (vectors.pqc_suite_version !== PQC_SUITE_VERSION) {
+    throw new CampfireCryptoError(`Unexpected pqc_suite_version: ${vectors.pqc_suite_version}`);
+  }
+  const results: Record<string, boolean> = {};
+
+  const hk = vectors.hybrid_kem;
+  const dkPub = Buffer.from(hk.dk_kem_pub_hex, "hex");
+  const dkPriv = Buffer.from(hk.dk_kem_priv_hex, "hex");
+  const kemCt = Buffer.from(hk.kem_ciphertext_hex, "hex");
+  results.hybrid_kem_pub_from_priv = kemPublicFromPrivate(dkPriv).equals(dkPub);
+  results.hybrid_kem_decapsulate =
+    kemDecapsulate(dkPriv, kemCt, dkPub).toString("hex") === hk.shared_secret_hex;
+
+  const hs = vectors.hybrid_sig;
+  const ikPub = Buffer.from(hs.ik_sig_pub_hex, "hex");
+  const ikPriv = Buffer.from(hs.ik_sig_priv_hex, "hex");
+  const msg = Buffer.from(hs.message_hex, "hex");
+  const sig = Buffer.from(hs.signature_hex, "hex");
+  const domain = Buffer.from(hs.domain_prefix_utf8, "utf8");
+  results.hybrid_sig_pub_from_priv = sigPublicFromPrivate(ikPriv).equals(ikPub);
+  results.hybrid_sig_verify = sigVerify(ikPub, msg, sig, domain);
+  results.hybrid_sig_fingerprint =
+    sigFingerprintSha384(ikPub).toString("hex") === hs.fingerprint_sha384_hex;
+
+  const am = vectors.aead_message;
+  const cek = Buffer.from(am.cek_hex, "hex");
+  for (const name of ["root_message", "reply_message"] as const) {
+    const c = am[name];
+    const nonce = Buffer.from(c.nonce_hex, "hex");
+    const pt = Buffer.from(c.plaintext_hex, "hex");
+    const expectedCt = Buffer.from(c.ciphertext_with_tag_hex, "hex");
+    const kObj = deriveObjectKey(cek, nonce, c.obj_uuid);
+    const enc = encryptMessage({
+      cek,
+      channelId: c.channel_id,
+      objUuid: c.obj_uuid,
+      authorId: c.author_id,
+      epoch: c.epoch,
+      plaintext: pt,
+      replyToId: c.reply_to_id,
+      nonce,
+    });
+    const dec = decryptMessage({
+      cek,
+      channelId: c.channel_id,
+      objUuid: c.obj_uuid,
+      authorId: c.author_id,
+      epoch: c.epoch,
+      nonce,
+      ciphertext: expectedCt,
+      replyToId: c.reply_to_id,
+    });
+    results[`aead_${name}`] =
+      kObj.toString("hex") === c.k_obj_hex &&
+      enc.aad.toString("hex") === c.aad_hex &&
+      enc.ciphertext.equals(expectedCt) &&
+      dec.equals(pt);
+  }
+
+  const mekVec = vectors.mek;
+  const mekCek = Buffer.from(mekVec.cek_hex, "hex");
+  for (const c of mekVec.cases) {
+    results[`mek_epoch_${c.epoch}`] =
+      deriveMek(mekCek, mekVec.channel_id, c.epoch).toString("hex") === c.mek_hex;
+  }
+
+  const pk = vectors.password_kdf;
+  const pw = derivePasswordKeys(
+    Buffer.from(pk.password_utf8, "utf8"),
+    Buffer.from(pk.salt_hex, "hex"),
+    {
+      memoryKib: pk.argon2id_params.memory_kib,
+      timeCost: pk.argon2id_params.time_cost,
+      parallelism: pk.argon2id_params.parallelism,
+    },
+  );
+  results.password_kdf =
+    pw.master.toString("hex") === pk.master_hex &&
+    pw.authSecret.toString("hex") === pk.auth_secret_hex &&
+    pw.vaultKey.toString("hex") === pk.vault_key_hex;
+
+  const rk = vectors.recovery_kdf;
+  const rec = deriveRecoveryKeys(
+    Buffer.from(rk.recovery_key_utf8, "utf8"),
+    Buffer.from(rk.salt_hex, "hex"),
+    {
+      memoryKib: rk.argon2id_params.memory_kib,
+      timeCost: rk.argon2id_params.time_cost,
+      parallelism: rk.argon2id_params.parallelism,
+    },
+  );
+  const rs = rk.reset_challenge_sample;
+  const resetMsg = buildRecoveryResetMessage(
+    rs.challenge_id,
+    rs.challenge_nonce_b64,
+    rs.new_auth_salt_b64,
+    rs.new_auth_secret_b64,
+  );
+  results.recovery_kdf =
+    rec.master.toString("hex") === rk.master_hex &&
+    rec.recoveryAuthSecret.toString("hex") === rk.recovery_auth_secret_hex &&
+    rec.recoveryVaultKey.toString("hex") === rk.recovery_vault_key_hex &&
+    resetMsg.toString("utf8") === rs.message_utf8;
+
+  const ce = vectors.cek_envelope;
+  const ceAad = buildCekEnvelopeAad(
+    ce.channel_id,
+    ce.epoch,
+    ce.sender_device_id,
+    ce.recipient_device_id,
+  );
+  const unwrapped = unwrapCekEnvelope({
+    channelId: ce.channel_id,
+    epoch: ce.epoch,
+    senderDeviceId: ce.sender_device_id,
+    recipientDeviceId: ce.recipient_device_id,
+    recipientDkKemPriv: dkPriv,
+    senderIkSigPub: ikPub,
+    kemCiphertext: Buffer.from(ce.kem_ciphertext_hex, "hex"),
+    wrappedCek: Buffer.from(ce.wrapped_cek_hex, "hex"),
+    senderSig: Buffer.from(ce.sender_sig_hex, "hex"),
+    recipientDkKemPub: dkPub,
+  });
+  results.cek_envelope =
+    ceAad.toString("hex") === ce.aad_hex && unwrapped.toString("hex") === ce.cek_hex;
+
+  return results;
+}

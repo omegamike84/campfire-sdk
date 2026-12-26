@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / TypeScript
+node_modules/
+
+# Secrets & local keys
+bot_keys*.json
+*.key
+*.pem
+.env
+.env.*
+
+# OS
+.DS_Store

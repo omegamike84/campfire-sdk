@@ -1,0 +1,1166 @@
+"""Async REST & WebSocket client for Campfire (zero-knowledge, PQ-hybrid)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import httpx
+import websockets
+
+from campfire_sdk import crypto
+from campfire_sdk.models import (
+    AvatarPreset,
+    CekEnvelope,
+    Channel,
+    CommandSpec,
+    DecryptedMessage,
+    DeviceKey,
+    DmThread,
+    Embed,
+    FriendEntry,
+    MessageEnvelope,
+    ServerInfo,
+    build_embed_envelope,
+    build_text_envelope,
+    parse_message_envelope,
+)
+
+logger = logging.getLogger("campfire_sdk.client")
+
+_FORBIDDEN_WS_QUERY_PARAMS = frozenset({"token", "access_token", "jwt", "auth"})
+
+
+class CampfireClientError(Exception):
+    """Base client error (never embeds secrets or plaintext messages)."""
+
+
+class TofuKeyMismatchError(CampfireClientError):
+    """Raised when a peer device's identity key changes or fails self-signature check."""
+
+
+class MissingChannelKeyError(CampfireClientError):
+    """Raised when no CEK is cached for a requested (channel_id, epoch)."""
+
+
+def redact_secret(value: str) -> str:
+    """Redact tokens/keys for safe diagnostic formatting."""
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "***"
+    return f"{value[:4]}...{value[-4:]}"
+
+
+@dataclass(frozen=True, slots=True)
+class BotKeyBundle:
+    """Persistent PQ-hybrid keypair bundle for a Campfire bot."""
+
+    sig_keypair: crypto.HybridSigKeypair
+    kem_keypair: crypto.HybridKemKeypair
+    device_id: str | None = None
+
+    @property
+    def fingerprint_sha384(self) -> str:
+        return crypto.sig_fingerprint_sha384(self.sig_keypair.public_key).hex()
+
+
+def load_or_generate_bot_keys(
+    path: str | Path,
+    *,
+    device_id: str | None = None,
+) -> BotKeyBundle:
+    """Load a bot's PQ-hybrid keypairs from JSON, or generate and save with ``0o600`` mode."""
+    key_path = Path(path)
+    if key_path.exists():
+        data = json.loads(key_path.read_text(encoding="utf-8"))
+        sig_priv = crypto.b64_decode(str(data["ik_sig_priv_b64"]))
+        kem_priv = crypto.b64_decode(str(data["dk_kem_priv_b64"]))
+        sig_kp = crypto.HybridSigKeypair(
+            public_key=crypto.sig_public_from_private(sig_priv),
+            private_key=sig_priv,
+        )
+        kem_kp = crypto.HybridKemKeypair(
+            public_key=crypto.kem_public_from_private(kem_priv),
+            private_key=kem_priv,
+        )
+        stored_device_id = str(data["device_id"]) if data.get("device_id") else None
+        return BotKeyBundle(
+            sig_keypair=sig_kp,
+            kem_keypair=kem_kp,
+            device_id=device_id or stored_device_id,
+        )
+
+    sig_kp = crypto.sig_keygen()
+    kem_kp = crypto.kem_keygen()
+    payload: dict[str, str] = {
+        "pqc_suite_version": crypto.PQC_SUITE_VERSION,
+        "ik_sig_pub_b64": crypto.b64_encode(sig_kp.public_key),
+        "ik_sig_priv_b64": crypto.b64_encode(sig_kp.private_key),
+        "dk_kem_pub_b64": crypto.b64_encode(kem_kp.public_key),
+        "dk_kem_priv_b64": crypto.b64_encode(kem_kp.private_key),
+    }
+    if device_id:
+        payload["device_id"] = device_id
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = key_path.with_suffix(f"{key_path.suffix}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    if os.name == "posix":
+        os.chmod(tmp, 0o600)
+    tmp.replace(key_path)
+    return BotKeyBundle(sig_keypair=sig_kp, kem_keypair=kem_kp, device_id=device_id)
+
+
+class TofuPinStore:
+    """Trust-On-First-Use pin store for peer device and server PQ fingerprints."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self._path = Path(path) if path is not None else None
+        self._pins: dict[str, str] = {}
+        if self._path is not None and self._path.exists():
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._pins = {str(k): str(v) for k, v in data.items()}
+
+    def get(self, key_id: str) -> str | None:
+        return self._pins.get(key_id)
+
+    def verify_and_pin(self, key_id: str, fingerprint_sha384: str) -> None:
+        normalized = fingerprint_sha384.lower()
+        existing = self._pins.get(key_id)
+        if existing is None:
+            self._pins[key_id] = normalized
+            self._save()
+            return
+        if existing != normalized:
+            raise TofuKeyMismatchError(
+                f"TOFU fingerprint mismatch for {key_id}: pinned={existing[:12]}... "
+                f"got={normalized[:12]}..."
+            )
+
+    def verify_device_key(self, device: DeviceKey) -> None:
+        """Verify SHA-384 fingerprint, hybrid device self-signature, and TOFU pin."""
+        computed = crypto.sig_fingerprint_sha384(device.ik_sig_pub).hex()
+        if computed != device.fingerprint_sha384.lower():
+            raise TofuKeyMismatchError(
+                f"Device {device.device_id} fingerprint does not match ik_sig_pub"
+            )
+        if not crypto.verify_device_self_sig(
+            device.device_id,
+            device.ik_sig_pub,
+            device.dk_kem_pub,
+            device.device_self_sig,
+        ):
+            raise TofuKeyMismatchError(
+                f"Device {device.device_id} failed hybrid Ed25519+ML-DSA-65 device_self_sig"
+            )
+        self.verify_and_pin(f"device:{device.device_id.lower()}", computed)
+
+    def verify_server_info(self, info: ServerInfo) -> None:
+        """Verify server_sig_public_key length, SHA-384 fingerprint, and TOFU pin."""
+        if info.pqc_suite_version != crypto.PQC_SUITE_VERSION:
+            raise CampfireClientError(
+                f"Unsupported pqc_suite_version: {info.pqc_suite_version!r}"
+            )
+        raw = crypto.b64_decode(info.server_sig_public_key)
+        computed = crypto.sig_fingerprint_sha384(raw).hex()
+        if computed != info.server_sig_fingerprint_sha384.lower():
+            raise TofuKeyMismatchError(
+                "Server info fingerprint does not match server_sig_public_key"
+            )
+        self.verify_and_pin("server:identity", computed)
+
+    def _save(self) -> None:
+        if self._path is None:
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._pins, sort_keys=True, indent=2), encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(tmp, 0o600)
+        tmp.replace(self._path)
+
+
+def validate_ws_url(ws_url: str) -> str:
+    """Reject any WebSocket URL containing query-string auth tokens."""
+    parsed = urlsplit(ws_url)
+    if parsed.scheme not in ("ws", "wss"):
+        raise ValueError(f"WebSocket URL must use ws:// or wss://, got {parsed.scheme!r}")
+    query_keys = {k.lower() for k in parse_qs(parsed.query)}
+    forbidden = query_keys & _FORBIDDEN_WS_QUERY_PARAMS
+    if forbidden:
+        raise ValueError(
+            f"Query-string tokens are forbidden on WebSocket URLs ({sorted(forbidden)}); "
+            "use first-frame auth only"
+        )
+    return ws_url
+
+
+def _http_to_ws_url(base_url: str) -> str:
+    parsed = urlsplit(base_url.rstrip("/"))
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    return f"{scheme}://{parsed.netloc}/api/v1/ws"
+
+
+class CampfireClient:
+    """Async zero-knowledge REST + first-frame-auth WebSocket client for Campfire."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        bot_token: str | None = None,
+        access_token: str | None = None,
+        refresh_token: str | None = None,
+        device_id: str | None = None,
+        user_id: str | None = None,
+        sig_keypair: crypto.HybridSigKeypair | None = None,
+        kem_keypair: crypto.HybridKemKeypair | None = None,
+        tofu_store: TofuPinStore | None = None,
+        timeout: float = 15.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        channel_key_refresh_cooldown: float = 15.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._bot_token = bot_token
+        self._access_token = access_token or bot_token
+        self._refresh_token = refresh_token
+        self.device_id = device_id or str(uuid4())
+        self.user_id = user_id
+        self.sig_keypair = sig_keypair
+        self.kem_keypair = kem_keypair
+        self.tofu = tofu_store or TofuPinStore()
+        self._cek_cache: dict[tuple[str, int], bytes] = {}
+        self._device_key_cache: dict[str, DeviceKey] = {}
+        self._channel_key_refresh_cooldown = channel_key_refresh_cooldown
+        self._channel_key_fetch_ts: dict[str, float] = {}
+        self._channel_key_fetch_inflight: dict[str, asyncio.Task[list[DeviceKey]]] = {}
+        self._http = httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=timeout,
+            transport=transport,
+        )
+
+    @property
+    def is_bot_token(self) -> bool:
+        return bool(self._bot_token and self._bot_token.startswith("cfb_"))
+
+    def _auth_headers(self) -> dict[str, str]:
+        if not self._access_token:
+            return {}
+        return {"Authorization": f"Bearer {self._access_token}"}
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    async def __aenter__(self) -> CampfireClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    # ------------------------------------------------------------------
+    # CEK & Key Cache Management
+    # ------------------------------------------------------------------
+
+    def set_channel_cek(self, channel_id: str, epoch: int, cek: bytes) -> None:
+        if len(cek) != crypto.AES256GCM_KEY_LEN:
+            raise ValueError(f"CEK must be {crypto.AES256GCM_KEY_LEN} bytes")
+        if epoch < 1:
+            raise ValueError("epoch must be >= 1")
+        self._cek_cache[(channel_id.lower(), epoch)] = cek
+
+    def get_channel_cek(self, channel_id: str, epoch: int) -> bytes | None:
+        return self._cek_cache.get((channel_id.lower(), epoch))
+
+    def get_latest_channel_cek(self, channel_id: str) -> tuple[int, bytes] | None:
+        cid = channel_id.lower()
+        epochs = [ep for (c, ep) in self._cek_cache if c == cid]
+        if not epochs:
+            return None
+        latest = max(epochs)
+        return latest, self._cek_cache[(cid, latest)]
+
+    # ------------------------------------------------------------------
+    # Internal Request Helper
+    # ------------------------------------------------------------------
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        params: Mapping[str, Any] | None = None,
+        auth: bool = True,
+    ) -> httpx.Response:
+        headers = self._auth_headers() if auth else {}
+        resp = await self._http.request(
+            method, path, json=json_body, params=params, headers=headers
+        )
+        resp.raise_for_status()
+        return resp
+
+    # ------------------------------------------------------------------
+    # Discovery & Health
+    # ------------------------------------------------------------------
+
+    async def get_info(self, *, verify_tofu: bool = True) -> ServerInfo:
+        data = (await self._request("GET", "/api/v1/info", auth=False)).json()
+        info = ServerInfo(
+            server_version=str(data["server_version"]),
+            api_version=str(data["api_version"]),
+            pqc_suite_version=str(data["pqc_suite_version"]),
+            server_sig_public_key=str(data["server_sig_public_key"]),
+            server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
+            community_name=str(data.get("community_name", "")),
+            require_invite=bool(data.get("require_invite", True)),
+            capabilities=tuple(str(c) for c in data.get("capabilities", ())),
+            scene_ids=tuple(str(s) for s in data.get("scene_ids", ())),
+        )
+        if verify_tofu:
+            self.tofu.verify_server_info(info)
+        return info
+
+    async def healthz(self) -> dict[str, Any]:
+        return dict((await self._request("GET", "/healthz", auth=False)).json())
+
+    # ------------------------------------------------------------------
+    # Authentication (Zero-Knowledge Password KDF + cfb_ Bot Token)
+    # ------------------------------------------------------------------
+
+    async def login_challenge(self, username: str) -> dict[str, Any]:
+        resp = await self._request(
+            "POST",
+            "/api/v1/auth/login-challenge",
+            json_body={"username": username.strip().lower()},
+            auth=False,
+        )
+        return dict(resp.json())
+
+    async def register(
+        self,
+        *,
+        username: str,
+        display_name: str,
+        password: str,
+        recovery_key: str,
+        invite_code: str | None = None,
+        server_password: str | None = None,
+        device_label: str = "campfire-sdk",
+    ) -> dict[str, Any]:
+        if self.sig_keypair is None:
+            self.sig_keypair = crypto.sig_keygen()
+        if self.kem_keypair is None:
+            self.kem_keypair = crypto.kem_keygen()
+
+        auth_salt = os.urandom(crypto.ARGON2_SALT_LEN)
+        rec_salt = os.urandom(crypto.ARGON2_SALT_LEN)
+        pw_keys = crypto.derive_password_keys(password.encode("utf-8"), auth_salt)
+        rec_keys = crypto.derive_recovery_keys(recovery_key.encode("utf-8"), rec_salt)
+
+        vault_plain = json.dumps(
+            {
+                "v": 1,
+                "device_id": self.device_id,
+                "ik_sig_priv_b64": crypto.b64_encode(self.sig_keypair.private_key),
+                "dk_kem_priv_b64": crypto.b64_encode(self.kem_keypair.private_key),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        pw_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
+        rec_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
+        lbl_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
+        pw_vault = pw_nonce + crypto.aead_encrypt(pw_keys.vault_key, pw_nonce, vault_plain)
+        rec_vault = rec_nonce + crypto.aead_encrypt(
+            rec_keys.recovery_vault_key, rec_nonce, vault_plain
+        )
+        label_ct = lbl_nonce + crypto.aead_encrypt(
+            pw_keys.vault_key, lbl_nonce, device_label.encode("utf-8")
+        )
+        device_self_sig = crypto.sign_device_self_sig(
+            self.sig_keypair.private_key,
+            self.device_id,
+            self.sig_keypair.public_key,
+            self.kem_keypair.public_key,
+        )
+
+        body: dict[str, Any] = {
+            "username": username.strip().lower(),
+            "display_name": display_name,
+            "auth_salt": crypto.b64_encode(auth_salt),
+            "auth_secret_b64": crypto.b64_encode(pw_keys.auth_secret),
+            "recovery_salt": crypto.b64_encode(rec_salt),
+            "recovery_auth_secret_b64": crypto.b64_encode(rec_keys.recovery_auth_secret),
+            "device_id": self.device_id,
+            "device_label_ciphertext": crypto.b64_encode(label_ct),
+            "ik_sig_pub": crypto.b64_encode(self.sig_keypair.public_key),
+            "dk_kem_pub": crypto.b64_encode(self.kem_keypair.public_key),
+            "device_self_sig": crypto.b64_encode(device_self_sig),
+            "key_backup": {
+                "kdf_params_json": {
+                    "alg": "argon2id",
+                    "memory_kib": crypto.ARGON2_MEMORY_KIB,
+                    "time_cost": crypto.ARGON2_TIME_COST,
+                    "parallelism": crypto.ARGON2_PARALLELISM,
+                },
+                "password_wrapped_vault": crypto.b64_encode(pw_vault),
+                "recovery_wrapped_vault": crypto.b64_encode(rec_vault),
+            },
+        }
+        if invite_code is not None:
+            body["invite_code"] = invite_code
+        if server_password is not None:
+            body["server_password"] = server_password
+
+        resp = await self._request("POST", "/api/v1/auth/register", json_body=body, auth=False)
+        data = dict(resp.json())
+        self._apply_login_bundle(data)
+        return data
+
+    async def login(
+        self,
+        *,
+        username: str,
+        password: str,
+        totp_code: str | None = None,
+    ) -> dict[str, Any]:
+        challenge = await self.login_challenge(username)
+        auth_salt = crypto.b64_decode(str(challenge["auth_salt"]))
+        params = challenge.get("kdf_params_json") or {}
+        pw_keys = crypto.derive_password_keys(
+            password.encode("utf-8"),
+            auth_salt,
+            memory_kib=int(params.get("memory_kib", crypto.ARGON2_MEMORY_KIB)),
+            time_cost=int(params.get("time_cost", crypto.ARGON2_TIME_COST)),
+            parallelism=int(params.get("parallelism", crypto.ARGON2_PARALLELISM)),
+        )
+        body: dict[str, Any] = {
+            "username": username.strip().lower(),
+            "auth_secret_b64": crypto.b64_encode(pw_keys.auth_secret),
+            "device_id": self.device_id,
+        }
+        if totp_code:
+            body["totp_code"] = totp_code
+        data = dict(
+            (await self._request("POST", "/api/v1/auth/login", json_body=body, auth=False)).json()
+        )
+        self._apply_login_bundle(data)
+
+        backup = data.get("key_backup")
+        if (
+            self.sig_keypair is None
+            and isinstance(backup, dict)
+            and isinstance(backup.get("password_wrapped_vault"), str)
+        ):
+            blob = crypto.b64_decode(backup["password_wrapped_vault"])
+            if len(blob) > crypto.AES256GCM_NONCE_LEN + crypto.AES256GCM_TAG_LEN:
+                vault_bytes = crypto.aead_decrypt(
+                    pw_keys.vault_key,
+                    blob[: crypto.AES256GCM_NONCE_LEN],
+                    blob[crypto.AES256GCM_NONCE_LEN :],
+                )
+                vault = json.loads(vault_bytes.decode("utf-8"))
+                sig_priv = crypto.b64_decode(vault["ik_sig_priv_b64"])
+                kem_priv = crypto.b64_decode(vault["dk_kem_priv_b64"])
+                self.sig_keypair = crypto.HybridSigKeypair(
+                    public_key=crypto.sig_public_from_private(sig_priv),
+                    private_key=sig_priv,
+                )
+                self.kem_keypair = crypto.HybridKemKeypair(
+                    public_key=crypto.kem_public_from_private(kem_priv),
+                    private_key=kem_priv,
+                )
+        return data
+
+    def _apply_login_bundle(self, data: Mapping[str, Any]) -> None:
+        if isinstance(data.get("access_token"), str):
+            self._access_token = data["access_token"]
+        if isinstance(data.get("refresh_token"), str):
+            self._refresh_token = data["refresh_token"]
+        if isinstance(data.get("device_id"), str):
+            self.device_id = data["device_id"]
+        user = data.get("user")
+        if isinstance(user, Mapping) and isinstance(user.get("id"), str):
+            self.user_id = user["id"]
+
+    async def refresh_session(self) -> dict[str, Any]:
+        if not self._refresh_token:
+            raise CampfireClientError("No refresh_token available")
+        data = dict(
+            (
+                await self._request(
+                    "POST",
+                    "/api/v1/auth/refresh",
+                    json_body={"refresh_token": self._refresh_token},
+                    auth=False,
+                )
+            ).json()
+        )
+        self._apply_login_bundle(data)
+        return data
+
+    async def logout(self, *, all_devices: bool = False) -> None:
+        await self._request(
+            "POST",
+            "/api/v1/auth/logout",
+            json_body={"all_devices": all_devices},
+        )
+        self._access_token = None
+        self._refresh_token = None
+
+    async def get_me(self) -> dict[str, Any]:
+        data = dict((await self._request("GET", "/api/v1/users/me")).json())
+        if isinstance(data.get("id"), str):
+            self.user_id = data["id"]
+        else:
+            user = data.get("user")
+            if isinstance(user, Mapping) and isinstance(user.get("id"), str):
+                self.user_id = user["id"]
+        if isinstance(data.get("device_id"), str):
+            self.device_id = data["device_id"]
+        return data
+
+    async def ensure_bot_device_registered(
+        self,
+        *,
+        device_id: str | None = None,
+        device_label: str = "campfire-bot",
+    ) -> dict[str, Any]:
+        """Ensure this bot's assigned PQ device keypair is registered with the server."""
+        if self.sig_keypair is None or self.kem_keypair is None:
+            raise CampfireClientError(
+                "sig_keypair and kem_keypair are required to register a bot device"
+            )
+        if device_id:
+            self.device_id = device_id
+
+        # Already registered bots can query /api/v1/keys/devices/me.
+        try:
+            existing_rows = (await self._request("GET", "/api/v1/keys/devices/me")).json()
+            if isinstance(existing_rows, list):
+                for row in existing_rows:
+                    if row.get("revoked_at") is None and row.get("device_id"):
+                        self.device_id = str(row["device_id"])
+                        return dict(row)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 401:
+                raise
+
+        device_self_sig = crypto.sign_device_self_sig(
+            self.sig_keypair.private_key,
+            self.device_id,
+            self.sig_keypair.public_key,
+            self.kem_keypair.public_key,
+        )
+        body = {
+            "device_id": self.device_id,
+            "device_label_ciphertext": crypto.b64_encode(device_label.encode("utf-8")),
+            "ik_sig_pub": crypto.b64_encode(self.sig_keypair.public_key),
+            "dk_kem_pub": crypto.b64_encode(self.kem_keypair.public_key),
+            "device_self_sig": crypto.b64_encode(device_self_sig),
+        }
+        try:
+            resp = await self._request("POST", "/api/v1/keys/devices", json_body=body)
+            return dict(resp.json())
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 409:
+                rows = (await self._request("GET", "/api/v1/keys/devices/me")).json()
+                for row in rows:
+                    if str(row.get("device_id", "")).lower() == self.device_id.lower():
+                        return dict(row)
+            raise
+
+    # ------------------------------------------------------------------
+    # Channels, Device Keys & CEK Envelopes
+    # ------------------------------------------------------------------
+
+    async def list_channels(self) -> list[Channel]:
+        rows = (await self._request("GET", "/api/v1/channels")).json()
+        return [
+            Channel(
+                id=str(r["id"]),
+                name=str(r["name"]),
+                type=str(r["type"]),
+                position=int(r.get("position", 0)),
+                is_private=bool(r.get("is_private", False)),
+                current_key_epoch=int(r.get("current_key_epoch", 1)),
+                max_occupants=int(r.get("max_occupants", 16)),
+                occupant_count=int(r.get("occupant_count", 0)),
+                scene_id=r.get("scene_id"),
+                theme_tag=r.get("theme_tag"),
+            )
+            for r in rows
+        ]
+
+    async def get_channel_keys(
+        self, channel_id: str, *, verify_tofu: bool = True
+    ) -> list[DeviceKey]:
+        rows = (await self._request("GET", f"/api/v1/channels/{channel_id}/keys")).json()
+        return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
+
+    async def _fetch_channel_keys_rate_limited(
+        self, channel_id: str, *, verify_tofu: bool = True
+    ) -> list[DeviceKey]:
+        cid = channel_id.lower()
+        inflight = self._channel_key_fetch_inflight.get(cid)
+        if inflight is not None:
+            return await inflight
+        now = time.monotonic()
+        last = self._channel_key_fetch_ts.get(cid)
+        if last is not None and (now - last) < self._channel_key_refresh_cooldown:
+            return []
+        self._channel_key_fetch_ts[cid] = now
+
+        async def _do_fetch() -> list[DeviceKey]:
+            try:
+                return await self.get_channel_keys(channel_id, verify_tofu=verify_tofu)
+            except httpx.HTTPError:
+                return []
+            finally:
+                self._channel_key_fetch_inflight.pop(cid, None)
+
+        task = asyncio.create_task(_do_fetch())
+        self._channel_key_fetch_inflight[cid] = task
+        return await task
+
+    async def get_dm_keys(self, dm_id: str, *, verify_tofu: bool = True) -> list[DeviceKey]:
+        rows = (await self._request("GET", f"/api/v1/dms/{dm_id}/keys")).json()
+        return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
+
+    def _parse_and_verify_device_keys(
+        self, rows: list[dict[str, Any]], *, verify_tofu: bool
+    ) -> list[DeviceKey]:
+        keys: list[DeviceKey] = []
+        for r in rows:
+            dk = DeviceKey(
+                user_id=str(r["user_id"]),
+                username=str(r.get("username", "")),
+                device_id=str(r["device_id"]),
+                ik_sig_pub=crypto.b64_decode(str(r["ik_sig_pub"])),
+                dk_kem_pub=crypto.b64_decode(str(r["dk_kem_pub"])),
+                device_self_sig=crypto.b64_decode(str(r["device_self_sig"])),
+                fingerprint_sha384=str(r["fingerprint_sha384"]),
+            )
+            if verify_tofu:
+                self.tofu.verify_device_key(dk)
+            self._device_key_cache[dk.device_id.lower()] = dk
+            keys.append(dk)
+        return keys
+
+    async def create_epoch(
+        self,
+        channel_id: str,
+        epoch: int,
+        *,
+        rotation_reason: str = "manual",
+    ) -> dict[str, Any]:
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{channel_id}/epochs",
+            json_body={
+                "epoch": epoch,
+                "sender_device_id": self.device_id,
+                "rotation_reason": rotation_reason,
+            },
+        )
+        return dict(resp.json())
+
+    async def wrap_and_upload_cek(
+        self,
+        channel_id: str,
+        epoch: int,
+        cek: bytes | None = None,
+        *,
+        recipients: list[DeviceKey] | None = None,
+    ) -> bytes:
+        """Verify recipient device self-sigs & TOFU pins, wrap CEK, and upload envelopes."""
+        if self.sig_keypair is None:
+            raise CampfireClientError("sig_keypair is required to sign CEK envelopes")
+        actual_cek = os.urandom(crypto.AES256GCM_KEY_LEN) if cek is None else cek
+        peer_keys = (
+            recipients
+            if recipients is not None
+            else await self.get_channel_keys(channel_id, verify_tofu=True)
+        )
+        envelopes: list[dict[str, str]] = []
+        for dk in peer_keys:
+            # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
+            self.tofu.verify_device_key(dk)
+            wrapped = crypto.wrap_cek_envelope(
+                cek=actual_cek,
+                channel_id=channel_id,
+                epoch=epoch,
+                sender_device_id=self.device_id,
+                recipient_device_id=dk.device_id,
+                recipient_dk_kem_pub=dk.dk_kem_pub,
+                sender_ik_sig_priv=self.sig_keypair.private_key,
+            )
+            envelopes.append(
+                {
+                    "recipient_device_id": dk.device_id,
+                    "kem_ciphertext": crypto.b64_encode(wrapped.kem_ciphertext),
+                    "wrapped_cek": crypto.b64_encode(wrapped.wrapped_cek),
+                    "sender_sig": crypto.b64_encode(wrapped.sender_sig),
+                }
+            )
+        if envelopes:
+            await self._request(
+                "POST",
+                f"/api/v1/channels/{channel_id}/envelopes",
+                json_body={
+                    "epoch": epoch,
+                    "sender_device_id": self.device_id,
+                    "envelopes": envelopes,
+                },
+            )
+        self.set_channel_cek(channel_id, epoch, actual_cek)
+        return actual_cek
+
+    async def fetch_and_unwrap_envelopes(
+        self,
+        channel_id: str,
+        *,
+        since_epoch: int = 1,
+        verify_tofu: bool = True,
+    ) -> dict[int, bytes]:
+        """Fetch CEK envelopes addressed to this device, verify signatures & TOFU, and cache."""
+        if self.kem_keypair is None:
+            raise CampfireClientError("kem_keypair is required to unwrap CEK envelopes")
+        rows = (
+            await self._request(
+                "GET",
+                f"/api/v1/channels/{channel_id}/envelopes/me",
+                params={"device_id": self.device_id, "since_epoch": since_epoch},
+            )
+        ).json()
+        unwrapped_map: dict[int, bytes] = {}
+        for r in rows:
+            env = CekEnvelope(
+                channel_id=str(r["channel_id"]),
+                epoch=int(r["epoch"]),
+                sender_user_id=str(r["sender_user_id"]),
+                sender_device_id=str(r["sender_device_id"]),
+                sender_ik_sig_pub=crypto.b64_decode(str(r["sender_ik_sig_pub"])),
+                recipient_device_id=str(r["recipient_device_id"]),
+                kem_ciphertext=crypto.b64_decode(str(r["kem_ciphertext"])),
+                wrapped_cek=crypto.b64_decode(str(r["wrapped_cek"])),
+                sender_sig=crypto.b64_decode(str(r["sender_sig"])),
+            )
+            if verify_tofu:
+                raw_dk_kem = r.get("sender_dk_kem_pub")
+                raw_self_sig = r.get("sender_device_self_sig")
+                if isinstance(raw_dk_kem, str) and isinstance(raw_self_sig, str):
+                    sender_dk_kem = crypto.b64_decode(raw_dk_kem)
+                    sender_self_sig = crypto.b64_decode(raw_self_sig)
+                    if not crypto.verify_device_self_sig(
+                        env.sender_device_id,
+                        env.sender_ik_sig_pub,
+                        sender_dk_kem,
+                        sender_self_sig,
+                    ):
+                        raise TofuKeyMismatchError(
+                            f"Envelope sender device {env.sender_device_id} failed "
+                            "device_self_sig verification"
+                        )
+                    fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
+                    self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
+                else:
+                    cached = self._device_key_cache.get(env.sender_device_id.lower())
+                    if cached is None:
+                        await self._fetch_channel_keys_rate_limited(
+                            env.channel_id, verify_tofu=True
+                        )
+                        cached = self._device_key_cache.get(env.sender_device_id.lower())
+                    if cached is None:
+                        raise TofuKeyMismatchError(
+                            f"Cannot verify device_self_sig for envelope sender "
+                            f"{env.sender_device_id}: not present in channel keys"
+                        )
+                    if cached.ik_sig_pub != env.sender_ik_sig_pub:
+                        raise TofuKeyMismatchError(
+                            f"Envelope sender_ik_sig_pub mismatch for device {env.sender_device_id}"
+                        )
+                    fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
+                    self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
+            cek = crypto.unwrap_cek_envelope(
+                channel_id=env.channel_id,
+                epoch=env.epoch,
+                sender_device_id=env.sender_device_id,
+                recipient_device_id=env.recipient_device_id,
+                recipient_dk_kem_priv=self.kem_keypair.private_key,
+                sender_ik_sig_pub=env.sender_ik_sig_pub,
+                kem_ciphertext=env.kem_ciphertext,
+                wrapped_cek=env.wrapped_cek,
+                sender_sig=env.sender_sig,
+                recipient_dk_kem_pub=self.kem_keypair.public_key,
+            )
+            self.set_channel_cek(env.channel_id, env.epoch, cek)
+            unwrapped_map[env.epoch] = cek
+        return unwrapped_map
+
+    # ------------------------------------------------------------------
+    # Encrypted Messaging
+    # ------------------------------------------------------------------
+
+    async def send_message(
+        self,
+        channel_id: str,
+        content: str | MessageEnvelope | Embed,
+        *,
+        epoch: int | None = None,
+        reply_to_id: str | None = None,
+        message_id: str | None = None,
+        message_type: str = "default",
+    ) -> dict[str, Any]:
+        if self.sig_keypair is None:
+            raise CampfireClientError("sig_keypair is required to sign messages")
+        if not self.user_id:
+            await self.get_me()
+        assert self.user_id is not None
+
+        if epoch is None:
+            latest = self.get_latest_channel_cek(channel_id)
+            if latest is None:
+                await self.fetch_and_unwrap_envelopes(channel_id)
+                latest = self.get_latest_channel_cek(channel_id)
+            if latest is None:
+                raise MissingChannelKeyError(f"No CEK cached for channel {channel_id}")
+            epoch, cek = latest
+        else:
+            cek_opt = self.get_channel_cek(channel_id, epoch)
+            if cek_opt is None:
+                raise MissingChannelKeyError(
+                    f"No CEK cached for channel {channel_id} epoch {epoch}"
+                )
+            cek = cek_opt
+
+        if isinstance(content, str):
+            env = build_text_envelope(content)
+        elif isinstance(content, Embed):
+            env = build_embed_envelope(content)
+        else:
+            env = content
+
+        msg_id = message_id or str(uuid4())
+        encrypted = crypto.encrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=msg_id,
+            author_id=self.user_id,
+            epoch=epoch,
+            plaintext=env.to_bytes(),
+            reply_to_id=reply_to_id,
+        )
+        sig = crypto.sign_message(
+            self.sig_keypair.private_key,
+            encrypted.aad,
+            encrypted.nonce,
+            encrypted.ciphertext,
+        )
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{channel_id}/messages",
+            json_body={
+                "id": msg_id,
+                "sender_device_id": self.device_id,
+                "epoch": epoch,
+                "reply_to_id": reply_to_id,
+                "message_type": message_type,
+                "nonce": crypto.b64_encode(encrypted.nonce),
+                "ciphertext": crypto.b64_encode(encrypted.ciphertext),
+                "sender_sig": crypto.b64_encode(sig),
+            },
+        )
+        return dict(resp.json())
+
+    async def edit_message(
+        self,
+        channel_id: str,
+        message_id: str,
+        content: str | MessageEnvelope | Embed,
+        *,
+        epoch: int | None = None,
+    ) -> dict[str, Any]:
+        if self.sig_keypair is None:
+            raise CampfireClientError("sig_keypair is required to sign message edits")
+        if not self.user_id:
+            await self.get_me()
+        assert self.user_id is not None
+
+        if epoch is None:
+            latest = self.get_latest_channel_cek(channel_id)
+            if latest is None:
+                raise MissingChannelKeyError(f"No CEK cached for channel {channel_id}")
+            epoch, cek = latest
+        else:
+            cek_opt = self.get_channel_cek(channel_id, epoch)
+            if cek_opt is None:
+                raise MissingChannelKeyError(
+                    f"No CEK cached for channel {channel_id} epoch {epoch}"
+                )
+            cek = cek_opt
+
+        if isinstance(content, str):
+            env = build_text_envelope(content)
+        elif isinstance(content, Embed):
+            env = build_embed_envelope(content)
+        else:
+            env = content
+
+        encrypted = crypto.encrypt_message_edit(
+            cek=cek,
+            channel_id=channel_id,
+            message_id=message_id,
+            author_id=self.user_id,
+            epoch=epoch,
+            plaintext=env.to_bytes(),
+        )
+        sig = crypto.sign_message_edit(
+            self.sig_keypair.private_key,
+            encrypted.aad,
+            encrypted.nonce,
+            encrypted.ciphertext,
+        )
+        resp = await self._request(
+            "PATCH",
+            f"/api/v1/channels/{channel_id}/messages/{message_id}",
+            json_body={
+                "sender_device_id": self.device_id,
+                "epoch": epoch,
+                "nonce": crypto.b64_encode(encrypted.nonce),
+                "ciphertext": crypto.b64_encode(encrypted.ciphertext),
+                "sender_sig": crypto.b64_encode(sig),
+            },
+        )
+        return dict(resp.json())
+
+    async def delete_message(self, channel_id: str, message_id: str) -> None:
+        await self._request("DELETE", f"/api/v1/channels/{channel_id}/messages/{message_id}")
+
+    async def list_messages(
+        self,
+        channel_id: str,
+        *,
+        before: str | None = None,
+        limit: int = 50,
+    ) -> list[DecryptedMessage]:
+        params: dict[str, Any] = {"limit": limit}
+        if before:
+            params["before"] = before
+        rows = (
+            await self._request("GET", f"/api/v1/channels/{channel_id}/messages", params=params)
+        ).json()
+        if isinstance(rows, dict):
+            rows = rows.get("messages", [])
+        messages: list[DecryptedMessage] = []
+        for r in rows:
+            if r.get("deleted_at") is not None:
+                continue
+            messages.append(await self.decrypt_message_payload(r))
+        return messages
+
+    async def decrypt_message_payload(self, row: Mapping[str, Any]) -> DecryptedMessage:
+        channel_id = str(row["channel_id"])
+        epoch = int(row["epoch"])
+        cek = self.get_channel_cek(channel_id, epoch)
+        if cek is None:
+            await self.fetch_and_unwrap_envelopes(channel_id, since_epoch=1)
+            cek = self.get_channel_cek(channel_id, epoch)
+        if cek is None:
+            raise MissingChannelKeyError(
+                f"No CEK available for channel {channel_id} epoch {epoch}"
+            )
+        msg_id = str(row["id"])
+        author_id = str(row["author_id"])
+        sender_device_id = str(row["sender_device_id"])
+        reply_to_id = row.get("reply_to_id")
+        nonce = crypto.b64_decode(str(row["nonce"]))
+        ciphertext = crypto.b64_decode(str(row["ciphertext"]))
+        sender_sig = crypto.b64_decode(str(row["sender_sig"]))
+        aad = crypto.build_message_aad(channel_id, msg_id, author_id, epoch, reply_to_id)
+
+        sig_valid = False
+        sender_key = self._device_key_cache.get(sender_device_id.lower())
+        if sender_key is None:
+            await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
+            sender_key = self._device_key_cache.get(sender_device_id.lower())
+        if sender_key is not None:
+            sig_valid = crypto.verify_message_sig(
+                sender_key.ik_sig_pub, aad, nonce, ciphertext, sender_sig
+            )
+
+        plaintext = crypto.decrypt_message(
+            cek=cek,
+            channel_id=channel_id,
+            obj_uuid=msg_id,
+            author_id=author_id,
+            epoch=epoch,
+            nonce=nonce,
+            ciphertext=ciphertext,
+            reply_to_id=reply_to_id,
+        )
+        return DecryptedMessage(
+            id=msg_id,
+            channel_id=channel_id,
+            author_id=author_id,
+            sender_device_id=sender_device_id,
+            epoch=epoch,
+            envelope=parse_message_envelope(plaintext),
+            signature_valid=sig_valid,
+            reply_to_id=str(reply_to_id) if reply_to_id else None,
+            message_type=str(row.get("message_type", "default")),
+            created_at=str(row["created_at"]) if row.get("created_at") else None,
+            edited_at=str(row["edited_at"]) if row.get("edited_at") else None,
+        )
+
+    # ------------------------------------------------------------------
+    # DMs, Friends & Avatars (Phase 5.1)
+    # ------------------------------------------------------------------
+
+    async def list_dms(self) -> list[DmThread]:
+        rows = (await self._request("GET", "/api/v1/dms")).json()
+        return [
+            DmThread(
+                dm_id=str(r["dm_id"]),
+                channel_id=str(r["channel_id"]),
+                peer_id=str(r["peer"]["id"]),
+                peer_username=str(r["peer"]["username"]),
+                peer_handle=str(r["peer"]["handle"]),
+                peer_display_name=str(r["peer"]["display_name"]),
+                current_key_epoch=int(r.get("current_key_epoch", 1)),
+                unread_count=int(r.get("unread_count", 0)),
+                muted=bool(r.get("muted", False)),
+                last_message_at=r.get("last_message_at"),
+            )
+            for r in rows
+        ]
+
+    async def create_dm(
+        self, *, peer_user_id: str | None = None, peer_handle: str | None = None
+    ) -> DmThread:
+        body: dict[str, str] = {}
+        if peer_user_id is not None:
+            body["peer_user_id"] = peer_user_id
+        if peer_handle is not None:
+            body["peer_handle"] = peer_handle
+        r = (await self._request("POST", "/api/v1/dms", json_body=body)).json()
+        return DmThread(
+            dm_id=str(r["dm_id"]),
+            channel_id=str(r["channel_id"]),
+            peer_id=str(r["peer"]["id"]),
+            peer_username=str(r["peer"]["username"]),
+            peer_handle=str(r["peer"]["handle"]),
+            peer_display_name=str(r["peer"]["display_name"]),
+            current_key_epoch=int(r.get("current_key_epoch", 1)),
+            unread_count=int(r.get("unread_count", 0)),
+            muted=bool(r.get("muted", False)),
+            last_message_at=r.get("last_message_at"),
+        )
+
+    async def list_friends(self) -> list[FriendEntry]:
+        rows = (await self._request("GET", "/api/v1/friends")).json()
+        return [
+            FriendEntry(
+                id=str(r["id"]),
+                peer_user_id=str(r["peer_user_id"]) if r.get("peer_user_id") else None,
+                peer_handle=str(r["peer_handle"]),
+                peer_domain=str(r["peer_domain"]),
+                status=str(r["status"]),
+                display_name=r.get("display_name"),
+                presence=r.get("presence"),
+            )
+            for r in rows
+        ]
+
+    async def send_friend_request(self, handle: str) -> dict[str, Any]:
+        return dict(
+            (
+                await self._request(
+                    "POST", "/api/v1/friends/request", json_body={"handle": handle}
+                )
+            ).json()
+        )
+
+    async def accept_friend_request(self, peer_user_id: str) -> dict[str, Any]:
+        return dict(
+            (await self._request("POST", f"/api/v1/friends/{peer_user_id}/accept")).json()
+        )
+
+    async def list_avatar_presets(self) -> list[AvatarPreset]:
+        rows = (await self._request("GET", "/api/v1/avatars/presets")).json()
+        return [
+            AvatarPreset(
+                id=str(r["id"]),
+                name=str(r["name"]),
+                recipe_json=dict(r.get("recipe_json", {})),
+                theme_tag=r.get("theme_tag"),
+                is_default=bool(r.get("is_default", False)),
+            )
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Bot Slash Commands (Phase 5.5)
+    # ------------------------------------------------------------------
+
+    async def register_bot_commands(self, commands: list[CommandSpec]) -> dict[str, Any]:
+        resp = await self._request(
+            "PUT",
+            "/api/v1/bots/me/commands",
+            json_body={"commands": [c.to_dict() for c in commands]},
+        )
+        return dict(resp.json())
+
+    # ------------------------------------------------------------------
+    # Realtime WebSocket (First-Frame Auth Only — NEVER Query-String!)
+    # ------------------------------------------------------------------
+
+    async def listen_ws(
+        self,
+        *,
+        ws_url: str | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Open ``WSS /api/v1/ws``, authenticate via first frame, and yield JSON events."""
+        if not self._access_token:
+            raise CampfireClientError("No access_token or bot_token configured for WebSocket auth")
+        target = validate_ws_url(ws_url or _http_to_ws_url(self.base_url))
+        async with websockets.connect(target) as ws:
+            # First-frame auth only — token never appears in URL or logs.
+            await ws.send(json.dumps({"type": "auth", "token": self._access_token}))
+            auth_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            auth_frame = json.loads(auth_raw)
+            if not isinstance(auth_frame, dict) or auth_frame.get("type") != "auth_ok":
+                raise CampfireClientError("WebSocket first-frame authentication rejected")
+            if isinstance(auth_frame.get("user_id"), str):
+                self.user_id = auth_frame["user_id"]
+            if isinstance(auth_frame.get("device_id"), str):
+                self.device_id = auth_frame["device_id"]
+            yield auth_frame
+
+            while stop_event is None or not stop_event.is_set():
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
+                except TimeoutError:
+                    await ws.send(json.dumps({"type": "ping"}))
+                    continue
+                frame = json.loads(raw)
+                if isinstance(frame, dict):
+                    yield frame

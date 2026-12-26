@@ -1,0 +1,29 @@
+{
+  "name": "@campfire/sdk",
+  "version": "0.1.0",
+  "description": "Open-source zero-knowledge post-quantum Client & Bot SDK for Campfire (zero runtime deps, Node 24+ native crypto/fetch/WebSocket)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./crypto": "./src/crypto.ts",
+    "./models": "./src/models.ts",
+    "./client": "./src/client.ts",
+    "./bot": "./src/bot.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "keywords": [
+    "campfire",
+    "e2ee",
+    "post-quantum",
+    "ml-kem-768",
+    "ml-dsa-65",
+    "sdk",
+    "bot"
+  ]
+}
