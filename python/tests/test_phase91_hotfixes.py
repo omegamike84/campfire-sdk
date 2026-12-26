@@ -673,3 +673,34 @@ def test_cfroom_cli_rejects_gltf_dag_bomb_cycles_multiparent_depth_and_instancin
         _make_glb({"scenes": [{"nodes": [0]}], "nodes": many_nodes}), "inst513.glb", errs, []
     )
     assert any("exceeds cap of 512" in e for e in errs)
+
+
+def test_cfroom_cli_sceneless_glb_counts_flat_node_mesh_triangles() -> None:
+    cli = _load_cfroom_cli()
+
+    # Omitted `scenes` key: two nodes referencing the same 40,000-triangle mesh -> 80,000 > 75,000
+    omitted_scenes_glb = _make_glb(
+        {
+            "nodes": [{"mesh": 0}, {"mesh": 0}],
+            "accessors": [{"count": 40_000 * 3, "type": "SCALAR"}],
+            "meshes": [{"primitives": [{"indices": 0, "mode": 4}]}],
+        }
+    )
+    errs: list[str] = []
+    stats = cli.validate_glb_bytes(omitted_scenes_glb, "no_scenes.glb", errs, [])
+    assert stats.triangles == 80_000
+    assert any("triangle count 80000" in e for e in errs)
+
+    # Empty `scenes: []`: same flat fallback applies
+    empty_scenes_glb = _make_glb(
+        {
+            "scenes": [],
+            "nodes": [{"mesh": 0}, {"mesh": 0}],
+            "accessors": [{"count": 40_000 * 3, "type": "SCALAR"}],
+            "meshes": [{"primitives": [{"indices": 0, "mode": 4}]}],
+        }
+    )
+    errs = []
+    stats = cli.validate_glb_bytes(empty_scenes_glb, "empty_scenes.glb", errs, [])
+    assert stats.triangles == 80_000
+    assert any("triangle count 80000" in e for e in errs)

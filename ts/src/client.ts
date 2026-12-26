@@ -1426,10 +1426,24 @@ export class CampfireClient {
     const replyToId = row.reply_to_id ? String(row.reply_to_id) : null;
     const nonce = crypto.b64Decode(String(row.nonce));
     const ciphertext = crypto.b64Decode(String(row.ciphertext));
-    const senderSig =
-      typeof row.sender_sig === "string" && row.sender_sig.length > 0
-        ? crypto.b64Decode(row.sender_sig)
-        : Buffer.alloc(0);
+    let senderSig = Buffer.alloc(0);
+    if (typeof row.sender_sig === "string" && row.sender_sig.length > 0) {
+      try {
+        if (
+          !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+            row.sender_sig,
+          )
+        ) {
+          throw new Error("Invalid base64 encoding");
+        }
+        senderSig = crypto.b64Decode(row.sender_sig);
+      } catch {
+        if (requireValidSignature) {
+          throw new crypto.CampfireCryptoError(`Malformed sender_sig on message ${msgId}`);
+        }
+        senderSig = Buffer.alloc(0);
+      }
+    }
     const aad = crypto.buildMessageAad(channelId, msgId, authorId, epoch, replyToId);
     let senderKey = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
     if (!senderKey) {

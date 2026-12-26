@@ -647,6 +647,14 @@ def _validate_glb_scene_graph(
                 instanced_tris += mesh_tris[m_idx]
             for kid in reversed(children_map[cur]):
                 walk_stack.append((kid, depth + 1))
+    elif not scenes_raw:
+        # Fallback for minimal GLBs omitting scenes or with an empty scenes array:
+        # sum mesh triangles across flat node_mesh_idx entries so instanced mesh refs
+        # still count toward the triangle budget.
+        instanced_nodes = node_count
+        for m_idx in node_mesh_idx:
+            if m_idx is not None:
+                instanced_tris += mesh_tris[m_idx]
 
     return instanced_nodes, instanced_tris
 

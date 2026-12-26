@@ -323,6 +323,62 @@ test("decryptMessagePayload fails closed on invalid or missing PQ signature", as
   assert.equal(ok.envelope.body, "secret");
 });
 
+test("decryptMessagePayload wraps malformed base64 sender_sig in CampfireCryptoError", async () => {
+  const aliceSig = crypto.sigKeygen();
+  const aliceKem = crypto.kemKeygen();
+  const channelId = randomUUID();
+  const aliceId = randomUUID();
+  const aliceDev = randomUUID();
+  const aliceRow = makeDeviceRow(aliceSig, aliceKem, { deviceId: aliceDev, userId: aliceId });
+  const cek = randomBytes(32);
+
+  const msgId = randomUUID();
+  const enc = crypto.encryptMessage({
+    cek,
+    channelId,
+    objUuid: msgId,
+    authorId: aliceId,
+    epoch: 1,
+    plaintext: Buffer.from('{"v":1,"kind":"text","body":"secret"}'),
+  });
+
+  const client = new CampfireClient("https://campfire.test", {
+    botToken: "cfb_tok",
+    fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === `/api/v1/channels/${channelId}/keys`) {
+        return new Response(JSON.stringify([aliceRow]), { status: 200 });
+      }
+      return new Response("nf", { status: 404 });
+    },
+  });
+  client.setChannelCek(channelId, 1, cek);
+
+  const malformed = {
+    id: msgId,
+    channel_id: channelId,
+    author_id: aliceId,
+    sender_device_id: aliceDev,
+    epoch: 1,
+    nonce: crypto.b64Encode(enc.nonce),
+    ciphertext: crypto.b64Encode(enc.ciphertext),
+    sender_sig: "!!!not-base64!!!",
+  };
+
+  await assert.rejects(
+    () => client.decryptMessagePayload(malformed),
+    (err: unknown) =>
+      err instanceof crypto.CampfireCryptoError &&
+      err.message.includes(`Malformed sender_sig on message ${msgId}`),
+  );
+
+  const optOut = await client.decryptMessagePayload(malformed, {
+    requireValidSignature: false,
+  });
+  assert.equal(optOut.signature_valid, false);
+  assert.equal(optOut.envelope.body, "secret");
+});
+
 test("VaultManager aligned AADs, legacy b'' fallback, and encrypted bot device labels", async () => {
   const key = randomBytes(32);
   const devId = randomUUID().toUpperCase();
