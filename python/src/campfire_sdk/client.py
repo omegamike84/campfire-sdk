@@ -49,6 +49,7 @@ from campfire_sdk.models import (
 logger = logging.getLogger("campfire_sdk.client")
 
 _FORBIDDEN_WS_QUERY_PARAMS = frozenset({"token", "access_token", "jwt", "auth"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class CampfireClientError(Exception):
@@ -222,6 +223,68 @@ def validate_ws_url(ws_url: str) -> str:
     return ws_url
 
 
+def _normalize_hostname(host: str | None) -> str:
+    if not host:
+        return ""
+    return host.strip().lower().rstrip(".").strip("[]")
+
+
+def _validate_well_known_info(
+    data: Mapping[str, Any],
+    *,
+    queried_url: str,
+    require_federation_enabled: bool = False,
+) -> WellKnownServerInfo:
+    raw_domain = str(data["domain"])
+    domain_norm = _normalize_hostname(raw_domain)
+    api_base_url = str(data["api_base_url"]).strip()
+    federation_enabled = bool(data["federation_enabled"])
+
+    parsed_api = urlsplit(api_base_url)
+    api_scheme = parsed_api.scheme.lower()
+    api_host = _normalize_hostname(parsed_api.hostname)
+
+    if not api_host:
+        raise CampfireClientError(
+            f"Invalid well-known api_base_url (missing hostname): {api_base_url!r}"
+        )
+    if api_scheme == "http":
+        if api_host not in _LOOPBACK_HOSTS:
+            raise CampfireClientError(
+                f"Insecure well-known api_base_url scheme {api_scheme!r} for host {api_host!r}; "
+                "https:// is required outside localhost/loopback"
+            )
+    elif api_scheme != "https":
+        raise CampfireClientError(
+            f"Unsupported well-known api_base_url scheme {api_scheme!r}; https:// is required"
+        )
+
+    parsed_target = urlsplit(queried_url)
+    target_host = _normalize_hostname(parsed_target.hostname)
+    if target_host and api_host != target_host:
+        raise CampfireClientError(
+            f"Well-known api_base_url host {api_host!r} does not match queried domain "
+            f"{target_host!r}"
+        )
+    if domain_norm and target_host and domain_norm != target_host:
+        raise CampfireClientError(
+            f"Well-known domain {raw_domain!r} does not match queried domain {target_host!r}"
+        )
+    if require_federation_enabled and not federation_enabled:
+        raise CampfireClientError(
+            f"Federation is disabled on {target_host or domain_norm}"
+        )
+
+    return WellKnownServerInfo(
+        domain=raw_domain,
+        api_base_url=api_base_url,
+        api_version=str(data["api_version"]),
+        pqc_suite_version=str(data["pqc_suite_version"]),
+        server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
+        federation_enabled=federation_enabled,
+    )
+
+
 def _http_to_ws_url(base_url: str) -> str:
     parsed = urlsplit(base_url.rstrip("/"))
     scheme = "wss" if parsed.scheme == "https" else "ws"
@@ -351,19 +414,24 @@ class CampfireClient:
             self.tofu.verify_server_info(info)
         return info
 
-    async def discover_well_known(self, base_url: str | None = None) -> WellKnownServerInfo:
-        """Fetch ``GET /.well-known/campfire-server`` from this or another server."""
+    async def discover_well_known(
+        self,
+        base_url: str | None = None,
+        *,
+        require_federation_enabled: bool = False,
+    ) -> WellKnownServerInfo:
+        """Fetch and validate ``GET /.well-known/campfire-server``."""
         path = "/.well-known/campfire-server"
         if base_url is not None and base_url.strip():
-            path = f"{base_url.strip().rstrip('/')}{path}"
+            queried_base = base_url.strip().rstrip("/")
+            path = f"{queried_base}{path}"
+        else:
+            queried_base = self.base_url
         data = (await self._request("GET", path, auth=False)).json()
-        return WellKnownServerInfo(
-            domain=str(data["domain"]),
-            api_base_url=str(data["api_base_url"]),
-            api_version=str(data["api_version"]),
-            pqc_suite_version=str(data["pqc_suite_version"]),
-            server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
-            federation_enabled=bool(data["federation_enabled"]),
+        return _validate_well_known_info(
+            data,
+            queried_url=queried_base,
+            require_federation_enabled=require_federation_enabled,
         )
 
     async def healthz(self) -> dict[str, Any]:
@@ -1325,6 +1393,7 @@ class CampfireClient:
             device_id=str(data["device_id"]),
             peer_domain=str(data["peer_domain"]),
             accessible_channels=channels,
+            allow_stream_broadcast=bool(data.get("allow_stream_broadcast", False)),
         )
         if apply_token:
             self._access_token = res.access_token

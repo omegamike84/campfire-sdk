@@ -17,6 +17,7 @@ import pytest
 
 from campfire_sdk import (
     CampfireClient,
+    CampfireClientError,
     ChannelDeviceKeyPublic,
     FederationPeer,
     GuestChannelEnterResponse,
@@ -275,6 +276,120 @@ def test_models_default_federation_fields() -> None:
     assert dk.is_guest is True
 
 
+async def test_discover_well_known_origin_and_scheme_validation() -> None:
+    def _mock_client(
+        base_url: str,
+        payload: dict[str, Any],
+        *,
+        status_code: int = 200,
+    ) -> CampfireClient:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/.well-known/campfire-server":
+                return httpx.Response(status_code, json=payload)
+            return httpx.Response(404)
+
+        return CampfireClient(base_url, transport=httpx.MockTransport(_handler))
+
+    base_payload: dict[str, Any] = {
+        "domain": "beta.example",
+        "api_base_url": "https://beta.example",
+        "api_version": "v1",
+        "pqc_suite_version": crypto.PQC_SUITE_VERSION,
+        "server_sig_fingerprint_sha384": "aa" * 48,
+        "federation_enabled": True,
+    }
+
+    # Valid HTTPS discovery matching target domain
+    async with _mock_client("https://beta.example", base_payload) as c:
+        wk = await c.discover_well_known()
+        assert wk.api_base_url == "https://beta.example"
+        assert wk.domain == "beta.example"
+
+    # Loopback HTTP allowed for localhost, 127.0.0.1, [::1]
+    for host, url in (
+        ("localhost", "http://localhost:8000"),
+        ("127.0.0.1", "http://127.0.0.1:8000"),
+        ("[::1]", "http://[::1]:8000"),
+    ):
+        lp = {**base_payload, "domain": host, "api_base_url": url}
+        async with _mock_client(url, lp) as c:
+            wk = await c.discover_well_known()
+            assert wk.api_base_url == url
+
+    # Insecure http:// rejected for non-loopback domains
+    insecure = {**base_payload, "api_base_url": "http://beta.example"}
+    async with _mock_client("https://beta.example", insecure) as c:
+        with pytest.raises(CampfireClientError, match="Insecure"):
+            await c.discover_well_known()
+
+    # Non-HTTP(S) scheme rejected
+    ftp_payload = {**base_payload, "api_base_url": "ftp://beta.example"}
+    async with _mock_client("https://beta.example", ftp_payload) as c:
+        with pytest.raises(CampfireClientError, match="Unsupported"):
+            await c.discover_well_known()
+
+    # Cross-origin api_base_url rejected
+    spoof_api = {**base_payload, "api_base_url": "https://evil.example"}
+    async with _mock_client("https://beta.example", spoof_api) as c:
+        with pytest.raises(CampfireClientError, match="does not match"):
+            await c.discover_well_known()
+
+    # Cross-origin domain field rejected
+    spoof_domain = {**base_payload, "domain": "evil.example"}
+    async with _mock_client("https://beta.example", spoof_domain) as c:
+        with pytest.raises(CampfireClientError, match="does not match"):
+            await c.discover_well_known()
+
+    # federation_enabled=False allowed by default, rejected when strict flag enabled
+    disabled_payload = {**base_payload, "federation_enabled": False}
+    async with _mock_client("https://beta.example", disabled_payload) as c:
+        wk_disabled = await c.discover_well_known()
+        assert wk_disabled.federation_enabled is False
+        with pytest.raises(CampfireClientError, match="disabled"):
+            await c.discover_well_known(require_federation_enabled=True)
+
+
+async def test_guest_exchange_parses_allow_stream_broadcast() -> None:
+    def _exchange_client(include_flag: bool | None) -> CampfireClient:
+        payload: dict[str, Any] = {
+            "access_token": "guest-jwt-1",
+            "expires_in_seconds": 900,
+            "user": {
+                "id": "guest-1",
+                "username": "alice",
+                "display_name": "Alice",
+                "home_domain": "alpha.example",
+                "handle": "alice@alpha.example",
+                "role": "guest",
+                "is_bot": False,
+                "is_remote": True,
+                "has_avatar": False,
+            },
+            "device_id": "dev-1",
+            "peer_domain": "alpha.example",
+            "accessible_channels": [],
+        }
+        if include_flag is not None:
+            payload["allow_stream_broadcast"] = include_flag
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=payload)
+
+        return CampfireClient("https://beta.example", transport=httpx.MockTransport(_handler))
+
+    async with _exchange_client(None) as c:
+        res = await c.exchange_guest_passport("cfp1.h.p.s")
+        assert res.allow_stream_broadcast is False
+
+    async with _exchange_client(True) as c:
+        res = await c.exchange_guest_passport("cfp1.h.p.s")
+        assert res.allow_stream_broadcast is True
+
+    async with _exchange_client(False) as c:
+        res = await c.exchange_guest_passport("cfp1.h.p.s")
+        assert res.allow_stream_broadcast is False
+
+
 # ---------------------------------------------------------------------------
 # Live ASGITransport Integration Test against campfire-server (Two Servers)
 # ---------------------------------------------------------------------------
@@ -481,6 +596,7 @@ async def test_live_federation_guest_passport_roundtrip(tmp_path: Path) -> None:
                 livekit_api_key="lk-b-key",
                 livekit_api_secret="lk-b-secret-value-at-least-32-bytes",
                 livekit_public_url="wss://beta.local/livekit",
+                public_base_url="https://beta.local",
                 federation_allowlist_hosts="alpha.local,beta.local",
             ),
             session_factory=db_b.session_factory,
@@ -525,7 +641,7 @@ async def test_live_federation_guest_passport_roundtrip(tmp_path: Path) -> None:
 
         alice_home = await _register_owner(tr_a, db_a, domain="alpha.local", username="alice")
         bob_host = await _register_owner(tr_b, db_b, domain="beta.local", username="bob")
-        guest_on_b = CampfireClient("http://beta.local", transport=tr_b)
+        guest_on_b = CampfireClient("https://beta.local", transport=tr_b)
 
         try:
             # 1. Verify /api/v1/info & /.well-known/campfire-server

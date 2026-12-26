@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 
-import { CampfireClient, crypto } from "../src/index.ts";
+import { CampfireClient, CampfireClientError, crypto } from "../src/index.ts";
 
 function makeSignedPassport(
   sigKp: crypto.HybridSigKeypair,
@@ -421,4 +421,134 @@ test("CampfireClient federation and guest passport REST contracts", async () => 
   const left = await guest.guestLeaveChannel("ch-1");
   assert.equal(left.left, true);
   assert.equal(left.cek_rotation_required, true);
+  assert.equal(exchanged.allow_stream_broadcast, false);
+});
+
+test("discoverWellKnown validates scheme, origin, domain, and federation_enabled", async () => {
+  const basePayload = {
+    domain: "beta.example",
+    api_base_url: "https://beta.example",
+    api_version: "v1",
+    pqc_suite_version: crypto.PQC_SUITE_VERSION,
+    server_sig_fingerprint_sha384: "aa".repeat(48),
+    federation_enabled: true,
+  };
+
+  const clientFor = (baseUrl: string, payload: Record<string, unknown>) =>
+    new CampfireClient(baseUrl, {
+      fetchImpl: async () =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+  // Valid HTTPS matching queried host
+  const valid = await clientFor("https://beta.example", basePayload).discoverWellKnown();
+  assert.equal(valid.api_base_url, "https://beta.example");
+
+  // Loopback HTTP allowed for localhost, 127.0.0.1, [::1]
+  for (const [host, url] of [
+    ["localhost", "http://localhost:8000"],
+    ["127.0.0.1", "http://127.0.0.1:8000"],
+    ["[::1]", "http://[::1]:8000"],
+  ] as const) {
+    const wk = await clientFor(url, {
+      ...basePayload,
+      domain: host,
+      api_base_url: url,
+    }).discoverWellKnown();
+    assert.equal(wk.api_base_url, url);
+  }
+
+  // Insecure http:// rejected on non-loopback host
+  await assert.rejects(
+    () =>
+      clientFor("https://beta.example", {
+        ...basePayload,
+        api_base_url: "http://beta.example",
+      }).discoverWellKnown(),
+    (err) => err instanceof CampfireClientError && /Insecure/.test(err.message),
+  );
+
+  // Unsupported scheme rejected
+  await assert.rejects(
+    () =>
+      clientFor("https://beta.example", {
+        ...basePayload,
+        api_base_url: "ftp://beta.example",
+      }).discoverWellKnown(),
+    (err) => err instanceof CampfireClientError && /Unsupported/.test(err.message),
+  );
+
+  // Cross-origin api_base_url rejected
+  await assert.rejects(
+    () =>
+      clientFor("https://beta.example", {
+        ...basePayload,
+        api_base_url: "https://evil.example",
+      }).discoverWellKnown(),
+    (err) => err instanceof CampfireClientError && /does not match/.test(err.message),
+  );
+
+  // Spoofed domain field rejected
+  await assert.rejects(
+    () =>
+      clientFor("https://beta.example", {
+        ...basePayload,
+        domain: "evil.example",
+      }).discoverWellKnown(),
+    (err) => err instanceof CampfireClientError && /does not match/.test(err.message),
+  );
+
+  // federation_enabled=false allowed by default, rejected when strict option is set
+  const disabledClient = clientFor("https://beta.example", {
+    ...basePayload,
+    federation_enabled: false,
+  });
+  const disabledInfo = await disabledClient.discoverWellKnown();
+  assert.equal(disabledInfo.federation_enabled, false);
+  await assert.rejects(
+    () => disabledClient.discoverWellKnown(undefined, { requireFederationEnabled: true }),
+    (err) => err instanceof CampfireClientError && /disabled/.test(err.message),
+  );
+});
+
+test("exchangeGuestPassport parses allow_stream_broadcast", async () => {
+  const exchange = async (flag?: boolean) => {
+    const payload: Record<string, unknown> = {
+      access_token: "guest-jwt-1",
+      expires_in_seconds: 900,
+      user: {
+        id: "guest-1",
+        username: "alice",
+        display_name: "Alice",
+        home_domain: "alpha.example",
+        handle: "alice@alpha.example",
+        role: "guest",
+        is_bot: false,
+        is_remote: true,
+        has_avatar: false,
+        avatar_sha256: null,
+        mfa_enabled: false,
+        default_avatar_preset_id: null,
+      },
+      device_id: "dev-1",
+      peer_domain: "alpha.example",
+      accessible_channels: [],
+    };
+    if (flag !== undefined) payload.allow_stream_broadcast = flag;
+    const c = new CampfireClient("https://beta.example", {
+      fetchImpl: async () =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    return c.exchangeGuestPassport("cfp1.h.p.s");
+  };
+
+  assert.equal((await exchange(undefined)).allow_stream_broadcast, false);
+  assert.equal((await exchange(true)).allow_stream_broadcast, true);
+  assert.equal((await exchange(false)).allow_stream_broadcast, false);
 });

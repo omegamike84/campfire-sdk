@@ -536,6 +536,7 @@ export interface GuestExchangeResponse {
   device_id: string;
   peer_domain: string;
   accessible_channels: GuestChannelSummary[];
+  allow_stream_broadcast?: boolean;
 }
 
 export interface GuestChannelEnterResponse {

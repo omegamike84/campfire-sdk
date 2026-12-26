@@ -40,6 +40,77 @@ import {
 } from "./models.ts";
 
 const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
+function normalizeHostname(host: string): string {
+  return host.trim().toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+}
+
+function validateWellKnownInfo(
+  data: WellKnownServerInfo,
+  queriedUrl: string,
+  requireFederationEnabled = false,
+): WellKnownServerInfo {
+  const rawDomain = String(data.domain);
+  const domainNorm = normalizeHostname(rawDomain);
+  const apiBaseUrl = String(data.api_base_url).trim();
+  const federationEnabled = Boolean(data.federation_enabled);
+
+  let parsedApi: URL;
+  try {
+    parsedApi = new URL(apiBaseUrl);
+  } catch {
+    throw new CampfireClientError(`Invalid well-known api_base_url: ${JSON.stringify(apiBaseUrl)}`);
+  }
+
+  const apiScheme = parsedApi.protocol.toLowerCase();
+  const apiHost = normalizeHostname(parsedApi.hostname);
+  if (!apiHost) {
+    throw new CampfireClientError(
+      `Invalid well-known api_base_url (missing hostname): ${JSON.stringify(apiBaseUrl)}`,
+    );
+  }
+  if (apiScheme === "http:") {
+    if (!LOOPBACK_HOSTS.has(apiHost)) {
+      throw new CampfireClientError(
+        `Insecure well-known api_base_url scheme '${apiScheme}' for host '${apiHost}'; https:// is required outside localhost/loopback`,
+      );
+    }
+  } else if (apiScheme !== "https:") {
+    throw new CampfireClientError(
+      `Unsupported well-known api_base_url scheme '${apiScheme}'; https:// is required`,
+    );
+  }
+
+  let targetHost = "";
+  try {
+    targetHost = normalizeHostname(new URL(queriedUrl).hostname);
+  } catch {
+    targetHost = "";
+  }
+  if (targetHost && apiHost !== targetHost) {
+    throw new CampfireClientError(
+      `Well-known api_base_url host '${apiHost}' does not match queried domain '${targetHost}'`,
+    );
+  }
+  if (domainNorm && targetHost && domainNorm !== targetHost) {
+    throw new CampfireClientError(
+      `Well-known domain '${rawDomain}' does not match queried domain '${targetHost}'`,
+    );
+  }
+  if (requireFederationEnabled && !federationEnabled) {
+    throw new CampfireClientError(`Federation is disabled on '${targetHost || domainNorm}'`);
+  }
+
+  return {
+    domain: rawDomain,
+    api_base_url: apiBaseUrl,
+    api_version: String(data.api_version),
+    pqc_suite_version: String(data.pqc_suite_version),
+    server_sig_fingerprint_sha384: String(data.server_sig_fingerprint_sha384),
+    federation_enabled: federationEnabled,
+  };
+}
 
 export class CampfireClientError extends Error {
   constructor(message: string) {
@@ -322,10 +393,15 @@ export class CampfireClient {
     return info;
   }
 
-  /** Fetch `GET /.well-known/campfire-server` from this or another server. */
-  async discoverWellKnown(baseUrl?: string): Promise<WellKnownServerInfo> {
+  /** Fetch and validate `GET /.well-known/campfire-server` from this or another server. */
+  async discoverWellKnown(
+    baseUrl?: string,
+    options: { requireFederationEnabled?: boolean } = {},
+  ): Promise<WellKnownServerInfo> {
+    const requireFederationEnabled = options.requireFederationEnabled ?? false;
     if (baseUrl && baseUrl.trim()) {
-      const target = `${baseUrl.trim().replace(/\/+$/, "")}/.well-known/campfire-server`;
+      const queriedBase = baseUrl.trim().replace(/\/+$/, "");
+      const target = `${queriedBase}/.well-known/campfire-server`;
       const resp = await this.fetchImpl(target, { method: "GET" });
       if (!resp.ok) {
         const err = new CampfireClientError(
@@ -334,11 +410,13 @@ export class CampfireClient {
         err.status = resp.status;
         throw err;
       }
-      return (await resp.json()) as WellKnownServerInfo;
+      const data = (await resp.json()) as WellKnownServerInfo;
+      return validateWellKnownInfo(data, queriedBase, requireFederationEnabled);
     }
-    return this.request<WellKnownServerInfo>("GET", "/.well-known/campfire-server", {
+    const data = await this.request<WellKnownServerInfo>("GET", "/.well-known/campfire-server", {
       auth: false,
     });
+    return validateWellKnownInfo(data, this.baseUrl, requireFederationEnabled);
   }
 
   /** List peered trusted servers visible to local human members. */
@@ -370,7 +448,7 @@ export class CampfireClient {
     passport: string,
     options: { applyToken?: boolean } = {},
   ): Promise<GuestExchangeResponse> {
-    const res = await this.request<GuestExchangeResponse>(
+    const raw = await this.request<GuestExchangeResponse>(
       "POST",
       "/api/v1/federation/guest/exchange",
       {
@@ -378,6 +456,10 @@ export class CampfireClient {
         auth: false,
       },
     );
+    const res: GuestExchangeResponse = {
+      ...raw,
+      allow_stream_broadcast: Boolean(raw.allow_stream_broadcast ?? false),
+    };
     if (options.applyToken !== false) {
       this.accessToken = res.access_token;
       this.refreshToken = undefined;

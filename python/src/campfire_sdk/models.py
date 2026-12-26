@@ -789,6 +789,7 @@ class GuestExchangeResponse:
     device_id: str
     peer_domain: str
     accessible_channels: tuple[GuestChannelSummary, ...] = ()
+    allow_stream_broadcast: bool = False
 
 
 @dataclass(frozen=True, slots=True)
