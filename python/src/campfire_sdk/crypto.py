@@ -119,6 +119,10 @@ EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
+VAULT_AAD_PASSWORD: Final[bytes] = b"campfire-vault-wrap-v1|password"
+VAULT_AAD_RECOVERY: Final[bytes] = b"campfire-vault-wrap-v1|recovery"
+DEVICE_LABEL_AAD_PREFIX: Final[bytes] = b"campfire-device-label-v1|"
+BOT_DEVICE_LABEL_KEY_INFO: Final[bytes] = b"campfire-bot-device-label-key-v1"
 RECOVERY_AUTH_INFO: Final[bytes] = b"campfire-recovery-auth-v1"
 RECOVERY_VAULT_INFO: Final[bytes] = b"campfire-recovery-vault-v1"
 RECOVERY_RESET_SIG_DOMAIN: Final[bytes] = b"campfire-recovery-reset-v1|"
@@ -989,6 +993,104 @@ def build_message_edit_aad(
     return (
         MSG_EDIT_AAD_PREFIX + ch + b"|" + mid + b"|" + auth + b"|" + str(epoch).encode("ascii")
     )
+
+
+def build_device_label_aad(device_id: str | bytes) -> bytes:
+    """Build canonical AES-256-GCM AAD for an encrypted device label."""
+    did = device_id.lower().encode("utf-8") if isinstance(device_id, str) else device_id.lower()
+    if b"|" in did or not did:
+        raise ValueError("device_id must be non-empty and must not contain '|'")
+    return DEVICE_LABEL_AAD_PREFIX + did
+
+
+def derive_bot_device_label_key(dk_kem_priv: bytes) -> bytes:
+    """Derive a deterministic 32-byte AES-256-GCM key for encrypting bot device labels."""
+    return hkdf_sha384(
+        ikm=dk_kem_priv,
+        salt=b"",
+        info=BOT_DEVICE_LABEL_KEY_INFO,
+        length=AES256GCM_KEY_LEN,
+    )
+
+
+class VaultManager:
+    """Aligned AAD helpers for zero-knowledge vault wraps and device labels."""
+
+    VAULT_AAD_PASSWORD: Final[bytes] = VAULT_AAD_PASSWORD
+    VAULT_AAD_RECOVERY: Final[bytes] = VAULT_AAD_RECOVERY
+    DEVICE_LABEL_AAD_PREFIX: Final[bytes] = DEVICE_LABEL_AAD_PREFIX
+
+    @staticmethod
+    def build_device_label_aad(device_id: str | bytes) -> bytes:
+        return build_device_label_aad(device_id)
+
+    @staticmethod
+    def wrap_vault(
+        key: bytes,
+        plaintext: bytes,
+        aad: bytes,
+        *,
+        nonce: bytes | None = None,
+    ) -> bytes:
+        """Encrypt a vault payload returning ``nonce_12b || ciphertext || tag_16b``."""
+        actual_nonce = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
+        return actual_nonce + aead_encrypt(key, actual_nonce, plaintext, aad)
+
+    @staticmethod
+    def unwrap_vault(
+        key: bytes,
+        blob: bytes,
+        aad: bytes,
+        *,
+        allow_legacy_empty_aad: bool = True,
+    ) -> bytes:
+        """Decrypt a vault blob with aligned AAD, falling back to ``b''`` for legacy vaults."""
+        if len(blob) < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN:
+            raise DecryptionError("Vault blob shorter than nonce + GCM tag")
+        nonce = blob[:AES256GCM_NONCE_LEN]
+        ct = blob[AES256GCM_NONCE_LEN:]
+        try:
+            return aead_decrypt(key, nonce, ct, aad)
+        except DecryptionError:
+            if allow_legacy_empty_aad and aad:
+                return aead_decrypt(key, nonce, ct, b"")
+            raise
+
+    @staticmethod
+    def encrypt_device_label(
+        key: bytes,
+        device_id: str | bytes,
+        label: str,
+        *,
+        nonce: bytes | None = None,
+    ) -> bytes:
+        """Encrypt a device label bound to ``DEVICE_LABEL_AAD_PREFIX + device_id.lower()``."""
+        actual_nonce = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
+        aad = build_device_label_aad(device_id)
+        return actual_nonce + aead_encrypt(key, actual_nonce, label.encode("utf-8"), aad)
+
+    @staticmethod
+    def decrypt_device_label(
+        key: bytes,
+        device_id: str | bytes,
+        blob: bytes,
+        *,
+        allow_legacy_empty_aad: bool = True,
+    ) -> str:
+        """Decrypt a device label with aligned AAD, falling back to ``b''`` for legacy labels."""
+        if len(blob) < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN:
+            raise DecryptionError("Device label blob shorter than nonce + GCM tag")
+        nonce = blob[:AES256GCM_NONCE_LEN]
+        ct = blob[AES256GCM_NONCE_LEN:]
+        aad = build_device_label_aad(device_id)
+        try:
+            plain = aead_decrypt(key, nonce, ct, aad)
+        except DecryptionError:
+            if allow_legacy_empty_aad and aad:
+                plain = aead_decrypt(key, nonce, ct, b"")
+            else:
+                raise
+        return plain.decode("utf-8")
 
 
 def build_cek_envelope_aad(

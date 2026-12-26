@@ -47,6 +47,84 @@ import {
 
 const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+const LEGACY_SERVER_PIN_KEY = "server:identity";
+
+export const CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200;
+export const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB (2_097_152 bytes)
+export const MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB for large PQ key dirs
+export const MAX_WS_FRAME_BYTES = 256 * 1024; // 256 KiB (262_144 bytes)
+export const MAX_RETRY_AFTER_SECONDS = 30;
+export const RETRY_BACKOFF_BASE_SECONDS = 0.5;
+export const UPLOAD_MAX_RETRIES = 4;
+
+function parseRetryAfterMs(headerValue: string | null, attempt: number): number {
+  if (headerValue !== null) {
+    const raw = headerValue.trim();
+    if (raw.length > 0) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.min(MAX_RETRY_AFTER_SECONDS, parsed) * 1000;
+      }
+    }
+  }
+  return Math.min(MAX_RETRY_AFTER_SECONDS, RETRY_BACKOFF_BASE_SECONDS * 2 ** attempt) * 1000;
+}
+
+function normalizeServerPinKey(baseUrl?: string): string {
+  if (!baseUrl) return LEGACY_SERVER_PIN_KEY;
+  const cleaned = baseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (!cleaned) return LEGACY_SERVER_PIN_KEY;
+  return `server:${cleaned}`;
+}
+
+async function readResponseTextCapped(
+  resp: Response,
+  maxBytes = MAX_HTTP_RESPONSE_BYTES,
+): Promise<string> {
+  const rawLen = resp.headers.get("content-length");
+  if (rawLen !== null) {
+    const declared = Number(rawLen.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      if (resp.body) {
+        await resp.body.cancel().catch(() => {});
+      }
+      throw new CampfireClientError(
+        `HTTP response exceeds maximum allowed size of ${maxBytes} bytes`,
+      );
+    }
+  }
+  if (resp.body) {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new CampfireClientError(
+              `HTTP response exceeds maximum allowed size of ${maxBytes} bytes`,
+            );
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.byteLength > maxBytes) {
+    throw new CampfireClientError(
+      `HTTP response exceeds maximum allowed size of ${maxBytes} bytes`,
+    );
+  }
+  return buf.toString("utf8");
+}
 
 function normalizeHostname(host: string): string {
   return host.trim().toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
@@ -205,6 +283,8 @@ function httpToWsUrl(baseUrl: string): string {
 export class TofuPinStore {
   private readonly path: string | null;
   private readonly pins: Record<string, string> = {};
+  private batchDepth = 0;
+  private dirty = false;
 
   constructor(path?: string | null) {
     this.path = path ?? null;
@@ -212,6 +292,30 @@ export class TofuPinStore {
       const loaded = JSON.parse(readFileSync(this.path, "utf8")) as Record<string, string>;
       for (const [k, v] of Object.entries(loaded)) {
         this.pins[k] = String(v);
+      }
+    }
+  }
+
+  runInBatch<T>(fn: () => T): T {
+    this.batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.batchDepth -= 1;
+      if (this.batchDepth === 0 && this.dirty) {
+        this.save();
+      }
+    }
+  }
+
+  async runInBatchAsync<T>(fn: () => Promise<T>): Promise<T> {
+    this.batchDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      this.batchDepth -= 1;
+      if (this.batchDepth === 0 && this.dirty) {
+        this.save();
       }
     }
   }
@@ -225,7 +329,10 @@ export class TofuPinStore {
     const existing = this.pins[keyId];
     if (!existing) {
       this.pins[keyId] = normalized;
-      this.save();
+      this.dirty = true;
+      if (this.batchDepth === 0) {
+        this.save();
+      }
       return;
     }
     if (existing !== normalized) {
@@ -257,7 +364,13 @@ export class TofuPinStore {
     this.verifyAndPin(`device:${device.device_id.toLowerCase()}`, computed);
   }
 
-  verifyServerInfo(info: ServerInfo): void {
+  /**
+   * Verify server signature key, SHA-384 fingerprint, and scoped TOFU pin.
+   * Pins are scoped by `server:<normalized_base_url>` when `baseUrl` is provided.
+   * If only a legacy unscoped `server:identity` pin exists, it is verified and
+   * migrated to the scoped key on match.
+   */
+  verifyServerInfo(info: ServerInfo, baseUrl?: string): void {
     if (info.pqc_suite_version !== crypto.PQC_SUITE_VERSION) {
       throw new CampfireClientError(`Unsupported pqc_suite_version: ${info.pqc_suite_version}`);
     }
@@ -266,10 +379,31 @@ export class TofuPinStore {
     if (computed !== info.server_sig_fingerprint_sha384.toLowerCase()) {
       throw new TofuKeyMismatchError("Server fingerprint mismatch");
     }
-    this.verifyAndPin("server:identity", computed);
+    const pinKey = normalizeServerPinKey(baseUrl);
+    if (
+      pinKey !== LEGACY_SERVER_PIN_KEY &&
+      !(pinKey in this.pins) &&
+      LEGACY_SERVER_PIN_KEY in this.pins
+    ) {
+      const legacy = this.pins[LEGACY_SERVER_PIN_KEY]!;
+      if (legacy !== computed) {
+        throw new TofuKeyMismatchError(
+          `TOFU fingerprint mismatch for ${LEGACY_SERVER_PIN_KEY}: pinned=${legacy.slice(0, 12)}... got=${computed.slice(0, 12)}...`,
+        );
+      }
+      delete this.pins[LEGACY_SERVER_PIN_KEY];
+      this.pins[pinKey] = computed;
+      this.dirty = true;
+      if (this.batchDepth === 0) {
+        this.save();
+      }
+      return;
+    }
+    this.verifyAndPin(pinKey, computed);
   }
 
   private save(): void {
+    this.dirty = false;
     if (!this.path) return;
     mkdirSync(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.tmp`;
@@ -408,7 +542,13 @@ export class CampfireClient {
   private async request<T>(
     method: string,
     path: string,
-    options: { body?: unknown; auth?: boolean } = {},
+    options: {
+      body?: unknown;
+      auth?: boolean;
+      retryOn429?: boolean;
+      maxRetries?: number;
+      maxResponseBytes?: number;
+    } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
     if (options.auth !== false && this.accessToken) {
@@ -419,25 +559,47 @@ export class CampfireClient {
       headers["content-type"] = "application/json";
       bodyStr = JSON.stringify(options.body);
     }
-    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: bodyStr,
-    });
-    if (!resp.ok) {
-      const err = new CampfireClientError(`HTTP ${resp.status} for ${method} ${path}`) as CampfireClientError & {
-        status?: number;
-      };
-      err.status = resp.status;
-      throw err;
+    const maxRetries = options.maxRetries ?? UPLOAD_MAX_RETRIES;
+    let attempt = 0;
+    while (true) {
+      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: bodyStr,
+      });
+      if (options.retryOn429 && resp.status === 429 && attempt < maxRetries) {
+        const delayMs = parseRetryAfterMs(resp.headers.get("retry-after"), attempt);
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        attempt += 1;
+        continue;
+      }
+      if (!resp.ok) {
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
+        const err = new CampfireClientError(
+          `HTTP ${resp.status} for ${method} ${path}`,
+        ) as CampfireClientError & {
+          status?: number;
+        };
+        err.status = resp.status;
+        throw err;
+      }
+      if (resp.status === 204) return undefined as T;
+      const text = await readResponseTextCapped(
+        resp,
+        options.maxResponseBytes ?? MAX_HTTP_RESPONSE_BYTES,
+      );
+      return JSON.parse(text) as T;
     }
-    if (resp.status === 204) return undefined as T;
-    return (await resp.json()) as T;
   }
 
   async getInfo(verifyTofu = true): Promise<ServerInfo> {
     const info = await this.request<ServerInfo>("GET", "/api/v1/info", { auth: false });
-    if (verifyTofu) this.tofu.verifyServerInfo(info);
+    if (verifyTofu) this.tofu.verifyServerInfo(info, this.baseUrl);
     return info;
   }
 
@@ -452,13 +614,17 @@ export class CampfireClient {
       const target = `${queriedBase}/.well-known/campfire-server`;
       const resp = await this.fetchImpl(target, { method: "GET" });
       if (!resp.ok) {
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
         const err = new CampfireClientError(
           `HTTP ${resp.status} for GET /.well-known/campfire-server`,
         ) as CampfireClientError & { status?: number };
         err.status = resp.status;
         throw err;
       }
-      const data = (await resp.json()) as WellKnownServerInfo;
+      const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+      const data = JSON.parse(text) as WellKnownServerInfo;
       return validateWellKnownInfo(data, queriedBase, requireFederationEnabled);
     }
     const data = await this.request<WellKnownServerInfo>("GET", "/.well-known/campfire-server", {
@@ -696,13 +862,17 @@ export class CampfireClient {
       redirect: "manual",
     });
     if (!resp.ok) {
+      if (resp.body) {
+        await resp.body.cancel().catch(() => {});
+      }
       const err = new CampfireClientError(
         `HTTP ${resp.status} for GET /api/v1/nexus/directory`,
       ) as CampfireClientError & { status?: number };
       err.status = resp.status;
       throw err;
     }
-    const data = (await resp.json()) as Record<string, unknown>;
+    const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+    const data = JSON.parse(text) as Record<string, unknown>;
     const verifyCards = options.verifyCards ?? true;
 
     const cards: VerifiedServerCard[] = [];
@@ -908,25 +1078,30 @@ export class CampfireClient {
   }
 
   async getChannelKeys(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
-    const rows = await this.request<any[]>("GET", `/api/v1/channels/${channelId}/keys`);
+    const rows = await this.request<any[]>("GET", `/api/v1/channels/${channelId}/keys`, {
+      maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+    });
     const keys: DeviceKey[] = [];
-    for (const r of rows) {
-      const dk: DeviceKey = {
-        user_id: String(r.user_id),
-        username: String(r.username ?? ""),
-        device_id: String(r.device_id),
-        ik_sig_pub: crypto.b64Decode(String(r.ik_sig_pub)),
-        dk_kem_pub: crypto.b64Decode(String(r.dk_kem_pub)),
-        device_self_sig: crypto.b64Decode(String(r.device_self_sig)),
-        fingerprint_sha384: String(r.fingerprint_sha384),
-        is_bot: Boolean(r.is_bot ?? false),
-        home_domain: r.home_domain !== undefined && r.home_domain !== null ? String(r.home_domain) : null,
-        is_guest: Boolean(r.is_guest ?? false),
-      };
-      if (verifyTofu) this.tofu.verifyDeviceKey(dk);
-      this.deviceKeyCache.set(dk.device_id.toLowerCase(), dk);
-      keys.push(dk);
-    }
+    this.tofu.runInBatch(() => {
+      for (const r of rows) {
+        const dk: DeviceKey = {
+          user_id: String(r.user_id),
+          username: String(r.username ?? ""),
+          device_id: String(r.device_id),
+          ik_sig_pub: crypto.b64Decode(String(r.ik_sig_pub)),
+          dk_kem_pub: crypto.b64Decode(String(r.dk_kem_pub)),
+          device_self_sig: crypto.b64Decode(String(r.device_self_sig)),
+          fingerprint_sha384: String(r.fingerprint_sha384),
+          is_bot: Boolean(r.is_bot ?? false),
+          home_domain:
+            r.home_domain !== undefined && r.home_domain !== null ? String(r.home_domain) : null,
+          is_guest: Boolean(r.is_guest ?? false),
+        };
+        if (verifyTofu) this.tofu.verifyDeviceKey(dk);
+        this.deviceKeyCache.set(dk.device_id.toLowerCase(), dk);
+        keys.push(dk);
+      }
+    });
     return keys;
   }
 
@@ -952,14 +1127,29 @@ export class CampfireClient {
     return promise;
   }
 
-  async wrapAndUploadCek(channelId: string, epoch: number, cek?: Uint8Array): Promise<Buffer> {
+  async wrapAndUploadCek(
+    channelId: string,
+    epoch: number,
+    cek?: Uint8Array,
+    options: { recipients?: DeviceKey[] } = {},
+  ): Promise<Buffer> {
     if (!this.sigKeypair) {
       throw new CampfireClientError("sigKeypair is required to sign CEK envelopes");
     }
     const actualCek = cek ? Buffer.from(cek) : randomBytes(crypto.AES256GCM_KEY_LEN);
-    const recipients = await this.getChannelKeys(channelId, true);
+    let recipients: DeviceKey[];
+    if (options.recipients !== undefined) {
+      recipients = options.recipients;
+      this.tofu.runInBatch(() => {
+        for (const dk of recipients) {
+          this.tofu.verifyDeviceKey(dk);
+        }
+      });
+    } else {
+      // getChannelKeys(channelId, true) verifies each device once with a batched TOFU flush.
+      recipients = await this.getChannelKeys(channelId, true);
+    }
     const envelopes = recipients.map((dk) => {
-      this.tofu.verifyDeviceKey(dk);
       const wrapped = crypto.wrapCekEnvelope({
         cek: actualCek,
         channelId,
@@ -976,74 +1166,90 @@ export class CampfireClient {
         sender_sig: crypto.b64Encode(wrapped.senderSig),
       };
     });
-    if (envelopes.length > 0) {
+    for (let offset = 0; offset < envelopes.length; offset += CEK_ENVELOPE_UPLOAD_BATCH_SIZE) {
+      const batch = envelopes.slice(offset, offset + CEK_ENVELOPE_UPLOAD_BATCH_SIZE);
       await this.request("POST", `/api/v1/channels/${channelId}/envelopes`, {
-        body: { epoch, sender_device_id: this.deviceId, envelopes },
+        body: { epoch, sender_device_id: this.deviceId, envelopes: batch },
+        retryOn429: true,
       });
     }
     this.setChannelCek(channelId, epoch, actualCek);
     return actualCek;
   }
 
-  async fetchAndUnwrapEnvelopes(channelId: string, sinceEpoch = 1, verifyTofu = true): Promise<void> {
+  async fetchAndUnwrapEnvelopes(
+    channelId: string,
+    sinceEpoch?: number,
+    verifyTofu = true,
+  ): Promise<void> {
     if (!this.kemKeypair) {
       throw new CampfireClientError("kemKeypair is required to unwrap CEK envelopes");
     }
+    let effectiveSince = sinceEpoch;
+    if (effectiveSince === undefined) {
+      const latest = this.getLatestChannelCek(channelId);
+      effectiveSince = latest ? latest.epoch + 1 : 1;
+    }
     const rows = await this.request<any[]>(
       "GET",
-      `/api/v1/channels/${channelId}/envelopes/me?device_id=${encodeURIComponent(this.deviceId)}&since_epoch=${sinceEpoch}`,
+      `/api/v1/channels/${channelId}/envelopes/me?device_id=${encodeURIComponent(this.deviceId)}&since_epoch=${effectiveSince}`,
     );
-    for (const r of rows) {
-      const senderPub = crypto.b64Decode(String(r.sender_ik_sig_pub));
-      const senderDeviceId = String(r.sender_device_id);
-      const envelopeChannelId = String(r.channel_id);
-      if (verifyTofu) {
-        if (typeof r.sender_dk_kem_pub === "string" && typeof r.sender_device_self_sig === "string") {
-          const senderDkKem = crypto.b64Decode(r.sender_dk_kem_pub);
-          const senderSelfSig = crypto.b64Decode(r.sender_device_self_sig);
+    await this.tofu.runInBatchAsync(async () => {
+      for (const r of rows) {
+        const senderPub = crypto.b64Decode(String(r.sender_ik_sig_pub));
+        const senderDeviceId = String(r.sender_device_id);
+        const envelopeChannelId = String(r.channel_id);
+        if (verifyTofu) {
           if (
-            !crypto.verifyDeviceSelfSig(senderDeviceId, senderPub, senderDkKem, senderSelfSig)
+            typeof r.sender_dk_kem_pub === "string" &&
+            typeof r.sender_device_self_sig === "string"
           ) {
-            throw new TofuKeyMismatchError(
-              `Envelope sender device ${senderDeviceId} failed device_self_sig verification`,
-            );
+            const senderDkKem = crypto.b64Decode(r.sender_dk_kem_pub);
+            const senderSelfSig = crypto.b64Decode(r.sender_device_self_sig);
+            if (
+              !crypto.verifyDeviceSelfSig(senderDeviceId, senderPub, senderDkKem, senderSelfSig)
+            ) {
+              throw new TofuKeyMismatchError(
+                `Envelope sender device ${senderDeviceId} failed device_self_sig verification`,
+              );
+            }
+            const fp = crypto.sigFingerprintSha384(senderPub).toString("hex");
+            this.tofu.verifyAndPin(`device:${senderDeviceId.toLowerCase()}`, fp);
+          } else {
+            let cached = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+            if (!cached) {
+              await this.fetchChannelKeysRateLimited(envelopeChannelId, true);
+              cached = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+            }
+            if (!cached) {
+              throw new TofuKeyMismatchError(
+                `Cannot verify device_self_sig for envelope sender ${senderDeviceId}: not present in channel keys`,
+              );
+            }
+            if (!cached.ik_sig_pub.equals(senderPub)) {
+              throw new TofuKeyMismatchError(
+                `Envelope sender_ik_sig_pub mismatch for device ${senderDeviceId}`,
+              );
+            }
+            const fp = crypto.sigFingerprintSha384(senderPub).toString("hex");
+            this.tofu.verifyAndPin(`device:${senderDeviceId.toLowerCase()}`, fp);
           }
-          const fp = crypto.sigFingerprintSha384(senderPub).toString("hex");
-          this.tofu.verifyAndPin(`device:${senderDeviceId.toLowerCase()}`, fp);
-        } else {
-          let cached = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
-          if (!cached) {
-            await this.fetchChannelKeysRateLimited(envelopeChannelId, true);
-            cached = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
-          }
-          if (!cached) {
-            throw new TofuKeyMismatchError(
-              `Cannot verify device_self_sig for envelope sender ${senderDeviceId}: not present in channel keys`,
-            );
-          }
-          if (!cached.ik_sig_pub.equals(senderPub)) {
-            throw new TofuKeyMismatchError(
-              `Envelope sender_ik_sig_pub mismatch for device ${senderDeviceId}`,
-            );
-          }
-          const fp = crypto.sigFingerprintSha384(senderPub).toString("hex");
-          this.tofu.verifyAndPin(`device:${senderDeviceId.toLowerCase()}`, fp);
         }
+        const cek = crypto.unwrapCekEnvelope({
+          channelId: envelopeChannelId,
+          epoch: Number(r.epoch),
+          senderDeviceId,
+          recipientDeviceId: String(r.recipient_device_id),
+          recipientDkKemPriv: this.kemKeypair!.privateKey,
+          senderIkSigPub: senderPub,
+          kemCiphertext: crypto.b64Decode(String(r.kem_ciphertext)),
+          wrappedCek: crypto.b64Decode(String(r.wrapped_cek)),
+          senderSig: crypto.b64Decode(String(r.sender_sig)),
+          recipientDkKemPub: this.kemKeypair!.publicKey,
+        });
+        this.setChannelCek(envelopeChannelId, Number(r.epoch), cek);
       }
-      const cek = crypto.unwrapCekEnvelope({
-        channelId: envelopeChannelId,
-        epoch: Number(r.epoch),
-        senderDeviceId,
-        recipientDeviceId: String(r.recipient_device_id),
-        recipientDkKemPriv: this.kemKeypair.privateKey,
-        senderIkSigPub: senderPub,
-        kemCiphertext: crypto.b64Decode(String(r.kem_ciphertext)),
-        wrappedCek: crypto.b64Decode(String(r.wrapped_cek)),
-        senderSig: crypto.b64Decode(String(r.sender_sig)),
-        recipientDkKemPub: this.kemKeypair.publicKey,
-      });
-      this.setChannelCek(envelopeChannelId, Number(r.epoch), cek);
-    }
+    });
   }
 
   async getMe(): Promise<Record<string, unknown>> {
@@ -1060,6 +1266,7 @@ export class CampfireClient {
   async ensureBotDeviceRegistered(
     deviceId?: string,
     deviceLabel = "campfire-bot",
+    labelKey?: Uint8Array,
   ): Promise<Record<string, unknown>> {
     if (!this.sigKeypair || !this.kemKeypair) {
       throw new CampfireClientError(
@@ -1087,11 +1294,17 @@ export class CampfireClient {
       this.sigKeypair.publicKey,
       this.kemKeypair.publicKey,
     );
+    const actualLabelKey = labelKey ?? crypto.deriveBotDeviceLabelKey(this.kemKeypair.privateKey);
+    const encryptedLabel = crypto.VaultManager.encryptDeviceLabel(
+      actualLabelKey,
+      this.deviceId,
+      deviceLabel,
+    );
     try {
       return await this.request<Record<string, unknown>>("POST", "/api/v1/keys/devices", {
         body: {
           device_id: this.deviceId,
-          device_label_ciphertext: crypto.b64Encode(Buffer.from(deviceLabel, "utf8")),
+          device_label_ciphertext: crypto.b64Encode(encryptedLabel),
           ik_sig_pub: crypto.b64Encode(this.sigKeypair.publicKey),
           dk_kem_pub: crypto.b64Encode(this.kemKeypair.publicKey),
           device_self_sig: crypto.b64Encode(deviceSelfSig),
@@ -1190,12 +1403,18 @@ export class CampfireClient {
     return this.sendMessage(channelId, env, options);
   }
 
-  async decryptMessagePayload(row: Record<string, any>): Promise<DecryptedMessage> {
+  async decryptMessagePayload(
+    row: Record<string, any>,
+    options: { requireValidSignature?: boolean } = {},
+  ): Promise<DecryptedMessage> {
+    const requireValidSignature = options.requireValidSignature ?? true;
     const channelId = String(row.channel_id);
     const epoch = Number(row.epoch);
     let cek = this.getChannelCek(channelId, epoch);
     if (!cek) {
-      await this.fetchAndUnwrapEnvelopes(channelId, 1);
+      const latest = this.getLatestChannelCek(channelId);
+      const sinceEpoch = latest && epoch > latest.epoch ? latest.epoch + 1 : 1;
+      await this.fetchAndUnwrapEnvelopes(channelId, sinceEpoch);
       cek = this.getChannelCek(channelId, epoch);
     }
     if (!cek) {
@@ -1207,16 +1426,25 @@ export class CampfireClient {
     const replyToId = row.reply_to_id ? String(row.reply_to_id) : null;
     const nonce = crypto.b64Decode(String(row.nonce));
     const ciphertext = crypto.b64Decode(String(row.ciphertext));
-    const senderSig = crypto.b64Decode(String(row.sender_sig));
+    const senderSig =
+      typeof row.sender_sig === "string" && row.sender_sig.length > 0
+        ? crypto.b64Decode(row.sender_sig)
+        : Buffer.alloc(0);
     const aad = crypto.buildMessageAad(channelId, msgId, authorId, epoch, replyToId);
     let senderKey = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
     if (!senderKey) {
       await this.fetchChannelKeysRateLimited(channelId, true);
       senderKey = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
     }
-    const sigValid = senderKey
-      ? crypto.verifyMessageSig(senderKey.ik_sig_pub, aad, nonce, ciphertext, senderSig)
-      : false;
+    const sigValid =
+      senderKey && senderSig.length > 0
+        ? crypto.verifyMessageSig(senderKey.ik_sig_pub, aad, nonce, ciphertext, senderSig)
+        : false;
+    if (requireValidSignature && !sigValid) {
+      throw new crypto.CampfireCryptoError(
+        `Message ${msgId} from device ${senderDeviceId} failed hybrid Ed25519+ML-DSA-65 signature verification`,
+      );
+    }
     const plaintext = crypto.decryptMessage({
       cek,
       channelId,
@@ -1256,7 +1484,18 @@ export class CampfireClient {
       ws.send(JSON.stringify({ type: "auth", token: this.accessToken }));
     });
     ws.addEventListener("message", (ev) => {
-      if (typeof ev.data !== "string") return;
+      if (typeof ev.data !== "string") {
+        if (ev.data instanceof ArrayBuffer && ev.data.byteLength > MAX_WS_FRAME_BYTES) {
+          ws.close(1009, "Message too big");
+        } else if (ArrayBuffer.isView(ev.data) && ev.data.byteLength > MAX_WS_FRAME_BYTES) {
+          ws.close(1009, "Message too big");
+        }
+        return;
+      }
+      if (Buffer.byteLength(ev.data, "utf8") > MAX_WS_FRAME_BYTES) {
+        ws.close(1009, "Message too big");
+        return;
+      }
       try {
         const frame = JSON.parse(ev.data) as Record<string, any>;
         if (frame.type === "auth_ok") {

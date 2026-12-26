@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from campfire_sdk import crypto
 from campfire_sdk.client import CampfireClient, MissingChannelKeyError
 from campfire_sdk.models import (
     TOY_IDS,
@@ -230,10 +231,12 @@ class CampfireBot:
             await self._handle_bot_command(payload)
         elif event_type == "bot_interaction":
             await self._handle_bot_interaction(payload)
-        elif event_type == "cek_envelope_created":
+        elif event_type in ("cek_envelope_available", "cek_envelope_created"):
             channel_id = payload.get("channel_id")
             if isinstance(channel_id, str):
-                await self.client.fetch_and_unwrap_envelopes(channel_id)
+                latest = self.client.get_latest_channel_cek(channel_id)
+                since_epoch = (latest[0] + 1) if latest is not None else 1
+                await self.client.fetch_and_unwrap_envelopes(channel_id, since_epoch=since_epoch)
 
     async def _handle_message_created(self, payload: dict[str, Any]) -> None:
         author_id = str(payload.get("author_id", ""))
@@ -243,6 +246,13 @@ class CampfireBot:
             msg = await self.client.decrypt_message_payload(payload)
         except MissingChannelKeyError:
             logger.debug("Skipping message in channel without cached CEK")
+            return
+        except crypto.CampfireCryptoError:
+            logger.warning(
+                "Dropping message %s from device %s: invalid or unverified hybrid signature",
+                payload.get("id"),
+                payload.get("sender_device_id"),
+            )
             return
         if msg.signature_valid is not True:
             logger.warning(

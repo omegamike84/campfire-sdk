@@ -9,6 +9,7 @@
  */
 
 import { CampfireClient, MissingChannelKeyError } from "./client.ts";
+import { CampfireCryptoError } from "./crypto.ts";
 import {
   validateCommandSpec,
   validateToyId,
@@ -206,7 +207,7 @@ export class CampfireBot {
       try {
         msg = await this.client.decryptMessagePayload(payload);
       } catch (err) {
-        if (err instanceof MissingChannelKeyError) return;
+        if (err instanceof MissingChannelKeyError || err instanceof CampfireCryptoError) return;
         throw err;
       }
       if (msg.signature_valid !== true) {
@@ -343,8 +344,13 @@ export class CampfireBot {
           await handler(ctx, interaction);
         }
       }
-    } else if (type === "cek_envelope_created" && typeof payload.channel_id === "string") {
-      await this.client.fetchAndUnwrapEnvelopes(payload.channel_id);
+    } else if (
+      (type === "cek_envelope_available" || type === "cek_envelope_created") &&
+      typeof payload.channel_id === "string"
+    ) {
+      const latest = this.client.getLatestChannelCek(payload.channel_id);
+      const sinceEpoch = latest ? latest.epoch + 1 : 1;
+      await this.client.fetchAndUnwrapEnvelopes(payload.channel_id, sinceEpoch);
     }
   }
 

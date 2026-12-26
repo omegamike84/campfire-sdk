@@ -91,6 +91,10 @@ export const EMOJI_SIG_DOMAIN = Buffer.from("campfire-emoji-sig-v1|", "utf8");
 export const MEK_INFO_PREFIX = Buffer.from("campfire-livekit-e2ee-v1|", "utf8");
 export const AUTH_SECRET_INFO = Buffer.from("campfire-auth-v1", "utf8");
 export const VAULT_KEY_INFO = Buffer.from("campfire-vault-v1", "utf8");
+export const VAULT_AAD_PASSWORD = Buffer.from("campfire-vault-wrap-v1|password", "utf8");
+export const VAULT_AAD_RECOVERY = Buffer.from("campfire-vault-wrap-v1|recovery", "utf8");
+export const DEVICE_LABEL_AAD_PREFIX = Buffer.from("campfire-device-label-v1|", "utf8");
+export const BOT_DEVICE_LABEL_KEY_INFO = Buffer.from("campfire-bot-device-label-key-v1", "utf8");
 export const RECOVERY_AUTH_INFO = Buffer.from("campfire-recovery-auth-v1", "utf8");
 export const RECOVERY_VAULT_INFO = Buffer.from("campfire-recovery-vault-v1", "utf8");
 export const RECOVERY_RESET_SIG_DOMAIN = Buffer.from("campfire-recovery-reset-v1|", "utf8");
@@ -631,6 +635,90 @@ export function buildMessageEditAad(
     Buffer.from(String(epoch), "ascii"),
   ]);
 }
+
+export function buildDeviceLabelAad(deviceId: string): Buffer {
+  const did = toUtf8NoPipe(deviceId.toLowerCase(), "device_id");
+  if (!did.length) {
+    throw new Error("device_id must be non-empty");
+  }
+  return Buffer.concat([DEVICE_LABEL_AAD_PREFIX, did]);
+}
+
+export function deriveBotDeviceLabelKey(dkKemPriv: Uint8Array): Buffer {
+  return hkdfSha384(dkKemPriv, Buffer.alloc(0), BOT_DEVICE_LABEL_KEY_INFO, AES256GCM_KEY_LEN);
+}
+
+export const VaultManager = {
+  VAULT_AAD_PASSWORD,
+  VAULT_AAD_RECOVERY,
+  DEVICE_LABEL_AAD_PREFIX,
+  buildDeviceLabelAad,
+
+  wrapVault(key: Uint8Array, plaintext: Uint8Array, aad: Uint8Array, nonce?: Uint8Array): Buffer {
+    const actualNonce = nonce ? Buffer.from(nonce) : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+    return Buffer.concat([actualNonce, aeadEncrypt(key, actualNonce, plaintext, aad)]);
+  },
+
+  unwrapVault(
+    key: Uint8Array,
+    blob: Uint8Array,
+    aad: Uint8Array,
+    allowLegacyEmptyAad = true,
+  ): Buffer {
+    if (blob.length < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+      throw new DecryptionError("Vault blob shorter than nonce + GCM tag");
+    }
+    const nonce = blob.subarray(0, AES256GCM_NONCE_LEN);
+    const ct = blob.subarray(AES256GCM_NONCE_LEN);
+    try {
+      return aeadDecrypt(key, nonce, ct, aad);
+    } catch (err) {
+      if (allowLegacyEmptyAad && aad.length > 0 && err instanceof DecryptionError) {
+        return aeadDecrypt(key, nonce, ct, Buffer.alloc(0));
+      }
+      throw err;
+    }
+  },
+
+  encryptDeviceLabel(
+    key: Uint8Array,
+    deviceId: string,
+    label: string,
+    nonce?: Uint8Array,
+  ): Buffer {
+    const actualNonce = nonce ? Buffer.from(nonce) : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+    const aad = buildDeviceLabelAad(deviceId);
+    return Buffer.concat([
+      actualNonce,
+      aeadEncrypt(key, actualNonce, Buffer.from(label, "utf8"), aad),
+    ]);
+  },
+
+  decryptDeviceLabel(
+    key: Uint8Array,
+    deviceId: string,
+    blob: Uint8Array,
+    allowLegacyEmptyAad = true,
+  ): string {
+    if (blob.length < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+      throw new DecryptionError("Device label blob shorter than nonce + GCM tag");
+    }
+    const nonce = blob.subarray(0, AES256GCM_NONCE_LEN);
+    const ct = blob.subarray(AES256GCM_NONCE_LEN);
+    const aad = buildDeviceLabelAad(deviceId);
+    let plain: Buffer;
+    try {
+      plain = aeadDecrypt(key, nonce, ct, aad);
+    } catch (err) {
+      if (allowLegacyEmptyAad && aad.length > 0 && err instanceof DecryptionError) {
+        plain = aeadDecrypt(key, nonce, ct, Buffer.alloc(0));
+      } else {
+        throw err;
+      }
+    }
+    return plain.toString("utf8");
+  },
+} as const;
 
 export function buildCekEnvelopeAad(
   channelId: string,

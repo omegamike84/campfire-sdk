@@ -80,6 +80,8 @@ GLB_CHUNK_JSON = 0x4E4F534A  # b"JSON"
 GLB_CHUNK_BIN = 0x004E4942  # b"BIN\x00"
 
 GLB_MAX_NODES = 512
+GLB_MAX_DEPTH = 32
+GLB_MAX_INSTANCED_NODES = 512
 GLB_MAX_MESHES = 256
 GLB_MAX_MATERIALS = 32
 GLB_MAX_IMAGES = 32
@@ -468,6 +470,187 @@ def _count_primitive_triangles(
     return 0
 
 
+def _validate_glb_scene_graph(
+    gltf: dict[str, Any],
+    nodes: list[Any],
+    mesh_tris: list[int],
+    path: str,
+    errors: list[str],
+) -> tuple[int, int]:
+    """Enforce strict GLTF 2.0 single-parent tree DAG topology & instanced budgets.
+
+    Returns ``(instanced_node_count, instanced_triangle_count)``.
+    """
+    node_count = len(nodes)
+    mesh_count = len(mesh_tris)
+    children_map: list[list[int]] = [[] for _ in range(node_count)]
+    node_mesh_idx: list[int | None] = [None] * node_count
+    parent_of: dict[int, int] = {}
+    topology_ok = True
+
+    for parent_idx, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            errors.append(f"{path}: GLB node[{parent_idx}] must be an object.")
+            topology_ok = False
+            continue
+        if "mesh" in node and node["mesh"] is not None:
+            m_idx = node["mesh"]
+            if not _is_strict_int(m_idx) or not (0 <= m_idx < mesh_count):
+                errors.append(
+                    f"{path}: GLB node[{parent_idx}] mesh index out of bounds: {m_idx!r}."
+                )
+            else:
+                node_mesh_idx[parent_idx] = m_idx
+
+        raw_children = node.get("children", [])
+        if raw_children is None:
+            continue
+        if not isinstance(raw_children, list):
+            errors.append(f"{path}: GLB node[{parent_idx}] 'children' must be an array.")
+            topology_ok = False
+            continue
+        for child_idx in raw_children:
+            if not _is_strict_int(child_idx) or not (0 <= child_idx < node_count):
+                errors.append(
+                    f"{path}: GLB node[{parent_idx}] child index out of bounds: {child_idx!r}."
+                )
+                topology_ok = False
+                continue
+            if child_idx == parent_idx:
+                errors.append(
+                    f"{path}: GLB node graph contains self-cycle at node[{parent_idx}]."
+                )
+                topology_ok = False
+                continue
+            if child_idx in parent_of:
+                errors.append(
+                    f"{path}: GLB node[{child_idx}] has multiple parents / shared child "
+                    f"(parents {parent_of[child_idx]} and {parent_idx}); "
+                    "strict single-parent tree topology required."
+                )
+                topology_ok = False
+                continue
+            parent_of[child_idx] = parent_idx
+            children_map[parent_idx].append(child_idx)
+
+    scenes_raw = gltf.get("scenes", [])
+    scene_roots: list[int] = []
+    if scenes_raw is None:
+        scenes_raw = []
+    if not isinstance(scenes_raw, list):
+        errors.append(f"{path}: GLB 'scenes' must be an array.")
+        scenes_raw = []
+        topology_ok = False
+    seen_roots: set[int] = set()
+    for s_idx, scene in enumerate(scenes_raw):
+        if not isinstance(scene, dict):
+            errors.append(f"{path}: GLB scene[{s_idx}] must be an object.")
+            topology_ok = False
+            continue
+        s_nodes = scene.get("nodes", [])
+        if s_nodes is None:
+            continue
+        if not isinstance(s_nodes, list):
+            errors.append(f"{path}: GLB scene[{s_idx}] 'nodes' must be an array.")
+            topology_ok = False
+            continue
+        for r_idx in s_nodes:
+            if not _is_strict_int(r_idx) or not (0 <= r_idx < node_count):
+                errors.append(
+                    f"{path}: GLB scene[{s_idx}] node index out of bounds: {r_idx!r}."
+                )
+                topology_ok = False
+                continue
+            if r_idx in seen_roots:
+                errors.append(
+                    f"{path}: GLB node[{r_idx}] is referenced multiple times as a scene root; "
+                    "strict single-parent tree topology required."
+                )
+                topology_ok = False
+                continue
+            if r_idx in parent_of:
+                errors.append(
+                    f"{path}: GLB scene[{s_idx}] root node[{r_idx}] already has parent "
+                    f"node[{parent_of[r_idx]}]; strict single-parent tree topology required."
+                )
+                topology_ok = False
+                continue
+            seen_roots.add(r_idx)
+            scene_roots.append(r_idx)
+
+    # Iterative 3-color DFS for cycle & max-depth checks across all nodes
+    # (0 = unvisited, 1 = visiting, 2 = visited).
+    color = [0] * node_count
+    cycle_reported = False
+    depth_reported = False
+    traversal_order = list(scene_roots) + [i for i in range(node_count) if i not in seen_roots]
+    for start in traversal_order:
+        if color[start] != 0:
+            continue
+        # Stack items: (node_idx, depth, next_child_pos)
+        stack: list[list[int]] = [[start, 1, 0]]
+        color[start] = 1
+        while stack:
+            frame = stack[-1]
+            cur, depth, c_pos = frame
+            if depth > GLB_MAX_DEPTH:
+                if not depth_reported:
+                    errors.append(
+                        f"{path}: GLB node graph depth exceeds cap of {GLB_MAX_DEPTH}."
+                    )
+                    depth_reported = True
+                topology_ok = False
+                color[cur] = 2
+                stack.pop()
+                continue
+            kids = children_map[cur]
+            if c_pos >= len(kids):
+                color[cur] = 2
+                stack.pop()
+                continue
+            frame[2] = c_pos + 1
+            nxt = kids[c_pos]
+            if color[nxt] == 1:
+                if not cycle_reported:
+                    errors.append(
+                        f"{path}: GLB node graph contains cycle involving node[{nxt}]."
+                    )
+                    cycle_reported = True
+                topology_ok = False
+            elif color[nxt] == 0:
+                color[nxt] = 1
+                stack.append([nxt, depth + 1, 0])
+
+    # Recursive-equivalent iterative instanced node & triangle summation from scenes[*].nodes
+    instanced_nodes = 0
+    instanced_tris = 0
+    if scenes_raw and topology_ok:
+        walk_stack: list[tuple[int, int]] = [(r, 1) for r in reversed(scene_roots)]
+        while walk_stack:
+            cur, depth = walk_stack.pop()
+            instanced_nodes += 1
+            if instanced_nodes > GLB_MAX_INSTANCED_NODES:
+                errors.append(
+                    f"{path}: GLB total instanced node count exceeds cap of "
+                    f"{GLB_MAX_INSTANCED_NODES}."
+                )
+                break
+            if depth > GLB_MAX_DEPTH:
+                if not depth_reported:
+                    errors.append(
+                        f"{path}: GLB node graph depth exceeds cap of {GLB_MAX_DEPTH}."
+                    )
+                    depth_reported = True
+                break
+            m_idx = node_mesh_idx[cur]
+            if m_idx is not None:
+                instanced_tris += mesh_tris[m_idx]
+            for kid in reversed(children_map[cur]):
+                walk_stack.append((kid, depth + 1))
+
+    return instanced_nodes, instanced_tris
+
+
 def validate_glb_bytes(
     data: bytes, path: str, errors: list[str], warnings: list[str]
 ) -> GlbStats:
@@ -601,17 +784,22 @@ def validate_glb_bytes(
     if stats.images > GLB_MAX_IMAGES:
         errors.append(f"{path}: GLB image count {stats.images} exceeds cap of {GLB_MAX_IMAGES}.")
 
-    # Triangle count
-    total_tris = 0
+    # Triangle count (static mesh totals + strict scene-graph DAG & instanced budget)
+    mesh_tris: list[int] = []
     for mesh in meshes:
-        if not isinstance(mesh, dict):
-            continue
-        prims = mesh.get("primitives", [])
-        if not isinstance(prims, list):
-            continue
-        for prim in prims:
-            if isinstance(prim, dict):
-                total_tris += _count_primitive_triangles(prim, accessors, path, errors)
+        m_tris = 0
+        if isinstance(mesh, dict):
+            prims = mesh.get("primitives", [])
+            if isinstance(prims, list):
+                for prim in prims:
+                    if isinstance(prim, dict):
+                        m_tris += _count_primitive_triangles(prim, accessors, path, errors)
+        mesh_tris.append(m_tris)
+    static_tris = sum(mesh_tris)
+    _instanced_nodes, instanced_tris = _validate_glb_scene_graph(
+        gltf, nodes, mesh_tris, path, errors
+    )
+    total_tris = max(static_tris, instanced_tris)
     stats.triangles = total_tris
     if total_tris > GLB_MAX_TRIANGLES:
         errors.append(

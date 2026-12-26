@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +59,89 @@ logger = logging.getLogger("campfire_sdk.client")
 
 _FORBIDDEN_WS_QUERY_PARAMS = frozenset({"token", "access_token", "jwt", "auth"})
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_LEGACY_SERVER_PIN_KEY = "server:identity"
+
+CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB (2_097_152 bytes)
+MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB for large PQ key directories
+MAX_WS_FRAME_BYTES = 256 * 1024  # 256 KiB (262_144 bytes)
+MAX_RETRY_AFTER_SECONDS = 30.0
+RETRY_BACKOFF_BASE_SECONDS = 0.5
+UPLOAD_MAX_RETRIES = 4
+
+
+def _parse_retry_after_seconds(header_value: str | None, attempt: int) -> float:
+    """Honor numeric Retry-After header (capped), else exponential backoff."""
+    if header_value is not None:
+        raw = header_value.strip()
+        if raw:
+            try:
+                parsed = float(raw)
+            except ValueError:
+                parsed = math.nan
+            if math.isfinite(parsed) and parsed >= 0.0:
+                return min(MAX_RETRY_AFTER_SECONDS, parsed)
+    return min(MAX_RETRY_AFTER_SECONDS, RETRY_BACKOFF_BASE_SECONDS * (2**attempt))
+
+
+def _normalize_server_pin_key(base_url: str | None) -> str:
+    if base_url is None:
+        return _LEGACY_SERVER_PIN_KEY
+    cleaned = base_url.strip().rstrip("/").lower()
+    if not cleaned:
+        return _LEGACY_SERVER_PIN_KEY
+    return f"server:{cleaned}"
+
+
+async def _stream_request_capped(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    json_body: Any = None,
+    params: Mapping[str, Any] | None = None,
+    max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
+) -> httpx.Response:
+    """Perform an HTTP request with a hard streaming response-body byte cap."""
+    async with client.stream(
+        method,
+        url,
+        json=json_body,
+        params=params,
+        headers=headers,
+    ) as resp:
+        raw_len = resp.headers.get("content-length")
+        if raw_len is not None:
+            try:
+                declared = int(raw_len.strip())
+            except ValueError:
+                declared = -1
+            if declared > max_bytes:
+                raise CampfireClientError(
+                    f"HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+                )
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise CampfireClientError(
+                    f"HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        cleaned_headers = [
+            (k, v)
+            for k, v in resp.headers.multi_items()
+            if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")
+        ]
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=cleaned_headers,
+            content=body,
+            request=resp.request,
+        )
 
 
 class CampfireClientError(Exception):
@@ -151,10 +236,23 @@ class TofuPinStore:
     def __init__(self, path: str | Path | None = None) -> None:
         self._path = Path(path) if path is not None else None
         self._pins: dict[str, str] = {}
+        self._batch_depth = 0
+        self._dirty = False
         if self._path is not None and self._path.exists():
             data = json.loads(self._path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 self._pins = {str(k): str(v) for k, v in data.items()}
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Defer disk flushes until the outermost batch completes."""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._dirty:
+                self._save()
 
     def get(self, key_id: str) -> str | None:
         return self._pins.get(key_id)
@@ -164,7 +262,9 @@ class TofuPinStore:
         existing = self._pins.get(key_id)
         if existing is None:
             self._pins[key_id] = normalized
-            self._save()
+            self._dirty = True
+            if self._batch_depth == 0:
+                self._save()
             return
         if existing != normalized:
             raise TofuKeyMismatchError(
@@ -190,8 +290,13 @@ class TofuPinStore:
             )
         self.verify_and_pin(f"device:{device.device_id.lower()}", computed)
 
-    def verify_server_info(self, info: ServerInfo) -> None:
-        """Verify server_sig_public_key length, SHA-384 fingerprint, and TOFU pin."""
+    def verify_server_info(self, info: ServerInfo, base_url: str | None = None) -> None:
+        """Verify server_sig_public_key length, SHA-384 fingerprint, and scoped TOFU pin.
+
+        Pins are scoped to ``server:<normalized_base_url>`` when ``base_url`` is provided.
+        If only a legacy unscoped ``server:identity`` entry exists, it is verified and
+        migrated to the scoped key on match.
+        """
         if info.pqc_suite_version != crypto.PQC_SUITE_VERSION:
             raise CampfireClientError(
                 f"Unsupported pqc_suite_version: {info.pqc_suite_version!r}"
@@ -202,9 +307,28 @@ class TofuPinStore:
             raise TofuKeyMismatchError(
                 "Server info fingerprint does not match server_sig_public_key"
             )
-        self.verify_and_pin("server:identity", computed)
+        pin_key = _normalize_server_pin_key(base_url)
+        if (
+            pin_key != _LEGACY_SERVER_PIN_KEY
+            and pin_key not in self._pins
+            and _LEGACY_SERVER_PIN_KEY in self._pins
+        ):
+            legacy = self._pins[_LEGACY_SERVER_PIN_KEY]
+            if legacy != computed:
+                raise TofuKeyMismatchError(
+                    f"TOFU fingerprint mismatch for {_LEGACY_SERVER_PIN_KEY}: "
+                    f"pinned={legacy[:12]}... got={computed[:12]}..."
+                )
+            del self._pins[_LEGACY_SERVER_PIN_KEY]
+            self._pins[pin_key] = computed
+            self._dirty = True
+            if self._batch_depth == 0:
+                self._save()
+            return
+        self.verify_and_pin(pin_key, computed)
 
     def _save(self) -> None:
+        self._dirty = False
         if self._path is None:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -427,13 +551,29 @@ class CampfireClient:
         json_body: Any = None,
         params: Mapping[str, Any] | None = None,
         auth: bool = True,
+        retry_on_429: bool = False,
+        max_retries: int = UPLOAD_MAX_RETRIES,
+        max_response_bytes: int = MAX_HTTP_RESPONSE_BYTES,
     ) -> httpx.Response:
         headers = self._auth_headers() if auth else {}
-        resp = await self._http.request(
-            method, path, json=json_body, params=params, headers=headers
-        )
-        resp.raise_for_status()
-        return resp
+        attempt = 0
+        while True:
+            resp = await _stream_request_capped(
+                self._http,
+                method,
+                path,
+                headers=headers,
+                json_body=json_body,
+                params=params,
+                max_bytes=max_response_bytes,
+            )
+            if retry_on_429 and resp.status_code == 429 and attempt < max_retries:
+                delay = _parse_retry_after_seconds(resp.headers.get("retry-after"), attempt)
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            resp.raise_for_status()
+            return resp
 
     # ------------------------------------------------------------------
     # Discovery & Health
@@ -456,7 +596,7 @@ class CampfireClient:
             dm_federation_policy=str(data.get("dm_federation_policy", "peered_only")),
         )
         if verify_tofu:
-            self.tofu.verify_server_info(info)
+            self.tofu.verify_server_info(info, self.base_url)
         return info
 
     async def discover_well_known(
@@ -526,15 +666,14 @@ class CampfireClient:
             separators=(",", ":"),
         ).encode("utf-8")
 
-        pw_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
-        rec_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
-        lbl_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
-        pw_vault = pw_nonce + crypto.aead_encrypt(pw_keys.vault_key, pw_nonce, vault_plain)
-        rec_vault = rec_nonce + crypto.aead_encrypt(
-            rec_keys.recovery_vault_key, rec_nonce, vault_plain
+        pw_vault = crypto.VaultManager.wrap_vault(
+            pw_keys.vault_key, vault_plain, crypto.VAULT_AAD_PASSWORD
         )
-        label_ct = lbl_nonce + crypto.aead_encrypt(
-            pw_keys.vault_key, lbl_nonce, device_label.encode("utf-8")
+        rec_vault = crypto.VaultManager.wrap_vault(
+            rec_keys.recovery_vault_key, vault_plain, crypto.VAULT_AAD_RECOVERY
+        )
+        label_ct = crypto.VaultManager.encrypt_device_label(
+            pw_keys.vault_key, self.device_id, device_label
         )
         device_self_sig = crypto.sign_device_self_sig(
             self.sig_keypair.private_key,
@@ -613,10 +752,10 @@ class CampfireClient:
         ):
             blob = crypto.b64_decode(backup["password_wrapped_vault"])
             if len(blob) > crypto.AES256GCM_NONCE_LEN + crypto.AES256GCM_TAG_LEN:
-                vault_bytes = crypto.aead_decrypt(
+                vault_bytes = crypto.VaultManager.unwrap_vault(
                     pw_keys.vault_key,
-                    blob[: crypto.AES256GCM_NONCE_LEN],
-                    blob[crypto.AES256GCM_NONCE_LEN :],
+                    blob,
+                    crypto.VAULT_AAD_PASSWORD,
                 )
                 vault = json.loads(vault_bytes.decode("utf-8"))
                 sig_priv = crypto.b64_decode(vault["ik_sig_priv_b64"])
@@ -684,6 +823,7 @@ class CampfireClient:
         *,
         device_id: str | None = None,
         device_label: str = "campfire-bot",
+        label_key: bytes | None = None,
     ) -> dict[str, Any]:
         """Ensure this bot's assigned PQ device keypair is registered with the server."""
         if self.sig_keypair is None or self.kem_keypair is None:
@@ -711,9 +851,17 @@ class CampfireClient:
             self.sig_keypair.public_key,
             self.kem_keypair.public_key,
         )
+        actual_label_key = (
+            label_key
+            if label_key is not None
+            else crypto.derive_bot_device_label_key(self.kem_keypair.private_key)
+        )
+        encrypted_label = crypto.VaultManager.encrypt_device_label(
+            actual_label_key, self.device_id, device_label
+        )
         body = {
             "device_id": self.device_id,
-            "device_label_ciphertext": crypto.b64_encode(device_label.encode("utf-8")),
+            "device_label_ciphertext": crypto.b64_encode(encrypted_label),
             "ik_sig_pub": crypto.b64_encode(self.sig_keypair.public_key),
             "dk_kem_pub": crypto.b64_encode(self.kem_keypair.public_key),
             "device_self_sig": crypto.b64_encode(device_self_sig),
@@ -755,7 +903,13 @@ class CampfireClient:
     async def get_channel_keys(
         self, channel_id: str, *, verify_tofu: bool = True
     ) -> list[DeviceKey]:
-        rows = (await self._request("GET", f"/api/v1/channels/{channel_id}/keys")).json()
+        rows = (
+            await self._request(
+                "GET",
+                f"/api/v1/channels/{channel_id}/keys",
+                max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+            )
+        ).json()
         return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
 
     async def _fetch_channel_keys_rate_limited(
@@ -784,30 +938,39 @@ class CampfireClient:
         return await task
 
     async def get_dm_keys(self, dm_id: str, *, verify_tofu: bool = True) -> list[DeviceKey]:
-        rows = (await self._request("GET", f"/api/v1/dms/{dm_id}/keys")).json()
+        rows = (
+            await self._request(
+                "GET",
+                f"/api/v1/dms/{dm_id}/keys",
+                max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+            )
+        ).json()
         return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
 
     def _parse_and_verify_device_keys(
         self, rows: list[dict[str, Any]], *, verify_tofu: bool
     ) -> list[DeviceKey]:
         keys: list[DeviceKey] = []
-        for r in rows:
-            dk = DeviceKey(
-                user_id=str(r["user_id"]),
-                username=str(r.get("username", "")),
-                device_id=str(r["device_id"]),
-                ik_sig_pub=crypto.b64_decode(str(r["ik_sig_pub"])),
-                dk_kem_pub=crypto.b64_decode(str(r["dk_kem_pub"])),
-                device_self_sig=crypto.b64_decode(str(r["device_self_sig"])),
-                fingerprint_sha384=str(r["fingerprint_sha384"]),
-                is_bot=bool(r.get("is_bot", False)),
-                home_domain=str(r["home_domain"]) if r.get("home_domain") is not None else None,
-                is_guest=bool(r.get("is_guest", False)),
-            )
-            if verify_tofu:
-                self.tofu.verify_device_key(dk)
-            self._device_key_cache[dk.device_id.lower()] = dk
-            keys.append(dk)
+        with self.tofu.batch():
+            for r in rows:
+                dk = DeviceKey(
+                    user_id=str(r["user_id"]),
+                    username=str(r.get("username", "")),
+                    device_id=str(r["device_id"]),
+                    ik_sig_pub=crypto.b64_decode(str(r["ik_sig_pub"])),
+                    dk_kem_pub=crypto.b64_decode(str(r["dk_kem_pub"])),
+                    device_self_sig=crypto.b64_decode(str(r["device_self_sig"])),
+                    fingerprint_sha384=str(r["fingerprint_sha384"]),
+                    is_bot=bool(r.get("is_bot", False)),
+                    home_domain=(
+                        str(r["home_domain"]) if r.get("home_domain") is not None else None
+                    ),
+                    is_guest=bool(r.get("is_guest", False)),
+                )
+                if verify_tofu:
+                    self.tofu.verify_device_key(dk)
+                self._device_key_cache[dk.device_id.lower()] = dk
+                keys.append(dk)
         return keys
 
     async def create_epoch(
@@ -840,15 +1003,17 @@ class CampfireClient:
         if self.sig_keypair is None:
             raise CampfireClientError("sig_keypair is required to sign CEK envelopes")
         actual_cek = os.urandom(crypto.AES256GCM_KEY_LEN) if cek is None else cek
-        peer_keys = (
-            recipients
-            if recipients is not None
-            else await self.get_channel_keys(channel_id, verify_tofu=True)
-        )
+        if recipients is None:
+            # get_channel_keys(verify_tofu=True) verifies each device once with batched TOFU flush.
+            peer_keys = await self.get_channel_keys(channel_id, verify_tofu=True)
+        else:
+            peer_keys = recipients
+            with self.tofu.batch():
+                for dk in peer_keys:
+                    # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
+                    self.tofu.verify_device_key(dk)
         envelopes: list[dict[str, str]] = []
         for dk in peer_keys:
-            # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
-            self.tofu.verify_device_key(dk)
             wrapped = crypto.wrap_cek_envelope(
                 cek=actual_cek,
                 channel_id=channel_id,
@@ -866,15 +1031,17 @@ class CampfireClient:
                     "sender_sig": crypto.b64_encode(wrapped.sender_sig),
                 }
             )
-        if envelopes:
+        for offset in range(0, len(envelopes), CEK_ENVELOPE_UPLOAD_BATCH_SIZE):
+            batch = envelopes[offset : offset + CEK_ENVELOPE_UPLOAD_BATCH_SIZE]
             await self._request(
                 "POST",
                 f"/api/v1/channels/{channel_id}/envelopes",
                 json_body={
                     "epoch": epoch,
                     "sender_device_id": self.device_id,
-                    "envelopes": envelopes,
+                    "envelopes": batch,
                 },
+                retry_on_429=True,
             )
         self.set_channel_cek(channel_id, epoch, actual_cek)
         return actual_cek
@@ -883,82 +1050,89 @@ class CampfireClient:
         self,
         channel_id: str,
         *,
-        since_epoch: int = 1,
+        since_epoch: int | None = None,
         verify_tofu: bool = True,
     ) -> dict[int, bytes]:
         """Fetch CEK envelopes addressed to this device, verify signatures & TOFU, and cache."""
         if self.kem_keypair is None:
             raise CampfireClientError("kem_keypair is required to unwrap CEK envelopes")
+        if since_epoch is None:
+            latest = self.get_latest_channel_cek(channel_id)
+            effective_since = (latest[0] + 1) if latest is not None else 1
+        else:
+            effective_since = since_epoch
         rows = (
             await self._request(
                 "GET",
                 f"/api/v1/channels/{channel_id}/envelopes/me",
-                params={"device_id": self.device_id, "since_epoch": since_epoch},
+                params={"device_id": self.device_id, "since_epoch": effective_since},
             )
         ).json()
         unwrapped_map: dict[int, bytes] = {}
-        for r in rows:
-            env = CekEnvelope(
-                channel_id=str(r["channel_id"]),
-                epoch=int(r["epoch"]),
-                sender_user_id=str(r["sender_user_id"]),
-                sender_device_id=str(r["sender_device_id"]),
-                sender_ik_sig_pub=crypto.b64_decode(str(r["sender_ik_sig_pub"])),
-                recipient_device_id=str(r["recipient_device_id"]),
-                kem_ciphertext=crypto.b64_decode(str(r["kem_ciphertext"])),
-                wrapped_cek=crypto.b64_decode(str(r["wrapped_cek"])),
-                sender_sig=crypto.b64_decode(str(r["sender_sig"])),
-            )
-            if verify_tofu:
-                raw_dk_kem = r.get("sender_dk_kem_pub")
-                raw_self_sig = r.get("sender_device_self_sig")
-                if isinstance(raw_dk_kem, str) and isinstance(raw_self_sig, str):
-                    sender_dk_kem = crypto.b64_decode(raw_dk_kem)
-                    sender_self_sig = crypto.b64_decode(raw_self_sig)
-                    if not crypto.verify_device_self_sig(
-                        env.sender_device_id,
-                        env.sender_ik_sig_pub,
-                        sender_dk_kem,
-                        sender_self_sig,
-                    ):
-                        raise TofuKeyMismatchError(
-                            f"Envelope sender device {env.sender_device_id} failed "
-                            "device_self_sig verification"
-                        )
-                    fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
-                    self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
-                else:
-                    cached = self._device_key_cache.get(env.sender_device_id.lower())
-                    if cached is None:
-                        await self._fetch_channel_keys_rate_limited(
-                            env.channel_id, verify_tofu=True
-                        )
+        with self.tofu.batch():
+            for r in rows:
+                env = CekEnvelope(
+                    channel_id=str(r["channel_id"]),
+                    epoch=int(r["epoch"]),
+                    sender_user_id=str(r["sender_user_id"]),
+                    sender_device_id=str(r["sender_device_id"]),
+                    sender_ik_sig_pub=crypto.b64_decode(str(r["sender_ik_sig_pub"])),
+                    recipient_device_id=str(r["recipient_device_id"]),
+                    kem_ciphertext=crypto.b64_decode(str(r["kem_ciphertext"])),
+                    wrapped_cek=crypto.b64_decode(str(r["wrapped_cek"])),
+                    sender_sig=crypto.b64_decode(str(r["sender_sig"])),
+                )
+                if verify_tofu:
+                    raw_dk_kem = r.get("sender_dk_kem_pub")
+                    raw_self_sig = r.get("sender_device_self_sig")
+                    if isinstance(raw_dk_kem, str) and isinstance(raw_self_sig, str):
+                        sender_dk_kem = crypto.b64_decode(raw_dk_kem)
+                        sender_self_sig = crypto.b64_decode(raw_self_sig)
+                        if not crypto.verify_device_self_sig(
+                            env.sender_device_id,
+                            env.sender_ik_sig_pub,
+                            sender_dk_kem,
+                            sender_self_sig,
+                        ):
+                            raise TofuKeyMismatchError(
+                                f"Envelope sender device {env.sender_device_id} failed "
+                                "device_self_sig verification"
+                            )
+                        fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
+                        self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
+                    else:
                         cached = self._device_key_cache.get(env.sender_device_id.lower())
-                    if cached is None:
-                        raise TofuKeyMismatchError(
-                            f"Cannot verify device_self_sig for envelope sender "
-                            f"{env.sender_device_id}: not present in channel keys"
-                        )
-                    if cached.ik_sig_pub != env.sender_ik_sig_pub:
-                        raise TofuKeyMismatchError(
-                            f"Envelope sender_ik_sig_pub mismatch for device {env.sender_device_id}"
-                        )
-                    fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
-                    self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
-            cek = crypto.unwrap_cek_envelope(
-                channel_id=env.channel_id,
-                epoch=env.epoch,
-                sender_device_id=env.sender_device_id,
-                recipient_device_id=env.recipient_device_id,
-                recipient_dk_kem_priv=self.kem_keypair.private_key,
-                sender_ik_sig_pub=env.sender_ik_sig_pub,
-                kem_ciphertext=env.kem_ciphertext,
-                wrapped_cek=env.wrapped_cek,
-                sender_sig=env.sender_sig,
-                recipient_dk_kem_pub=self.kem_keypair.public_key,
-            )
-            self.set_channel_cek(env.channel_id, env.epoch, cek)
-            unwrapped_map[env.epoch] = cek
+                        if cached is None:
+                            await self._fetch_channel_keys_rate_limited(
+                                env.channel_id, verify_tofu=True
+                            )
+                            cached = self._device_key_cache.get(env.sender_device_id.lower())
+                        if cached is None:
+                            raise TofuKeyMismatchError(
+                                f"Cannot verify device_self_sig for envelope sender "
+                                f"{env.sender_device_id}: not present in channel keys"
+                            )
+                        if cached.ik_sig_pub != env.sender_ik_sig_pub:
+                            raise TofuKeyMismatchError(
+                                f"Envelope sender_ik_sig_pub mismatch for device "
+                                f"{env.sender_device_id}"
+                            )
+                        fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
+                        self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
+                cek = crypto.unwrap_cek_envelope(
+                    channel_id=env.channel_id,
+                    epoch=env.epoch,
+                    sender_device_id=env.sender_device_id,
+                    recipient_device_id=env.recipient_device_id,
+                    recipient_dk_kem_priv=self.kem_keypair.private_key,
+                    sender_ik_sig_pub=env.sender_ik_sig_pub,
+                    kem_ciphertext=env.kem_ciphertext,
+                    wrapped_cek=env.wrapped_cek,
+                    sender_sig=env.sender_sig,
+                    recipient_dk_kem_pub=self.kem_keypair.public_key,
+                )
+                self.set_channel_cek(env.channel_id, env.epoch, cek)
+                unwrapped_map[env.epoch] = cek
         return unwrapped_map
 
     # ------------------------------------------------------------------
@@ -1127,6 +1301,7 @@ class CampfireClient:
         *,
         before: str | None = None,
         limit: int = 50,
+        require_valid_signature: bool = True,
     ) -> list[DecryptedMessage]:
         params: dict[str, Any] = {"limit": limit}
         if before:
@@ -1140,15 +1315,26 @@ class CampfireClient:
         for r in rows:
             if r.get("deleted_at") is not None:
                 continue
-            messages.append(await self.decrypt_message_payload(r))
+            messages.append(
+                await self.decrypt_message_payload(
+                    r, require_valid_signature=require_valid_signature
+                )
+            )
         return messages
 
-    async def decrypt_message_payload(self, row: Mapping[str, Any]) -> DecryptedMessage:
+    async def decrypt_message_payload(
+        self,
+        row: Mapping[str, Any],
+        *,
+        require_valid_signature: bool = True,
+    ) -> DecryptedMessage:
         channel_id = str(row["channel_id"])
         epoch = int(row["epoch"])
         cek = self.get_channel_cek(channel_id, epoch)
         if cek is None:
-            await self.fetch_and_unwrap_envelopes(channel_id, since_epoch=1)
+            latest = self.get_latest_channel_cek(channel_id)
+            since_epoch = (latest[0] + 1) if (latest is not None and epoch > latest[0]) else 1
+            await self.fetch_and_unwrap_envelopes(channel_id, since_epoch=since_epoch)
             cek = self.get_channel_cek(channel_id, epoch)
         if cek is None:
             raise MissingChannelKeyError(
@@ -1160,7 +1346,18 @@ class CampfireClient:
         reply_to_id = row.get("reply_to_id")
         nonce = crypto.b64_decode(str(row["nonce"]))
         ciphertext = crypto.b64_decode(str(row["ciphertext"]))
-        sender_sig = crypto.b64_decode(str(row["sender_sig"]))
+        raw_sig = row.get("sender_sig")
+        if isinstance(raw_sig, str) and raw_sig:
+            try:
+                sender_sig = crypto.b64_decode(raw_sig)
+            except Exception as exc:
+                if require_valid_signature:
+                    raise crypto.CampfireCryptoError(
+                        f"Malformed sender_sig on message {msg_id}"
+                    ) from exc
+                sender_sig = b""
+        else:
+            sender_sig = b""
         aad = crypto.build_message_aad(channel_id, msg_id, author_id, epoch, reply_to_id)
 
         sig_valid = False
@@ -1168,9 +1365,15 @@ class CampfireClient:
         if sender_key is None:
             await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
             sender_key = self._device_key_cache.get(sender_device_id.lower())
-        if sender_key is not None:
+        if sender_key is not None and sender_sig:
             sig_valid = crypto.verify_message_sig(
                 sender_key.ik_sig_pub, aad, nonce, ciphertext, sender_sig
+            )
+
+        if require_valid_signature and not sig_valid:
+            raise crypto.CampfireCryptoError(
+                f"Message {msg_id} from device {sender_device_id} failed hybrid "
+                "Ed25519+ML-DSA-65 signature verification"
             )
 
         plaintext = crypto.decrypt_message(
@@ -1631,7 +1834,14 @@ class CampfireClient:
             timeout=self._http.timeout,
             follow_redirects=False,
         ) as nexus_http:
-            resp = await nexus_http.get(target_url, params=params, headers={})
+            resp = await _stream_request_capped(
+                nexus_http,
+                "GET",
+                target_url,
+                headers={},
+                params=params,
+                max_bytes=MAX_HTTP_RESPONSE_BYTES,
+            )
         resp.raise_for_status()
         data = resp.json()
 
@@ -1739,10 +1949,19 @@ class CampfireClient:
         if not self._access_token:
             raise CampfireClientError("No access_token or bot_token configured for WebSocket auth")
         target = validate_ws_url(ws_url or _http_to_ws_url(self.base_url))
-        async with websockets.connect(target) as ws:
+        async with websockets.connect(target, max_size=MAX_WS_FRAME_BYTES) as ws:
             # First-frame auth only — token never appears in URL or logs.
             await ws.send(json.dumps({"type": "auth", "token": self._access_token}))
             auth_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            auth_len = (
+                len(auth_raw)
+                if isinstance(auth_raw, (bytes, bytearray))
+                else len(auth_raw.encode("utf-8"))
+            )
+            if auth_len > MAX_WS_FRAME_BYTES:
+                raise CampfireClientError(
+                    f"WebSocket frame exceeds maximum size of {MAX_WS_FRAME_BYTES} bytes"
+                )
             auth_frame = json.loads(auth_raw)
             if not isinstance(auth_frame, dict) or auth_frame.get("type") != "auth_ok":
                 raise CampfireClientError("WebSocket first-frame authentication rejected")
@@ -1758,6 +1977,15 @@ class CampfireClient:
                 except TimeoutError:
                     await ws.send(json.dumps({"type": "ping"}))
                     continue
+                raw_len = (
+                    len(raw)
+                    if isinstance(raw, (bytes, bytearray))
+                    else len(raw.encode("utf-8"))
+                )
+                if raw_len > MAX_WS_FRAME_BYTES:
+                    raise CampfireClientError(
+                        f"WebSocket frame exceeds maximum size of {MAX_WS_FRAME_BYTES} bytes"
+                    )
                 frame = json.loads(raw)
                 if isinstance(frame, dict):
                     yield frame
