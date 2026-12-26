@@ -31,6 +31,7 @@ from campfire_sdk import (
 CANONICAL_PARITY_OBJ: dict[str, Any] = {
     "z": 1,
     "a": "hello",
+    "ctrl": "\x00\x1f\x7f",
     "emoji": "Campfire 🔥🌲✨",
     "accent": "café naïve — résumé",
     "nested": {"b": [True, False, None, 0, 42], "a": "line1\nline2\t\"quoted\"\\"},
@@ -39,6 +40,7 @@ CANONICAL_PARITY_OBJ: dict[str, Any] = {
 }
 CANONICAL_PARITY_EXPECTED = (
     '{"a":"hello","accent":"caf\\u00e9 na\\u00efve \\u2014 r\\u00e9sum\\u00e9",'
+    '"ctrl":"\\u0000\\u001f\\u007f",'
     '"emoji":"Campfire \\ud83d\\udd25\\ud83c\\udf32\\u2728",'
     '"nested":{"a":"line1\\nline2\\t\\"quoted\\"\\\\","b":[true,false,null,0,42]},'
     '"z":1,"\\ue000_pua":"bmp_high","\\ud83d\\udd25_key":"astral"}'
@@ -137,6 +139,7 @@ def test_verify_server_card_envelope_valid_and_emoji() -> None:
     assert isinstance(verified.card, ServerCard)
     assert verified.domain == "alpha.example"
     assert verified.fingerprint_sha384 == fp
+    assert verified.signature_verified is True
     assert verified.card.community_name == "Alpha Campfire 🔥"
     assert len(verified.card.listed_rooms) == 1
     assert isinstance(verified.card.listed_rooms[0], ListedRoomSummary)
@@ -292,7 +295,7 @@ async def test_client_discovery_methods_and_nexus_bearer_isolation() -> None:
                     "cards": [card_a, card_b, card_c_tampered],
                     "edges": [{"source": "alpha.example", "target": "beta.example"}],
                     "total": 2,
-                    "generated_at": 1766782800,
+                    "generated_at": "2026-12-26T21:00:00Z",
                 },
             )
         return httpx.Response(404, json={"detail": "not_found"})
@@ -339,16 +342,91 @@ async def test_client_discovery_methods_and_nexus_bearer_isolation() -> None:
             min_open_seats=1,
             limit=25,
             offset=0,
+            transport=transport,
         )
         assert isinstance(nexus, NexusDirectoryResponse)
         assert [c.domain for c in nexus.cards] == ["alpha.example", "beta.example"]
+        assert all(c.signature_verified is True for c in nexus.cards)
         assert nexus.edges == (NexusEdge(source="alpha.example", target="beta.example"),)
         assert nexus.total == 2
-        assert nexus.generated_at == 1766782800
+        assert nexus.generated_at == "2026-12-26T21:00:00Z"
 
         nexus_urls = [u for u in seen_auth_headers if u.startswith("https://nexus.example/")]
         assert len(nexus_urls) == 1
         assert seen_auth_headers[nexus_urls[0]] is None
+
+        # 6. verify_cards=False explicitly marks cards as signature_verified=False
+        unverified_nexus = await client.fetch_nexus_directory(
+            "https://nexus.example",
+            verify_cards=False,
+            transport=transport,
+        )
+        assert len(unverified_nexus.cards) == 3
+        assert all(c.signature_verified is False for c in unverified_nexus.cards)
+
+        unverified_dir = await client.get_federation_directory(verify=False)
+        assert unverified_dir.local_card is not None
+        assert unverified_dir.local_card.signature_verified is False
+
+        # 7. Reject non-ISO generated_at from Nexus directory
+        bad_ts_transport = httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"cards": [], "edges": [], "total": 0, "generated_at": 1766782800},
+            )
+        )
+        with pytest.raises(CampfireClientError, match="generated_at"):
+            await client.fetch_nexus_directory(
+                "https://nexus.example",
+                transport=bad_ts_transport,
+            )
+
+
+@pytest.mark.asyncio
+async def test_fetch_nexus_directory_uses_isolated_client_without_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When transport=None, fetch_nexus_directory creates a fresh AsyncClient."""
+    created_clients: list[dict[str, Any]] = []
+    real_async_client = httpx.AsyncClient
+    mock_nexus_transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            json={
+                "cards": [],
+                "edges": [],
+                "total": 0,
+                "generated_at": "2026-12-26T21:00:00Z",
+            },
+        )
+    )
+
+    class _SpyAsyncClient(real_async_client):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            created_clients.append(dict(kwargs))
+            kwargs["transport"] = mock_nexus_transport
+            super().__init__(*args, **kwargs)
+
+    async with CampfireClient(
+        "https://alpha.example",
+        access_token="home-secret-token",
+    ) as client:
+        # Poison home client cookies/headers — must never leak to Nexus relay.
+        client._http.cookies.set("session_cookie", "top-secret-cookie", domain="nexus.example")
+        client._http.headers["X-Home-Secret"] = "must-not-leak"
+
+        async def _forbid_home_get(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("fetch_nexus_directory must not reuse self._http")
+
+        monkeypatch.setattr(client._http, "get", _forbid_home_get)
+        monkeypatch.setattr(httpx, "AsyncClient", _SpyAsyncClient)
+
+        res = await client.fetch_nexus_directory("https://nexus.example")
+        assert res.total == 0
+        assert res.generated_at == "2026-12-26T21:00:00Z"
+        assert len(created_clients) == 1
+        assert created_clients[0]["follow_redirects"] is False
+        assert created_clients[0]["transport"] is None
 
 
 @pytest.mark.asyncio
@@ -586,6 +664,25 @@ async def test_live_asgi_integration_campfire_server_and_nexus(tmp_path: Path) -
             pub_row.is_listed = True
             s.commit()
 
+        # Seed a real listed federated_public forest room on Beta too
+        with db_b.sync_session() as s:
+            s.add(
+                Channel(
+                    id=uuid4(),
+                    name="pine-clearing",
+                    type="campfire",
+                    position=0,
+                    is_private=False,
+                    current_key_epoch=1,
+                    max_occupants=12,
+                    scene_id="retro_forest_camp_2d_v1",
+                    theme_tag="forest",
+                    federation_access="federated_public",
+                    is_listed=True,
+                )
+            )
+            s.commit()
+
         # Fetch Beta's real server card and seed Alpha's 1-hop gossip cache
         async with httpx.AsyncClient(transport=tr_b, base_url="https://beta.local") as http_b:
             beta_card_resp = await http_b.get("/api/v1/federation/card")
@@ -629,28 +726,63 @@ async def test_live_asgi_integration_campfire_server_and_nexus(tmp_path: Path) -
             assert directory.cards[0].hop_distance == 1
             assert directory.cards[0].card.domain == "beta.local"
 
-            # Now stand up a real campfire-nexus app, seed verified v0.11 envelopes into
-            # DirectoryListing (note: campfire-nexus /checkin currently expects int epoch
-            # issued_at/expires_at while campfire-server v0.11 emits ISO-8601 UTC strings),
-            # and query GET /api/v1/nexus/directory via client_a.fetch_nexus_directory()!
-            from campfire_nexus.models import DirectoryListing
+            # Now stand up a real campfire-nexus app, wire live ASGI callbacks in both
+            # directions (campfire-server -> POST /api/v1/nexus/checkin & /telemetry,
+            # campfire-nexus -> GET /api/v1/info ownership callback), and query
+            # GET /api/v1/nexus/directory via client_a.fetch_nexus_directory().
+            from campfire_nexus.transport import NexusHttpResponse
+            from campfire_server.db.models import FederatedPeer
+            from campfire_server.federation.discovery import checkin_to_nexus
+            from campfire_server.federation.transport import FederationHttpResponse
 
-            card_a_linked = _make_signed_server_card(
-                app_a.state.server_identity,
-                domain="alpha.local",
-                community_name="Camp Alpha 🔥",
-                description="Cozy café & pines",
-                tags=["cozy", "retro-gaming"],
-                linked_portals=["beta.local"],
-            )
-            card_b_linked = _make_signed_server_card(
-                app_b.state.server_identity,
-                domain="beta.local",
-                community_name="Camp Beta",
-                description="Late-night chiptunes",
-                tags=["music", "retro-gaming"],
-                linked_portals=["alpha.local"],
-            )
+            # Seed mutual FederatedPeer rows so signed Server Cards advertise mutual portals.
+            for db, peer_app in ((db_a, app_b), (db_b, app_a)):
+                p_dom = peer_app.state.settings.home_domain
+                p_pub = peer_app.state.server_identity.public_key
+                with db.sync_session() as s:
+                    s.add(
+                        FederatedPeer(
+                            domain=p_dom,
+                            base_url=f"https://{p_dom}",
+                            community_name=peer_app.state.settings.community_name,
+                            server_sig_public_key=p_pub,
+                            fingerprint_sha384=crypto.sig_fingerprint_sha384(p_pub).hex().lower(),
+                            status="peered",
+                        )
+                    )
+                    cfg_row = s.get(ServerSettings, 1)
+                    assert cfg_row is not None
+                    cfg_row.nexus_url = "https://nexus.example"
+                    cfg_row.nexus_list_publicly = True
+                    cfg_row.telemetry_opt_in = True
+                    s.commit()
+
+            origin_transports = {
+                "alpha.local": tr_a,
+                "beta.local": tr_b,
+            }
+
+            class _AsgiNexusCallbackClient:
+                async def get(
+                    self,
+                    url: str,
+                    *,
+                    headers: dict[str, str] | None = None,
+                    allowlist: tuple[str, ...] = (),
+                    timeout: float = 8.0,
+                    max_bytes: int = 512 * 1024,
+                ) -> NexusHttpResponse:
+                    from urllib.parse import urlsplit
+
+                    parsed = urlsplit(url)
+                    tr = origin_transports[parsed.hostname or ""]
+                    async with httpx.AsyncClient(transport=tr) as hc:
+                        resp = await hc.get(url, headers=headers or {})
+                    return NexusHttpResponse(
+                        status_code=resp.status_code,
+                        headers=dict(resp.headers),
+                        content=resp.content,
+                    )
 
             nexus_app = create_nexus_app(
                 NexusSettings(
@@ -661,39 +793,56 @@ async def test_live_asgi_integration_campfire_server_and_nexus(tmp_path: Path) -
                     NEXUS_ALLOWLIST="alpha.local,beta.local",
                     NEXUS_AUTO_CREATE_TABLES=True,
                 ),
+                http_client=_AsgiNexusCallbackClient(),
             )
             async with nexus_app.router.lifespan_context(nexus_app):
-                now_epoch = int(datetime.now(UTC).timestamp())
-                with nexus_app.state.session_factory() as ns:
-                    for app_ref, env in ((app_a, card_a_linked), (app_b, card_b_linked)):
-                        c = env["card"]
-                        ns.add(
-                            DirectoryListing(
-                                domain=c["domain"],
-                                api_base_url=c["api_base_url"],
-                                community_name=c["community_name"],
-                                description=c["description"],
-                                tags_json=c["tags"],
-                                public_link=c["public_link"],
-                                require_invite=c["require_invite"],
-                                server_sig_public_key=app_ref.state.server_identity.public_key,
-                                server_sig_fingerprint_sha384=c["server_sig_fingerprint_sha384"],
-                                listed_rooms_json=c["listed_rooms"],
-                                linked_portals_json=c["linked_portals"],
-                                card_envelope_json=env,
-                                status="active",
-                                issued_at=now_epoch,
-                                expires_at=now_epoch + 3600,
-                                verified_at=now_epoch,
-                                last_checkin_at=now_epoch,
-                                created_at=now_epoch,
-                                updated_at=now_epoch,
-                            )
-                        )
-                    ns.commit()
-
                 nexus_tr = httpx.ASGITransport(app=nexus_app)
-                # Query live Nexus relay via SDK client (and wrap transport to prove no Bearer)
+
+                class _AsgiFederationClient:
+                    async def request(
+                        self,
+                        method: str,
+                        url: str,
+                        *,
+                        headers: dict[str, str] | None = None,
+                        content: bytes | None = None,
+                        allowlist: tuple[str, ...] = (),
+                        timeout: float = 10.0,
+                        max_bytes: int = 512 * 1024,
+                    ) -> FederationHttpResponse:
+                        async with httpx.AsyncClient(transport=nexus_tr) as hc:
+                            resp = await hc.request(
+                                method,
+                                url,
+                                headers=headers or {},
+                                content=content,
+                            )
+                        return FederationHttpResponse(
+                            status_code=resp.status_code,
+                            headers=dict(resp.headers),
+                            content=resp.content,
+                        )
+
+                fed_to_nexus = _AsgiFederationClient()
+                res_a = await checkin_to_nexus(
+                    app_a.state, db_a.session_factory, nexus_client=fed_to_nexus
+                )
+                assert res_a["listed"] is True, res_a
+                assert res_a["listing_status_code"] == 200, res_a
+                assert res_a["telemetry_sent"] is True, res_a
+                assert res_a["telemetry_status_code"] == 200, res_a
+                assert res_a["errors"] == [], res_a
+
+                res_b = await checkin_to_nexus(
+                    app_b.state, db_b.session_factory, nexus_client=fed_to_nexus
+                )
+                assert res_b["listed"] is True, res_b
+                assert res_b["listing_status_code"] == 200, res_b
+                assert res_b["telemetry_sent"] is True, res_b
+                assert res_b["telemetry_status_code"] == 200, res_b
+                assert res_b["errors"] == [], res_b
+
+                # Query live Nexus relay via SDK client (wrap transport to prove no Bearer)
                 captured_headers: list[str | None] = []
 
                 class _HeaderSpyTransport(httpx.AsyncBaseTransport):
@@ -711,10 +860,12 @@ async def test_live_asgi_integration_campfire_server_and_nexus(tmp_path: Path) -
                 assert captured_headers == [None]
                 assert nexus_res.total == 2
                 assert sorted(c.domain for c in nexus_res.cards) == ["alpha.local", "beta.local"]
+                assert all(c.signature_verified is True for c in nexus_res.cards)
                 assert nexus_res.edges == (
                     NexusEdge(source="alpha.local", target="beta.local"),
                 )
-                assert isinstance(nexus_res.generated_at, int)
+                assert isinstance(nexus_res.generated_at, str)
+                crypto._card_parse_utc_iso(nexus_res.generated_at, field_name="generated_at")
     finally:
         db_a.dispose()
         db_b.dispose()

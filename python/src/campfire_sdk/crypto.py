@@ -2095,4 +2095,5 @@ def verify_server_card_envelope(
         issued_at=issued_at,
         expires_at=expires_at,
         raw_card=dict(card),
+        signature_verified=True,
     )

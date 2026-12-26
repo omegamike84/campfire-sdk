@@ -632,6 +632,8 @@ export interface VerifiedServerCard {
   issued_at: Date;
   expires_at: Date;
   raw_card: Record<string, unknown>;
+  /** True when PQ signature verification succeeded; false when fetched with verify=false. */
+  signature_verified?: boolean;
 }
 
 export interface DirectoryCardEntry {
@@ -655,7 +657,8 @@ export interface NexusDirectoryResponse {
   cards: VerifiedServerCard[];
   edges: NexusEdge[];
   total: number;
-  generated_at: number | string;
+  /** ISO-8601 UTC timestamp string returned by campfire-nexus. */
+  generated_at: string;
 }
 
 export interface DecryptedMessage {

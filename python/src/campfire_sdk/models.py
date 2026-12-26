@@ -1014,6 +1014,8 @@ class ServerCard:
 
 @dataclass(frozen=True, slots=True)
 class VerifiedServerCard:
+    """Server Card envelope container; check ``signature_verified`` when verify=False."""
+
     domain: str
     card: ServerCard
     signature: str
@@ -1021,6 +1023,7 @@ class VerifiedServerCard:
     issued_at: datetime
     expires_at: datetime
     raw_card: dict[str, Any] = field(default_factory=dict)
+    signature_verified: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1048,4 +1051,4 @@ class NexusDirectoryResponse:
     cards: tuple[VerifiedServerCard, ...]
     edges: tuple[NexusEdge, ...]
     total: int
-    generated_at: int | str
+    generated_at: str

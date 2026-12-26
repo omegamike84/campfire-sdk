@@ -1540,6 +1540,7 @@ class CampfireClient:
                         card_obj.expires_at, field_name="expires_at"
                     ),
                     raw_card=dict(raw_local["card"]),
+                    signature_verified=False,
                 )
 
         entries: list[DirectoryCardEntry] = []
@@ -1601,7 +1602,12 @@ class CampfireClient:
         now: datetime | int | float | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> NexusDirectoryResponse:
-        """Query an opt-in Nexus directory relay without sending any home Bearer token."""
+        """Query an opt-in Nexus directory relay without sending home auth or cookies.
+
+        Always uses an isolated ``httpx.AsyncClient(follow_redirects=False)`` so home-client
+        headers, Bearer tokens, and cookies can never leak to an external Nexus relay.
+        When ``verify_cards=False``, returned cards carry ``signature_verified=False``.
+        """
         norm_relay = _validate_nexus_relay_url(relay_url)
         target_url = f"{norm_relay}/api/v1/nexus/directory"
 
@@ -1618,21 +1624,14 @@ class CampfireClient:
         if min_open_seats is not None:
             params["min_open_seats"] = int(min_open_seats)
 
-        # Never forward the home server's Authorization Bearer token to a Nexus relay.
-        if transport is not None:
-            async with httpx.AsyncClient(
-                transport=transport,
-                timeout=self._http.timeout,
-                follow_redirects=False,
-            ) as nexus_http:
-                resp = await nexus_http.get(target_url, params=params, headers={})
-        else:
-            resp = await self._http.get(
-                target_url,
-                params=params,
-                headers={},
-                follow_redirects=False,
-            )
+        # Always isolate Nexus requests in a fresh AsyncClient so home-client
+        # Authorization headers, default headers, and cookies can never leak.
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=self._http.timeout,
+            follow_redirects=False,
+        ) as nexus_http:
+            resp = await nexus_http.get(target_url, params=params, headers={})
         resp.raise_for_status()
         data = resp.json()
 
@@ -1670,6 +1669,7 @@ class CampfireClient:
                             card_obj.expires_at, field_name="expires_at"
                         ),
                         raw_card=dict(raw_card),
+                        signature_verified=False,
                     )
                 )
 
@@ -1678,12 +1678,16 @@ class CampfireClient:
             for e in data.get("edges", ())
             if isinstance(e, dict) and "source" in e and "target" in e
         )
-        raw_generated_at = data.get("generated_at", 0)
-        generated_at: int | str = (
-            raw_generated_at
-            if isinstance(raw_generated_at, (int, str)) and not isinstance(raw_generated_at, bool)
-            else str(raw_generated_at)
-        )
+        raw_generated_at = data.get("generated_at")
+        if not isinstance(raw_generated_at, str) or not raw_generated_at.strip():
+            raise CampfireClientError(
+                "Nexus directory response missing ISO-8601 UTC generated_at string"
+            )
+        generated_at = raw_generated_at.strip()
+        try:
+            crypto._card_parse_utc_iso(generated_at, field_name="generated_at")
+        except crypto.CampfireCryptoError as exc:
+            raise CampfireClientError(str(exc)) from exc
         return NexusDirectoryResponse(
             cards=tuple(cards),
             edges=edges,

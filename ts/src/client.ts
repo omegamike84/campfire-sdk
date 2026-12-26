@@ -601,6 +601,7 @@ export class CampfireClient {
           issued_at: crypto.parseCardUtcIso(cardObj.issued_at, "issued_at"),
           expires_at: crypto.parseCardUtcIso(cardObj.expires_at, "expires_at"),
           raw_card: { ...(cardObj as unknown as Record<string, unknown>) },
+          signature_verified: false,
         };
       }
     }
@@ -655,7 +656,8 @@ export class CampfireClient {
   }
 
   /**
-   * Query an opt-in Nexus directory relay without sending any home Bearer token.
+   * Query an opt-in Nexus directory relay without sending any home Bearer token or cookies.
+   * When `verifyCards` is `false`, returned card objects carry `signature_verified: false`.
    */
   async fetchNexusDirectory(
     relayUrl: string,
@@ -686,10 +688,11 @@ export class CampfireClient {
     const targetUrl = `${normRelay}/api/v1/nexus/directory?${params.toString()}`;
     const fetcher = options.fetchImpl ?? this.fetchImpl;
 
-    // Never send the home server's Authorization Bearer token to a Nexus relay.
+    // Never send the home server's Authorization Bearer token or cookies to a Nexus relay.
     const resp = await fetcher(targetUrl, {
       method: "GET",
       headers: {},
+      credentials: "omit",
       redirect: "manual",
     });
     if (!resp.ok) {
@@ -736,6 +739,7 @@ export class CampfireClient {
             issued_at: crypto.parseCardUtcIso(cardObj.issued_at, "issued_at"),
             expires_at: crypto.parseCardUtcIso(cardObj.expires_at, "expires_at"),
             raw_card: { ...(cardObj as unknown as Record<string, unknown>) },
+            signature_verified: false,
           });
         }
       }
@@ -753,10 +757,17 @@ export class CampfireClient {
     }
 
     const rawGeneratedAt = data.generated_at;
-    const generatedAt: number | string =
-      typeof rawGeneratedAt === "number" || typeof rawGeneratedAt === "string"
-        ? rawGeneratedAt
-        : 0;
+    if (typeof rawGeneratedAt !== "string" || !rawGeneratedAt.trim()) {
+      throw new CampfireClientError(
+        "Nexus directory response missing ISO-8601 UTC generated_at string",
+      );
+    }
+    const generatedAt = rawGeneratedAt.trim();
+    try {
+      crypto.parseCardUtcIso(generatedAt, "generated_at");
+    } catch (err) {
+      throw new CampfireClientError(err instanceof Error ? err.message : "Invalid generated_at");
+    }
 
     return {
       cards,

@@ -935,7 +935,7 @@ Discovery is opt-in and off by default. A Server Card contains only public serve
 
 - **Signature Domain:** `b"campfire-server-card-v1|"` (`SERVER_CARD_SIG_DOMAIN`)
 - **Envelope Shape:** `{"card": { ... }, "signature": "<base64 3373 bytes>"}`
-- **Canonical Bytes:** Compact ASCII JSON with keys sorted by Unicode code point and no spaces (`canonical_json_compact()` in Python, `canonicalJsonCompact()` in TypeScript). Non-ASCII characters (including emoji) are escaped as lowercase `\uXXXX` (UTF-16 surrogate pairs for astral characters).
+- **Canonical Bytes:** Compact ASCII JSON with keys sorted by Unicode code point and no spaces (`canonical_json_compact()` in Python, `canonicalJsonCompact()` in TypeScript). ASCII control characters (`\x00`–`\x1f` and DEL `\x7f`) and non-ASCII characters (including emoji) are escaped as lowercase `\uXXXX` (except standard escapes `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`; UTF-16 surrogate pairs are used for astral characters).
 - **Card Bounds:** `schema_version == 1`, `0 < (expires_at - issued_at) <= 86400`, `issued_at <= now + 300s`, `tags <= 12`, `listed_rooms <= 32`, `linked_portals <= 64`, `public_link` is `null` or `https://` (`<= 512` chars).
 - **Origin & PQ Checks:** `api_base_url` host must match `domain` and use `https://` (unless explicitly allowlisted). `server_sig_public_key` must decode to 1984 bytes and match the 96-char lowercase hex `server_sig_fingerprint_sha384`.
 
@@ -1013,7 +1013,7 @@ console.log("Canonical bytes length:", Buffer.byteLength(canonical, "utf8"));
 
 - Always verify the Hybrid `Ed25519 + ML-DSA-65` signature before showing a server card in a UI or trusting its `api_base_url`.
 - `get_federation_directory()` and `fetch_nexus_directory()` skip tampered, expired, or invalid peer cards when verification is enabled (default).
-- `fetch_nexus_directory()` rejects non-HTTPS relay URLs (except `localhost`, `127.0.0.1`, and `::1`), disables redirects, and never sends your home server `Authorization` header to the Nexus relay.
+- `fetch_nexus_directory()` rejects non-HTTPS relay URLs (except `localhost`, `127.0.0.1`, and `::1`), disables redirects, uses an isolated HTTP client (`credentials: "omit"` in TypeScript, fresh `httpx.AsyncClient` in Python), and never sends your home server `Authorization` header or cookies to the Nexus relay. When verification is disabled (`verify_cards=False` / `verifyCards: false`), returned card records set `signature_verified` to `false`.
 
 ---
 

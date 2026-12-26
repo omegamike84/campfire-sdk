@@ -8,6 +8,7 @@ import { CampfireClient, CampfireClientError, crypto } from "../src/index.ts";
 const CANONICAL_PARITY_OBJ = {
   z: 1,
   a: "hello",
+  ctrl: "\u0000\u001f\u007f",
   emoji: "Campfire 🔥🌲✨",
   accent: "café naïve — résumé",
   nested: { b: [true, false, null, 0, 42], a: 'line1\nline2\t"quoted"\\' },
@@ -16,6 +17,7 @@ const CANONICAL_PARITY_OBJ = {
 };
 const CANONICAL_PARITY_EXPECTED =
   '{"a":"hello","accent":"caf\\u00e9 na\\u00efve \\u2014 r\\u00e9sum\\u00e9",' +
+  '"ctrl":"\\u0000\\u001f\\u007f",' +
   '"emoji":"Campfire \\ud83d\\udd25\\ud83c\\udf32\\u2728",' +
   '"nested":{"a":"line1\\nline2\\t\\"quoted\\"\\\\","b":[true,false,null,0,42]},' +
   '"z":1,"\\ue000_pua":"bmp_high","\\ud83d\\udd25_key":"astral"}';
@@ -107,6 +109,7 @@ test("verifyServerCardEnvelope accepts valid emoji card and rejects invalid enve
   });
   assert.equal(verified.domain, "alpha.example");
   assert.equal(verified.fingerprint_sha384, fp);
+  assert.equal(verified.signature_verified, true);
   assert.equal(verified.card.community_name, "Alpha Campfire 🔥");
   assert.equal(verified.card.listed_rooms.length, 1);
 
@@ -212,10 +215,13 @@ test("CampfireClient discovery methods enforce HTTPS & Nexus Bearer token isolat
   cardCTampered.card.community_name = "TAMPERED";
 
   const seenAuth = new Map<string, string | null>();
+  const seenFetchInit = new Map<string, RequestInit | undefined>();
+  const generatedAtIso = "2026-12-26T21:00:00Z";
   const mockFetch: typeof fetch = async (input, init) => {
     const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const headers = new Headers(init?.headers);
     seenAuth.set(urlStr, headers.get("authorization"));
+    seenFetchInit.set(urlStr, init);
     const url = new URL(urlStr);
 
     if (url.pathname === "/api/v1/federation/card") {
@@ -240,7 +246,7 @@ test("CampfireClient discovery methods enforce HTTPS & Nexus Bearer token isolat
           cards: [cardA, cardB, cardCTampered],
           edges: [{ source: "alpha.example", target: "beta.example" }],
           total: 2,
-          generated_at: 1766782800,
+          generated_at: generatedAtIso,
         }),
         { status: 200 },
       );
@@ -288,11 +294,37 @@ test("CampfireClient discovery methods enforce HTTPS & Nexus Bearer token isolat
     nexus.cards.map((c) => c.domain),
     ["alpha.example", "beta.example"],
   );
+  assert.equal(nexus.cards.every((c) => c.signature_verified === true), true);
   assert.deepEqual(nexus.edges, [{ source: "alpha.example", target: "beta.example" }]);
   assert.equal(nexus.total, 2);
-  assert.equal(nexus.generated_at, 1766782800);
+  assert.equal(nexus.generated_at, generatedAtIso);
 
   const nexusKeys = [...seenAuth.keys()].filter((k) => k.startsWith("https://nexus.example/"));
   assert.equal(nexusKeys.length, 1);
   assert.equal(seenAuth.get(nexusKeys[0]!), null);
+  assert.equal(seenFetchInit.get(nexusKeys[0]!)?.credentials, "omit");
+  assert.equal(seenFetchInit.get(nexusKeys[0]!)?.redirect, "manual");
+
+  // 5. verifyCards: false explicitly marks cards as signature_verified: false
+  const unverifiedNexus = await client.fetchNexusDirectory("https://nexus.example", {
+    verifyCards: false,
+  });
+  assert.equal(unverifiedNexus.cards.length, 3);
+  assert.equal(unverifiedNexus.cards.every((c) => c.signature_verified === false), true);
+
+  const unverifiedDir = await client.getFederationDirectory({ verify: false });
+  assert.equal(unverifiedDir.local_card?.signature_verified, false);
+
+  // 6. Reject non-ISO generated_at from Nexus directory
+  await assert.rejects(
+    () =>
+      client.fetchNexusDirectory("https://nexus.example", {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ cards: [], edges: [], total: 0, generated_at: 1766782800 }),
+            { status: 200 },
+          ),
+      }),
+    (err: unknown) => err instanceof CampfireClientError && /generated_at/.test(err.message),
+  );
 });

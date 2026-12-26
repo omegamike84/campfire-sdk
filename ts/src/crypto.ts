@@ -1346,8 +1346,9 @@ function encodeCanonicalJsonString(value: string): string {
       out += "\\r";
     } else if (code === 0x09) {
       out += "\\t";
-    } else if (code < 0x20 || code > 0x7f) {
-      // Lowercase \uXXXX including UTF-16 surrogate pairs for astral chars/emoji.
+    } else if (code < 0x20 || code >= 0x7f) {
+      // Lowercase \uXXXX including ASCII control chars (0x00-0x1f, DEL 0x7f)
+      // and UTF-16 surrogate pairs for astral chars/emoji.
       out += `\\u${code.toString(16).padStart(4, "0")}`;
     } else {
       out += value[i];
@@ -1766,5 +1767,6 @@ export function verifyServerCardEnvelope(
     issued_at: issuedAt,
     expires_at: expiresAt,
     raw_card: { ...cardObj },
+    signature_verified: true,
   };
 }
