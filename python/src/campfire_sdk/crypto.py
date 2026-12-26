@@ -23,9 +23,11 @@ import json
 import os
 import struct
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+from uuid import UUID, uuid5
 
 from argon2.low_level import Type as Argon2Type
 from argon2.low_level import hash_secret_raw
@@ -120,6 +122,26 @@ RECOVERY_RESET_SIG_DOMAIN: Final[bytes] = b"campfire-recovery-reset-v1|"
 RECOVERY_RESET_SIG_DOMAIN_V2: Final[bytes] = b"campfire-recovery-reset-v2|"
 CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
 CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
+FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
+GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
+FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
+
+S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
+PASSPORT_PREFIX: Final[str] = "cfp1"
+PASSPORT_MAX_TTL_SECONDS: Final[int] = 300
+PASSPORT_ALG: Final[str] = "Ed25519+ML-DSA-65"
+PASSPORT_TYP: Final[str] = "cf-passport+jwt"
+
+S2S_HEADER_ORIGIN: Final[str] = "X-Campfire-Origin-Domain"
+S2S_HEADER_TARGET: Final[str] = "X-Campfire-Target-Domain"
+S2S_HEADER_TIMESTAMP: Final[str] = "X-Campfire-Timestamp"
+S2S_HEADER_NONCE: Final[str] = "X-Campfire-Nonce"
+S2S_HEADER_KEY_ID: Final[str] = "X-Campfire-Key-Id"
+S2S_HEADER_SIGNATURE: Final[str] = "X-Campfire-Signature"
+
+_B64URL_CHARS: Final[frozenset[str]] = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
 
 
 class CampfireCryptoError(Exception):
@@ -200,6 +222,19 @@ def b64_encode(data: bytes) -> str:
 def b64_decode(value: str) -> bytes:
     """Strict RFC 4648 base64 decoding."""
     return base64.b64decode(value.encode("ascii"), validate=True)
+
+
+def b64url_encode(data: bytes) -> str:
+    """Unpadded RFC 4648 base64url encoding as ASCII string."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(value: str) -> bytes:
+    """Strict unpadded RFC 4648 base64url decoding."""
+    if not value or any(ch not in _B64URL_CHARS for ch in value):
+        raise CampfireCryptoError("Invalid base64url encoding")
+    pad = "=" * ((4 - len(value) % 4) % 4)
+    return base64.urlsafe_b64decode(value + pad)
 
 
 # ---------------------------------------------------------------------------
@@ -1585,3 +1620,128 @@ def verify_pqc_vectors(source: str | Path | dict[str, Any]) -> dict[str, bool]:
     )
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 8 Federation: Deterministic DM IDs, S2S Signatures & Guest Passports
+# ---------------------------------------------------------------------------
+
+
+def derive_federated_dm_id(handle_a: str, handle_b: str) -> str:
+    """Compute the deterministic cross-server 1:1 DM UUID matching both servers."""
+    norm_a = handle_a.strip().lower()
+    norm_b = handle_b.strip().lower()
+    if not norm_a or not norm_b:
+        raise ValueError("Handles must be non-empty")
+    h_low, h_high = sorted((norm_a, norm_b))
+    return str(uuid5(FEDERATED_DM_NAMESPACE_UUID, f"campfire-fed-dm-v1|{h_low}|{h_high}"))
+
+
+def build_s2s_canonical_message(
+    *,
+    method: str,
+    path_with_query: str,
+    origin_domain: str,
+    target_domain: str,
+    timestamp: int | str,
+    nonce: str,
+    raw_body: bytes,
+) -> bytes:
+    """Build canonical signing bytes for S2S requests per PROTOCOL.md v0.10."""
+    body_hash = hashlib.sha384(raw_body).hexdigest()
+    canonical = (
+        f"{method.upper()}|{path_with_query}|{origin_domain.strip().lower()}|"
+        f"{target_domain.strip().lower()}|{timestamp}|{nonce}|{body_hash}"
+    )
+    return canonical.encode("utf-8")
+
+
+def verify_s2s_signature(
+    server_sig_pub: bytes,
+    canonical_message: bytes,
+    signature: bytes,
+) -> bool:
+    """Verify a hybrid Ed25519+ML-DSA-65 S2S signature with ``FED_S2S_SIG_DOMAIN``."""
+    return sig_verify(
+        server_sig_pub,
+        canonical_message,
+        signature,
+        domain_prefix=FED_S2S_SIG_DOMAIN,
+    )
+
+
+def verify_guest_passport(
+    token: str,
+    peer_sig_public_key: bytes,
+    *,
+    expected_aud: str | None = None,
+    expected_kid: str | None = None,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Parse and strictly verify a compact PQ Guest Passport ``cfp1.<hdr>.<pld>.<sig>``."""
+    parts = token.strip().split(".")
+    if len(parts) != 4 or parts[0] != PASSPORT_PREFIX:
+        raise CampfireCryptoError("Malformed guest passport format")
+
+    _, hdr_b64, pld_b64, sig_b64 = parts
+    try:
+        header = json.loads(b64url_decode(hdr_b64).decode("utf-8"))
+        payload = json.loads(b64url_decode(pld_b64).decode("utf-8"))
+        sig_bytes = b64url_decode(sig_b64)
+    except CampfireCryptoError:
+        raise
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CampfireCryptoError("Malformed guest passport encoding") from exc
+
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise CampfireCryptoError("Invalid guest passport JSON structure")
+    if header.get("alg") != PASSPORT_ALG or header.get("typ") != PASSPORT_TYP:
+        raise CampfireCryptoError("Unsupported guest passport algorithm or type")
+    if len(peer_sig_public_key) != HYBRID_SIG_PUB_LEN:
+        raise CampfireCryptoError("Invalid peer server signing public key length")
+
+    actual_fp = sig_fingerprint_sha384(peer_sig_public_key).hex().lower()
+    if expected_kid is not None and not hmac.compare_digest(expected_kid.lower(), actual_fp):
+        raise CampfireCryptoError("Peer key fingerprint mismatch")
+    kid = str(header.get("kid") or "").lower()
+    if not kid or not hmac.compare_digest(kid, actual_fp):
+        raise CampfireCryptoError("Guest passport kid mismatch")
+    if len(sig_bytes) != HYBRID_SIG_LEN:
+        raise CampfireCryptoError("Invalid guest passport signature length")
+
+    signing_input = f"{hdr_b64}.{pld_b64}".encode("ascii")
+    if not sig_verify(
+        peer_sig_public_key,
+        signing_input,
+        sig_bytes,
+        domain_prefix=GUEST_PASSPORT_SIG_DOMAIN,
+    ):
+        raise CampfireCryptoError("Invalid guest passport hybrid signature")
+
+    if expected_aud is not None:
+        aud = str(payload.get("aud") or "").strip().lower()
+        if aud != expected_aud.strip().lower():
+            raise CampfireCryptoError("Guest passport audience mismatch")
+
+    raw_iat = payload.get("iat")
+    raw_exp = payload.get("exp")
+    if (
+        isinstance(raw_iat, bool)
+        or isinstance(raw_exp, bool)
+        or not isinstance(raw_iat, int)
+        or not isinstance(raw_exp, int)
+    ):
+        raise CampfireCryptoError("Guest passport missing valid integer iat/exp")
+    iat, exp = raw_iat, raw_exp
+    if exp <= iat or (exp - iat) > PASSPORT_MAX_TTL_SECONDS:
+        raise CampfireCryptoError("Guest passport TTL exceeds maximum 300 seconds")
+
+    ref_now = int(time.time()) if now_ts is None else int(now_ts)
+    if iat > ref_now + S2S_MAX_CLOCK_SKEW_SECONDS or exp <= ref_now:
+        raise CampfireCryptoError("Guest passport is expired or not yet valid")
+
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti.strip():
+        raise CampfireCryptoError("Guest passport missing jti")
+
+    return payload

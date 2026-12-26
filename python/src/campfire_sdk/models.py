@@ -718,6 +718,93 @@ class ServerInfo:
     require_invite: bool = True
     capabilities: tuple[str, ...] = ()
     scene_ids: tuple[str, ...] = ()
+    home_domain: str = "campfire.local"
+    federation_enabled: bool = False
+    dm_federation_policy: str = "peered_only"
+
+
+@dataclass(frozen=True, slots=True)
+class WellKnownServerInfo:
+    domain: str
+    api_base_url: str
+    api_version: str
+    pqc_suite_version: str
+    server_sig_fingerprint_sha384: str
+    federation_enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FederationPeer:
+    domain: str
+    community_name: str
+    fingerprint_sha384: str
+    status: str
+    allow_campfires: bool
+    allow_text_channels: bool
+    allow_stream_broadcast: bool
+    max_concurrent_guests: int
+
+
+@dataclass(frozen=True, slots=True)
+class UserPublic:
+    id: str
+    username: str
+    display_name: str
+    home_domain: str
+    handle: str
+    role: str
+    is_bot: bool = False
+    is_remote: bool = False
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
+    mfa_enabled: bool = False
+    default_avatar_preset_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GuestPassportResponse:
+    passport: str
+    target_domain: str
+    expires_in_seconds: int
+    exp: int
+    jti: str
+
+
+@dataclass(frozen=True, slots=True)
+class GuestChannelSummary:
+    id: str
+    name: str
+    type: str
+    federation_access: str
+    current_key_epoch: int
+    max_occupants: int
+    scene_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GuestExchangeResponse:
+    access_token: str
+    expires_in_seconds: int
+    user: UserPublic
+    device_id: str
+    peer_domain: str
+    accessible_channels: tuple[GuestChannelSummary, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GuestChannelEnterResponse:
+    channel_id: str
+    min_epoch: int
+    current_key_epoch: int
+    cek_rotation_required: bool
+    expires_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class GuestChannelLeaveResponse:
+    channel_id: str
+    left: bool
+    cek_rotation_required: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -729,6 +816,12 @@ class DeviceKey:
     dk_kem_pub: bytes
     device_self_sig: bytes
     fingerprint_sha384: str
+    is_bot: bool = False
+    home_domain: str | None = None
+    is_guest: bool = False
+
+
+ChannelDeviceKeyPublic = DeviceKey
 
 
 @dataclass(frozen=True, slots=True)

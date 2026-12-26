@@ -28,10 +28,18 @@ from campfire_sdk.models import (
     DmParticipant,
     DmThread,
     Embed,
+    FederationPeer,
     FriendEntry,
+    GuestChannelEnterResponse,
+    GuestChannelLeaveResponse,
+    GuestChannelSummary,
+    GuestExchangeResponse,
+    GuestPassportResponse,
     MessageEnvelope,
     ServerInfo,
     ToyEvent,
+    UserPublic,
+    WellKnownServerInfo,
     build_embed_envelope,
     build_text_envelope,
     build_toy_event_envelope,
@@ -335,10 +343,28 @@ class CampfireClient:
             require_invite=bool(data.get("require_invite", True)),
             capabilities=tuple(str(c) for c in data.get("capabilities", ())),
             scene_ids=tuple(str(s) for s in data.get("scene_ids", ())),
+            home_domain=str(data.get("home_domain", "campfire.local")),
+            federation_enabled=bool(data.get("federation_enabled", False)),
+            dm_federation_policy=str(data.get("dm_federation_policy", "peered_only")),
         )
         if verify_tofu:
             self.tofu.verify_server_info(info)
         return info
+
+    async def discover_well_known(self, base_url: str | None = None) -> WellKnownServerInfo:
+        """Fetch ``GET /.well-known/campfire-server`` from this or another server."""
+        path = "/.well-known/campfire-server"
+        if base_url is not None and base_url.strip():
+            path = f"{base_url.strip().rstrip('/')}{path}"
+        data = (await self._request("GET", path, auth=False)).json()
+        return WellKnownServerInfo(
+            domain=str(data["domain"]),
+            api_base_url=str(data["api_base_url"]),
+            api_version=str(data["api_version"]),
+            pqc_suite_version=str(data["pqc_suite_version"]),
+            server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
+            federation_enabled=bool(data["federation_enabled"]),
+        )
 
     async def healthz(self) -> dict[str, Any]:
         return dict((await self._request("GET", "/healthz", auth=False)).json())
@@ -660,6 +686,9 @@ class CampfireClient:
                 dk_kem_pub=crypto.b64_decode(str(r["dk_kem_pub"])),
                 device_self_sig=crypto.b64_decode(str(r["device_self_sig"])),
                 fingerprint_sha384=str(r["fingerprint_sha384"]),
+                is_bot=bool(r.get("is_bot", False)),
+                home_domain=str(r["home_domain"]) if r.get("home_domain") is not None else None,
+                is_guest=bool(r.get("is_guest", False)),
             )
             if verify_tofu:
                 self.tofu.verify_device_key(dk)
@@ -1100,11 +1129,12 @@ class CampfireClient:
     async def create_dm(
         self, *, peer_user_id: str | None = None, peer_handle: str | None = None
     ) -> DmThread:
+        """Create or fetch a 1:1 DM by local user ID or ``username`` / ``username@domain``."""
         body: dict[str, str] = {}
         if peer_user_id is not None:
             body["peer_user_id"] = peer_user_id
         if peer_handle is not None:
-            body["peer_handle"] = peer_handle
+            body["peer_handle"] = peer_handle.strip().lower()
         r = (await self._request("POST", "/api/v1/dms", json_body=body)).json()
         return self._parse_dm_thread(r)
 
@@ -1181,12 +1211,150 @@ class CampfireClient:
         ]
 
     async def send_friend_request(self, handle: str) -> dict[str, Any]:
+        """Send a friend request to a local ``username`` or federated ``username@domain``."""
         return dict(
             (
                 await self._request(
-                    "POST", "/api/v1/friends/request", json_body={"handle": handle}
+                    "POST",
+                    "/api/v1/friends/request",
+                    json_body={"handle": handle.strip().lower()},
                 )
             ).json()
+        )
+
+    # ------------------------------------------------------------------
+    # Federation & Guest Passports (Phase 8)
+    # ------------------------------------------------------------------
+
+    async def list_federation_peers(self) -> list[FederationPeer]:
+        """List peered trusted servers visible to local human members."""
+        rows = (await self._request("GET", "/api/v1/federation/peers")).json()
+        return [
+            FederationPeer(
+                domain=str(r["domain"]),
+                community_name=str(r["community_name"]),
+                fingerprint_sha384=str(r["fingerprint_sha384"]),
+                status=str(r["status"]),
+                allow_campfires=bool(r.get("allow_campfires", False)),
+                allow_text_channels=bool(r.get("allow_text_channels", False)),
+                allow_stream_broadcast=bool(r.get("allow_stream_broadcast", False)),
+                max_concurrent_guests=int(r.get("max_concurrent_guests", 0)),
+            )
+            for r in rows
+        ]
+
+    async def mint_guest_passport(
+        self,
+        target_domain: str,
+        *,
+        channel_id: str | None = None,
+        ttl_seconds: int = crypto.PASSPORT_MAX_TTL_SECONDS,
+    ) -> GuestPassportResponse:
+        """Mint a short-lived Hybrid PQ Guest Passport (``cfp1.``) for a peered server."""
+        if ttl_seconds < 1 or ttl_seconds > crypto.PASSPORT_MAX_TTL_SECONDS:
+            raise ValueError(
+                f"ttl_seconds must be between 1 and {crypto.PASSPORT_MAX_TTL_SECONDS}"
+            )
+        body: dict[str, Any] = {
+            "target_domain": target_domain.strip().lower(),
+            "ttl_seconds": ttl_seconds,
+        }
+        if channel_id is not None:
+            body["channel_id"] = channel_id
+        data = (
+            await self._request("POST", "/api/v1/federation/passports", json_body=body)
+        ).json()
+        return GuestPassportResponse(
+            passport=str(data["passport"]),
+            target_domain=str(data["target_domain"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            exp=int(data["exp"]),
+            jti=str(data["jti"]),
+        )
+
+    async def exchange_guest_passport(
+        self,
+        passport: str,
+        *,
+        apply_token: bool = True,
+    ) -> GuestExchangeResponse:
+        """Exchange a ``cfp1.`` Guest Passport for a non-refreshable guest access token."""
+        data = (
+            await self._request(
+                "POST",
+                "/api/v1/federation/guest/exchange",
+                json_body={"passport": passport.strip()},
+                auth=False,
+            )
+        ).json()
+        u = data["user"]
+        user = UserPublic(
+            id=str(u["id"]),
+            username=str(u["username"]),
+            display_name=str(u["display_name"]),
+            home_domain=str(u["home_domain"]),
+            handle=str(u["handle"]),
+            role=str(u["role"]),
+            is_bot=bool(u.get("is_bot", False)),
+            is_remote=bool(u.get("is_remote", False)),
+            has_avatar=bool(u.get("has_avatar", False)),
+            avatar_sha256=u.get("avatar_sha256"),
+            mfa_enabled=bool(u.get("mfa_enabled", False)),
+            default_avatar_preset_id=(
+                str(u["default_avatar_preset_id"])
+                if u.get("default_avatar_preset_id") is not None
+                else None
+            ),
+        )
+        channels = tuple(
+            GuestChannelSummary(
+                id=str(ch["id"]),
+                name=str(ch["name"]),
+                type=str(ch["type"]),
+                federation_access=str(ch["federation_access"]),
+                current_key_epoch=int(ch["current_key_epoch"]),
+                max_occupants=int(ch["max_occupants"]),
+                scene_id=ch.get("scene_id"),
+            )
+            for ch in data.get("accessible_channels", ())
+        )
+        res = GuestExchangeResponse(
+            access_token=str(data["access_token"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            user=user,
+            device_id=str(data["device_id"]),
+            peer_domain=str(data["peer_domain"]),
+            accessible_channels=channels,
+        )
+        if apply_token:
+            self._access_token = res.access_token
+            self._refresh_token = None
+            self.device_id = res.device_id
+            self.user_id = res.user.id
+        return res
+
+    async def guest_enter_channel(self, channel_id: str) -> GuestChannelEnterResponse:
+        """Enter a federated channel as a guest (zero-history grant)."""
+        data = (
+            await self._request("POST", f"/api/v1/channels/{channel_id}/guest/enter")
+        ).json()
+        return GuestChannelEnterResponse(
+            channel_id=str(data["channel_id"]),
+            min_epoch=int(data["min_epoch"]),
+            current_key_epoch=int(data["current_key_epoch"]),
+            cek_rotation_required=bool(data["cek_rotation_required"]),
+            expires_at=str(data["expires_at"]),
+        )
+
+    async def guest_leave_channel(self, channel_id: str) -> GuestChannelLeaveResponse:
+        """Leave a federated channel as a guest and revoke the guest grant."""
+        data = (
+            await self._request("POST", f"/api/v1/channels/{channel_id}/guest/leave")
+        ).json()
+        return GuestChannelLeaveResponse(
+            channel_id=str(data["channel_id"]),
+            left=bool(data["left"]),
+            cek_rotation_required=bool(data["cek_rotation_required"]),
         )
 
     async def accept_friend_request(self, peer_user_id: str) -> dict[str, Any]:

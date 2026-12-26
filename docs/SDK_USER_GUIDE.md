@@ -802,7 +802,130 @@ Optional environment variables:
 
 ---
 
-## 14. Troubleshooting
+## 14. Federation and Guest Passports
+
+Use the Phase 8 federation APIs to connect trusted Campfire servers ("Campfire Portals") and federated 1:1 Direct Messages.
+All server-to-server (S2S) signatures and Guest Passports use Hybrid `Ed25519 + ML-DSA-65` keys.
+
+### Protocol Constants
+
+| Constant | Value | Purpose |
+| :--- | :--- | :--- |
+| `FED_S2S_SIG_DOMAIN` | `campfire-fed-s2s-v1|` | Domain prefix for signed S2S HTTP requests. |
+| `GUEST_PASSPORT_SIG_DOMAIN` | `campfire-guest-passport-v1|` | Domain prefix for `cfp1.` Guest Passports. |
+| `FEDERATED_DM_NAMESPACE_UUID` | `6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f` | UUIDv5 namespace for deterministic 1:1 DM IDs. |
+| `PASSPORT_MAX_TTL_SECONDS` | `300` | Maximum allowed lifetime of a Guest Passport. |
+
+### Discover a Server and Check Capabilities
+
+Call `discover_well_known()` (`discoverWellKnown()`) to read `GET /.well-known/campfire-server`.
+Call `get_info()` (`getInfo()`) to read `home_domain`, `federation_enabled`, `dm_federation_policy`, and `"federation_v1"` in `capabilities`.
+
+### Visit a Peered Server with a Guest Passport (Python)
+
+1. List peered servers on your home server.
+2. Mint a short-lived `cfp1.` Guest Passport (TTL `<= 300` seconds).
+3. Verify the passport locally with `crypto.verify_guest_passport()` and the home server public key.
+4. Exchange the passport on the remote server for a non-refreshable guest token.
+5. Call `guest_enter_channel()` to get a zero-history grant.
+6. Call `guest_leave_channel()` when you leave to revoke the grant and rotate the channel key.
+
+```python
+import asyncio
+from campfire_sdk import CampfireClient, crypto
+
+
+async def visit_portal(home_token: str, home_url: str, peer_url: str, peer_domain: str, channel_id: str) -> None:
+    async with CampfireClient(home_url, access_token=home_token) as home:
+        home_info = await home.get_info()
+        well_known = await home.discover_well_known(peer_url)
+        peers = await home.list_federation_peers()
+        print("Peer enabled:", well_known.federation_enabled, "Peers:", [p.domain for p in peers])
+
+        # 1. Mint a short-lived Guest Passport (<= 300s).
+        minted = await home.mint_guest_passport(peer_domain, channel_id=channel_id, ttl_seconds=120)
+
+        # 2. Verify the compact cfp1. token offline against the home server key.
+        home_pub = crypto.b64_decode(home_info.server_sig_public_key)
+        claims = crypto.verify_guest_passport(
+            minted.passport,
+            home_pub,
+            expected_aud=peer_domain,
+            expected_kid=home_info.server_sig_fingerprint_sha384,
+        )
+        print("Verified passport for:", claims["handle"])
+
+    # 3. Exchange the passport on the peer server and enter/leave a channel.
+    async with CampfireClient(peer_url) as guest:
+        exchanged = await guest.exchange_guest_passport(minted.passport)
+        print("Guest role:", exchanged.user.role, "is_remote:", exchanged.user.is_remote)
+
+        entered = await guest.guest_enter_channel(channel_id)
+        print("Entered at min_epoch:", entered.min_epoch)
+
+        left = await guest.guest_leave_channel(channel_id)
+        print("Left:", left.left, "CEK rotation needed:", left.cek_rotation_required)
+
+
+# Derive the deterministic 1:1 DM UUID shared by both servers.
+dm_id = crypto.derive_federated_dm_id("alice@camp-a.example", "bob@camp-b.example")
+```
+
+### Visit a Peered Server with a Guest Passport (TypeScript)
+
+```ts
+import { CampfireClient, crypto } from "./src/index.ts";
+
+const home = new CampfireClient("https://camp-a.example", { accessToken: homeToken });
+const homeInfo = await home.getInfo();
+const peerWellKnown = await home.discoverWellKnown("https://camp-b.example");
+const peers = await home.listFederationPeers();
+console.log("Peer enabled:", peerWellKnown.federation_enabled, "Peers:", peers.length);
+
+// 1. Mint and verify a short-lived cfp1. Guest Passport (<= 300s).
+const minted = await home.mintGuestPassport("camp-b.example", {
+  channelId,
+  ttlSeconds: 120,
+});
+const homePub = crypto.b64Decode(homeInfo.server_sig_public_key);
+const claims = crypto.verifyGuestPassport(minted.passport, homePub, {
+  expectedAud: "camp-b.example",
+  expectedKid: homeInfo.server_sig_fingerprint_sha384,
+});
+console.log("Verified passport for:", claims.handle);
+
+// 2. Exchange on the peer server, then enter and leave the federated channel.
+const guest = new CampfireClient("https://camp-b.example");
+const exchanged = await guest.exchangeGuestPassport(minted.passport);
+console.log("Guest handle:", exchanged.user.handle, "is_remote:", exchanged.user.is_remote);
+
+const entered = await guest.guestEnterChannel(channelId);
+console.log("Entered at min_epoch:", entered.min_epoch);
+
+const left = await guest.guestLeaveChannel(channelId);
+console.log("Left:", left.left, "CEK rotation needed:", left.cek_rotation_required);
+
+// 3. Send a federated friend request or open a deterministic 1:1 DM.
+await home.sendFriendRequest("bob@camp-b.example");
+const dm = await home.createDm({ peerHandle: "bob@camp-b.example" });
+const expectedDmId = crypto.deriveFederatedDmId("alice@camp-a.example", "bob@camp-b.example");
+console.log("DM ID:", dm.dm_id, "Deterministic ID:", expectedDmId);
+```
+
+### Verify S2S Request Signatures
+
+Use `build_s2s_canonical_message()` and `verify_s2s_signature()` in Python (or `buildS2sCanonicalMessage()` and `verifyS2sSignature()` in TypeScript) to build or verify signed `X-Campfire-*` server-to-server requests:
+
+- `X-Campfire-Origin-Domain`
+- `X-Campfire-Target-Domain`
+- `X-Campfire-Timestamp` (within `+-300` seconds)
+- `X-Campfire-Nonce`
+- `X-Campfire-Key-Id` (lowercase SHA-384 hex fingerprint)
+- `X-Campfire-Signature` (base64 Hybrid `Ed25519 + ML-DSA-65` signature)
+
+---
+
+## 15. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |

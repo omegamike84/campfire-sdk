@@ -27,9 +27,16 @@ import {
   type DmParticipant,
   type DmThread,
   type Embed,
+  type FederationPeer,
+  type FriendEntry,
+  type GuestChannelEnterResponse,
+  type GuestChannelLeaveResponse,
+  type GuestExchangeResponse,
+  type GuestPassportResponse,
   type MessageEnvelope,
   type ServerInfo,
   type ToyEvent,
+  type WellKnownServerInfo,
 } from "./models.ts";
 
 const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
@@ -315,6 +322,87 @@ export class CampfireClient {
     return info;
   }
 
+  /** Fetch `GET /.well-known/campfire-server` from this or another server. */
+  async discoverWellKnown(baseUrl?: string): Promise<WellKnownServerInfo> {
+    if (baseUrl && baseUrl.trim()) {
+      const target = `${baseUrl.trim().replace(/\/+$/, "")}/.well-known/campfire-server`;
+      const resp = await this.fetchImpl(target, { method: "GET" });
+      if (!resp.ok) {
+        const err = new CampfireClientError(
+          `HTTP ${resp.status} for GET /.well-known/campfire-server`,
+        ) as CampfireClientError & { status?: number };
+        err.status = resp.status;
+        throw err;
+      }
+      return (await resp.json()) as WellKnownServerInfo;
+    }
+    return this.request<WellKnownServerInfo>("GET", "/.well-known/campfire-server", {
+      auth: false,
+    });
+  }
+
+  /** List peered trusted servers visible to local human members. */
+  async listFederationPeers(): Promise<FederationPeer[]> {
+    return this.request<FederationPeer[]>("GET", "/api/v1/federation/peers");
+  }
+
+  /** Mint a short-lived Hybrid PQ Guest Passport (`cfp1.`) for visiting a peered server. */
+  async mintGuestPassport(
+    targetDomain: string,
+    options: { channelId?: string; ttlSeconds?: number } = {},
+  ): Promise<GuestPassportResponse> {
+    const ttlSeconds = options.ttlSeconds ?? crypto.PASSPORT_MAX_TTL_SECONDS;
+    if (ttlSeconds < 1 || ttlSeconds > crypto.PASSPORT_MAX_TTL_SECONDS) {
+      throw new Error(`ttlSeconds must be between 1 and ${crypto.PASSPORT_MAX_TTL_SECONDS}`);
+    }
+    const body: Record<string, unknown> = {
+      target_domain: targetDomain.trim().toLowerCase(),
+      ttl_seconds: ttlSeconds,
+    };
+    if (options.channelId !== undefined) {
+      body.channel_id = options.channelId;
+    }
+    return this.request<GuestPassportResponse>("POST", "/api/v1/federation/passports", { body });
+  }
+
+  /** Exchange a `cfp1.` Guest Passport for a non-refreshable guest access token. */
+  async exchangeGuestPassport(
+    passport: string,
+    options: { applyToken?: boolean } = {},
+  ): Promise<GuestExchangeResponse> {
+    const res = await this.request<GuestExchangeResponse>(
+      "POST",
+      "/api/v1/federation/guest/exchange",
+      {
+        body: { passport: passport.trim() },
+        auth: false,
+      },
+    );
+    if (options.applyToken !== false) {
+      this.accessToken = res.access_token;
+      this.refreshToken = undefined;
+      this.deviceId = res.device_id;
+      this.userId = res.user.id;
+    }
+    return res;
+  }
+
+  /** Enter a federated channel as a guest (zero-history grant). */
+  async guestEnterChannel(channelId: string): Promise<GuestChannelEnterResponse> {
+    return this.request<GuestChannelEnterResponse>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/guest/enter`,
+    );
+  }
+
+  /** Leave a federated channel as a guest and revoke the guest grant. */
+  async guestLeaveChannel(channelId: string): Promise<GuestChannelLeaveResponse> {
+    return this.request<GuestChannelLeaveResponse>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/guest/leave`,
+    );
+  }
+
   async listChannels(): Promise<Channel[]> {
     return this.request<Channel[]>("GET", "/api/v1/channels");
   }
@@ -354,6 +442,42 @@ export class CampfireClient {
   async listDms(): Promise<DmThread[]> {
     const rows = await this.request<any[]>("GET", "/api/v1/dms");
     return rows.map((r) => this.parseDmThread(r));
+  }
+
+  /** Create or fetch a 1:1 DM by local user ID or `username` / `username@domain` handle. */
+  async createDm(options: { peerUserId?: string; peerHandle?: string }): Promise<DmThread> {
+    const body: Record<string, string> = {};
+    if (options.peerUserId !== undefined) body.peer_user_id = options.peerUserId;
+    if (options.peerHandle !== undefined) body.peer_handle = options.peerHandle.trim().toLowerCase();
+    const r = await this.request<any>("POST", "/api/v1/dms", { body });
+    return this.parseDmThread(r);
+  }
+
+  async listFriends(): Promise<FriendEntry[]> {
+    const rows = await this.request<any[]>("GET", "/api/v1/friends");
+    return rows.map((r) => ({
+      id: String(r.id),
+      peer_user_id: r.peer_user_id ? String(r.peer_user_id) : null,
+      peer_handle: String(r.peer_handle),
+      peer_domain: String(r.peer_domain),
+      status: String(r.status),
+      display_name: r.display_name ?? null,
+      presence: r.presence ?? null,
+    }));
+  }
+
+  /** Send a friend request to a local `username` or federated `username@domain` handle. */
+  async sendFriendRequest(handle: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("POST", "/api/v1/friends/request", {
+      body: { handle: handle.trim().toLowerCase() },
+    });
+  }
+
+  async acceptFriendRequest(peerUserId: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/api/v1/friends/${encodeURIComponent(peerUserId)}/accept`,
+    );
   }
 
   async createGroupDm(
@@ -421,6 +545,9 @@ export class CampfireClient {
         dk_kem_pub: crypto.b64Decode(String(r.dk_kem_pub)),
         device_self_sig: crypto.b64Decode(String(r.device_self_sig)),
         fingerprint_sha384: String(r.fingerprint_sha384),
+        is_bot: Boolean(r.is_bot ?? false),
+        home_domain: r.home_domain !== undefined && r.home_domain !== null ? String(r.home_domain) : null,
+        is_guest: Boolean(r.is_guest ?? false),
       };
       if (verifyTofu) this.tofu.verifyDeviceKey(dk);
       this.deviceKeyCache.set(dk.device_id.toLowerCase(), dk);

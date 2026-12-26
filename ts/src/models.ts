@@ -471,6 +471,95 @@ export interface ServerInfo {
   require_invite: boolean;
   capabilities: string[];
   scene_ids: string[];
+  home_domain?: string;
+  federation_enabled?: boolean;
+  dm_federation_policy?: string;
+}
+
+export interface WellKnownServerInfo {
+  domain: string;
+  api_base_url: string;
+  api_version: string;
+  pqc_suite_version: string;
+  server_sig_fingerprint_sha384: string;
+  federation_enabled: boolean;
+}
+
+export interface FederationPeer {
+  domain: string;
+  community_name: string;
+  fingerprint_sha384: string;
+  status: string;
+  allow_campfires: boolean;
+  allow_text_channels: boolean;
+  allow_stream_broadcast: boolean;
+  max_concurrent_guests: number;
+}
+
+export interface UserPublic {
+  id: string;
+  username: string;
+  display_name: string;
+  home_domain: string;
+  handle: string;
+  role: string;
+  is_bot: boolean;
+  is_remote: boolean;
+  has_avatar: boolean;
+  avatar_sha256: string | null;
+  mfa_enabled: boolean;
+  default_avatar_preset_id: string | null;
+}
+
+export interface GuestPassportResponse {
+  passport: string;
+  target_domain: string;
+  expires_in_seconds: number;
+  exp: number;
+  jti: string;
+}
+
+export interface GuestChannelSummary {
+  id: string;
+  name: string;
+  type: string;
+  federation_access: string;
+  current_key_epoch: number;
+  max_occupants: number;
+  scene_id: string | null;
+}
+
+export interface GuestExchangeResponse {
+  access_token: string;
+  expires_in_seconds: number;
+  user: UserPublic;
+  device_id: string;
+  peer_domain: string;
+  accessible_channels: GuestChannelSummary[];
+}
+
+export interface GuestChannelEnterResponse {
+  channel_id: string;
+  min_epoch: number;
+  current_key_epoch: number;
+  cek_rotation_required: boolean;
+  expires_at: string;
+}
+
+export interface GuestChannelLeaveResponse {
+  channel_id: string;
+  left: boolean;
+  cek_rotation_required: boolean;
+}
+
+export interface FriendEntry {
+  id: string;
+  peer_user_id: string | null;
+  peer_handle: string;
+  peer_domain: string;
+  status: string;
+  display_name: string | null;
+  presence: string | null;
 }
 
 export interface DeviceKey {
@@ -481,7 +570,12 @@ export interface DeviceKey {
   dk_kem_pub: Buffer;
   device_self_sig: Buffer;
   fingerprint_sha384: string;
+  is_bot?: boolean;
+  home_domain?: string | null;
+  is_guest?: boolean;
 }
+
+export type ChannelDeviceKeyPublic = DeviceKey;
 
 export interface Channel {
   id: string;

@@ -97,6 +97,24 @@ export const RECOVERY_RESET_SIG_DOMAIN = Buffer.from("campfire-recovery-reset-v1
 export const RECOVERY_RESET_SIG_DOMAIN_V2 = Buffer.from("campfire-recovery-reset-v2|", "utf8");
 export const CEK_ENVELOPE_AAD_PREFIX = Buffer.from("campfire-cek-env-aad-v1|", "utf8");
 export const CEK_ENVELOPE_SIG_DOMAIN = Buffer.from("campfire-cek-env-sig-v1|", "utf8");
+export const FED_S2S_SIG_DOMAIN = Buffer.from("campfire-fed-s2s-v1|", "utf8");
+export const GUEST_PASSPORT_SIG_DOMAIN = Buffer.from("campfire-guest-passport-v1|", "utf8");
+export const FEDERATED_DM_NAMESPACE_UUID = "6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f";
+
+export const S2S_MAX_CLOCK_SKEW_SECONDS = 300;
+export const PASSPORT_PREFIX = "cfp1";
+export const PASSPORT_MAX_TTL_SECONDS = 300;
+export const PASSPORT_ALG = "Ed25519+ML-DSA-65";
+export const PASSPORT_TYP = "cf-passport+jwt";
+
+export const S2S_HEADER_ORIGIN = "X-Campfire-Origin-Domain";
+export const S2S_HEADER_TARGET = "X-Campfire-Target-Domain";
+export const S2S_HEADER_TIMESTAMP = "X-Campfire-Timestamp";
+export const S2S_HEADER_NONCE = "X-Campfire-Nonce";
+export const S2S_HEADER_KEY_ID = "X-Campfire-Key-Id";
+export const S2S_HEADER_SIGNATURE = "X-Campfire-Signature";
+
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 // ASN.1 DER SPKI / PKCS#8 Headers verified against Node 24.22.3 / OpenSSL 4.1.1
 const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
@@ -186,6 +204,24 @@ export function b64Encode(data: Uint8Array): string {
 
 export function b64Decode(value: string): Buffer {
   return Buffer.from(value, "base64");
+}
+
+export function b64urlEncode(data: Uint8Array): string {
+  return Buffer.from(data).toString("base64url");
+}
+
+export function b64urlDecode(value: string): Buffer {
+  if (!value || !B64URL_RE.test(value)) {
+    throw new CampfireCryptoError("Invalid base64url encoding");
+  }
+  return Buffer.from(value, "base64url");
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), "utf8");
+  const bufB = Buffer.from(b.toLowerCase(), "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return nodeCrypto.timingSafeEqual(bufA, bufB);
 }
 
 export function hkdfSha384(
@@ -1052,4 +1088,189 @@ export function verifyPqcVectors(source: string | Record<string, any>): Record<s
     ceAad.toString("hex") === ce.aad_hex && unwrapped.toString("hex") === ce.cek_hex;
 
   return results;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Phase 8 Federation: Deterministic DM IDs, S2S Signatures & Guest Passports
+// ---------------------------------------------------------------------------
+
+function uuid5(namespaceUuid: string, name: string): string {
+  const nsHex = namespaceUuid.replaceAll("-", "");
+  if (nsHex.length !== 32 || !/^[0-9a-fA-F]{32}$/.test(nsHex)) {
+    throw new Error(`Invalid namespace UUID: ${namespaceUuid}`);
+  }
+  const nsBytes = Buffer.from(nsHex, "hex");
+  const hash = nodeCrypto
+    .createHash("sha1")
+    .update(nsBytes)
+    .update(Buffer.from(name, "utf8"))
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50; // version 5
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80; // RFC 4122 variant
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Compute the deterministic cross-server 1:1 DM UUID matching both servers.
+ */
+export function deriveFederatedDmId(handleA: string, handleB: string): string {
+  const normA = handleA.trim().toLowerCase();
+  const normB = handleB.trim().toLowerCase();
+  if (!normA || !normB) {
+    throw new Error("Handles must be non-empty");
+  }
+  const [hLow, hHigh] = normA <= normB ? [normA, normB] : [normB, normA];
+  return uuid5(FEDERATED_DM_NAMESPACE_UUID, `campfire-fed-dm-v1|${hLow}|${hHigh}`);
+}
+
+/**
+ * Build canonical signing bytes for S2S requests per PROTOCOL.md v0.10.
+ */
+export function buildS2sCanonicalMessage(params: {
+  method: string;
+  pathWithQuery: string;
+  originDomain: string;
+  targetDomain: string;
+  timestamp: number | string;
+  nonce: string;
+  rawBody: Uint8Array;
+}): Buffer {
+  const bodyHash = nodeCrypto.createHash("sha384").update(params.rawBody).digest("hex");
+  const canonical =
+    `${params.method.toUpperCase()}|${params.pathWithQuery}|` +
+    `${params.originDomain.trim().toLowerCase()}|${params.targetDomain.trim().toLowerCase()}|` +
+    `${params.timestamp}|${params.nonce}|${bodyHash}`;
+  return Buffer.from(canonical, "utf8");
+}
+
+/**
+ * Verify a hybrid Ed25519+ML-DSA-65 S2S signature with `FED_S2S_SIG_DOMAIN`.
+ */
+export function verifyS2sSignature(
+  serverSigPub: Uint8Array,
+  canonicalMessage: Uint8Array,
+  signature: Uint8Array,
+): boolean {
+  return sigVerify(serverSigPub, canonicalMessage, signature, FED_S2S_SIG_DOMAIN);
+}
+
+export interface GuestPassportPayload {
+  iss: string;
+  aud: string;
+  sub: string;
+  username: string;
+  handle: string;
+  display_name: string;
+  device_id: string;
+  ik_sig_pub: string;
+  dk_kem_pub: string;
+  device_self_sig: string;
+  fingerprint_sha384: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  channel_id?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Parse and strictly verify a compact PQ Guest Passport `cfp1.<hdr>.<pld>.<sig>`.
+ */
+export function verifyGuestPassport(
+  token: string,
+  peerSigPublicKey: Uint8Array,
+  options: {
+    expectedAud?: string;
+    expectedKid?: string;
+    nowTs?: number;
+  } = {},
+): GuestPassportPayload {
+  const parts = token.trim().split(".");
+  if (parts.length !== 4 || parts[0] !== PASSPORT_PREFIX) {
+    throw new CampfireCryptoError("Malformed guest passport format");
+  }
+  const [, hdrB64, pldB64, sigB64] = parts as [string, string, string, string];
+
+  let header: unknown;
+  let payload: unknown;
+  let sigBytes: Buffer;
+  try {
+    header = JSON.parse(b64urlDecode(hdrB64).toString("utf8"));
+    payload = JSON.parse(b64urlDecode(pldB64).toString("utf8"));
+    sigBytes = b64urlDecode(sigB64);
+  } catch (err) {
+    if (err instanceof CampfireCryptoError) throw err;
+    throw new CampfireCryptoError("Malformed guest passport encoding");
+  }
+
+  if (
+    !header ||
+    typeof header !== "object" ||
+    Array.isArray(header) ||
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload)
+  ) {
+    throw new CampfireCryptoError("Invalid guest passport JSON structure");
+  }
+  const hdrObj = header as Record<string, unknown>;
+  const pldObj = payload as Record<string, unknown>;
+
+  if (hdrObj.alg !== PASSPORT_ALG || hdrObj.typ !== PASSPORT_TYP) {
+    throw new CampfireCryptoError("Unsupported guest passport algorithm or type");
+  }
+  if (peerSigPublicKey.length !== HYBRID_SIG_PUB_LEN) {
+    throw new CampfireCryptoError("Invalid peer server signing public key length");
+  }
+
+  const actualFp = sigFingerprintSha384(peerSigPublicKey).toString("hex").toLowerCase();
+  if (options.expectedKid !== undefined && !timingSafeHexEqual(options.expectedKid, actualFp)) {
+    throw new CampfireCryptoError("Peer key fingerprint mismatch");
+  }
+  const kid = typeof hdrObj.kid === "string" ? hdrObj.kid.toLowerCase() : "";
+  if (!kid || !timingSafeHexEqual(kid, actualFp)) {
+    throw new CampfireCryptoError("Guest passport kid mismatch");
+  }
+  if (sigBytes.length !== HYBRID_SIG_LEN) {
+    throw new CampfireCryptoError("Invalid guest passport signature length");
+  }
+
+  const signingInput = Buffer.from(`${hdrB64}.${pldB64}`, "ascii");
+  if (!sigVerify(peerSigPublicKey, signingInput, sigBytes, GUEST_PASSPORT_SIG_DOMAIN)) {
+    throw new CampfireCryptoError("Invalid guest passport hybrid signature");
+  }
+
+  if (options.expectedAud !== undefined) {
+    const aud = typeof pldObj.aud === "string" ? pldObj.aud.trim().toLowerCase() : "";
+    if (aud !== options.expectedAud.trim().toLowerCase()) {
+      throw new CampfireCryptoError("Guest passport audience mismatch");
+    }
+  }
+
+  const iat = pldObj.iat;
+  const exp = pldObj.exp;
+  if (
+    typeof iat !== "number" ||
+    !Number.isInteger(iat) ||
+    typeof exp !== "number" ||
+    !Number.isInteger(exp)
+  ) {
+    throw new CampfireCryptoError("Guest passport missing valid integer iat/exp");
+  }
+  if (exp <= iat || exp - iat > PASSPORT_MAX_TTL_SECONDS) {
+    throw new CampfireCryptoError("Guest passport TTL exceeds maximum 300 seconds");
+  }
+
+  const refNow = options.nowTs !== undefined ? Math.trunc(options.nowTs) : Math.floor(Date.now() / 1000);
+  if (iat > refNow + S2S_MAX_CLOCK_SKEW_SECONDS || exp <= refNow) {
+    throw new CampfireCryptoError("Guest passport is expired or not yet valid");
+  }
+
+  if (typeof pldObj.jti !== "string" || !pldObj.jti.trim()) {
+    throw new CampfireCryptoError("Guest passport missing jti");
+  }
+
+  return pldObj as GuestPassportPayload;
 }
