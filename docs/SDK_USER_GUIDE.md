@@ -1093,7 +1093,64 @@ TypeScript (`@campfire/sdk`) provides exact 1:1 camelCase equivalents (`ringDmCa
 
 ---
 
-## 18. Troubleshooting
+## 18. Building a Human Multi-Account Client (`@campfire/sdk/browser`)
+
+In addition to bots, `campfire-sdk` supports full human desktop, pager, and WebView clients via Python `CampfireClient`, Node 24+ `CampfireClient`, and the zero-`node:*`, zero-`Buffer` `@campfire/sdk/browser` entrypoint (`CampfirePortableClient`).
+
+### Pluggable Runtime Adapters (Tauri / Browser / Electron)
+
+Import from `@campfire/sdk/browser` and inject platform adapters:
+
+- `cryptoProvider: CampfireCryptoProvider` — backs Hybrid ML-KEM-768+X25519, ML-DSA-65+Ed25519, AES-256-GCM, Argon2id, and CFP2 P2P chunk framing (for example, pure-Rust `fips203`/`fips204` commands via Tauri IPC).
+- `fetchImpl` — custom HTTP transport (essential for desktop WebViews because `campfire-server` emits zero CORS headers and LAN deployments may pin a custom CA PEM).
+- `wsFactory` — custom WebSocket transport supporting first-frame auth (`{type: "auth", token}`) without query-string tokens.
+- `pinStorage: PinStorage` — async `load()` / `save(pins)` persistence for `PortableTofuPinStore` (for example, encrypted SQLite).
+
+```ts
+import {
+  CampfirePortableClient,
+  PortableTofuPinStore,
+  generateMnemonic24,
+  pickSpotCheckIndices,
+} from "@campfire/sdk/browser";
+
+const tofuStore = new PortableTofuPinStore(myCryptoProvider, myPinStorage);
+const client = new CampfirePortableClient("https://family.example.org", {
+  cryptoProvider: myCryptoProvider,
+  fetchImpl: myTauriFetch,
+  wsFactory: myTauriWsFactory,
+  tofuStore,
+});
+```
+
+### Server Discovery & Explicit First-Contact TOFU
+
+Call `client.getInfo(false)` during onboarding so you can inspect `server_sig_fingerprint_sha384` and prompt the user before pinning via `await tofuStore.verifyServerInfo(info, serverUrl)`. Hard-block if an existing pin differs from the server's reported fingerprint.
+
+### Human Auth: Sign In (MFA + New Device), Invite-Code Register & Claim
+
+- **Sign In:** `client.login({ username, password, registerDeviceIfNew: true, totpCode, backupCode, deviceLabel })` automatically performs `loginChallenge`, Argon2id key derivation, and new-device PQ bundle submission. Catch `MfaRequiredError` / `PortableMfaRequiredError` to prompt for a 6-digit TOTP code or single-use backup code.
+- **Register (Open or Invite-Only):** Generate a 24-word BIP-39 recovery key (`generateMnemonic24()` / `bip39.generate_mnemonic_24()`), display it with Copy/Printable Backup export, enforce a 3-word spot check (`pickSpotCheckIndices(3)`), and call `client.register({ username, displayName, password, recoveryKey, inviteCode, serverPassword })`.
+- **Admin-Provisioned Claim:** Reuse the same BIP-39 backup + spot check flow with `client.claimAccount({ claimToken, password, recoveryKey })`.
+- **Multi-Account Isolation:** Key saved accounts by `(normalized_server_url, username)` — never send credentials across servers, and run one isolated client + WebSocket per enabled account (Campfire permits up to 8 concurrent WebSockets per user).
+
+### Friends, DMs, Read States & Outbound WS Control Frames
+
+- **Friends:** `listFriends`, `sendFriendRequest`, `acceptFriendRequest`, `removeFriend`, `blockUser`, `unblockUser`. Note that federated remote peers return `presence: null` — display them as *unknown* (hollow dot), never misleadingly as offline.
+- **DMs & Channels:** `listDms`, `createDm`, `createGroupDm`, `addGroupDmMember`, `removeGroupDmMember`, `updateGroupDmName` (encrypt the group name client-side before sending), `listChannels`.
+- **Read States:** `listReadStates` returns non-DM channels (DM `unread_count` and `muted` come from `listDms`), while `markChannelRead(channelId)` and `setChannelMute(channelId, muted)` work for both regular channels and DM channels.
+- **WS Control Frames:** `setPresence("online" | "idle" | "dnd")`, `reauthWs()` after proactive `refreshSession()`, and `sendWsPing()`.
+
+### User Directory, ETag Avatars & Encrypted Custom Emojis
+
+- **Users & Avatars:** `listUsers({ paginated, limit, afterId })`, `getUserAvatar(userId, { ifNoneMatch })` (returns `{ notModified: true }` on HTTP `304`), `uploadAvatar(bytes)` (PNG/WebP, 16–256 px, `<= 256 KiB`), and `deleteAvatar()`.
+- **Encrypted Custom Emojis (PROTOCOL.md §3.7):** `listCustomEmojis()` and `downloadCustomEmojiBlob(emojiId)` paired with `decryptCustomEmoji()` (Python: `crypto.decrypt_custom_emoji`). Verification of the Hybrid PQ `sender_sig` over `fek_aad || "|" || fek_nonce || wrapped_fek || "|" || sha384(blob_bytes)` **always** happens before unwrapping the FEK and decrypting the image blob (`blob_bytes[0:12]` nonce + `blob_bytes[12:]` ciphertext). Clients should also sniff PNG/WebP magic bytes before rendering.
+
+Python (`CampfireClient`) provides 1:1 snake_case equivalents for every method listed above.
+
+---
+
+## 19. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |
