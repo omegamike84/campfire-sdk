@@ -28,10 +28,14 @@ import {
   type FederatedCallJoinInfo,
   type FriendEntry,
   type IceServerConfig,
+  type ListMessagesOptions,
   type MessageEnvelope,
+  type MessageHistoryPage,
   type PresenceStatus,
   type ReadState,
   type ServerInfo,
+  type UndecryptableMessageEntry,
+  type UndecryptableMessageReason,
   type UserDirectoryEntry,
   type UserDirectoryPage,
 } from "./models.ts";
@@ -46,6 +50,7 @@ import {
   PortableClientError,
   PortableMfaRequiredError,
   PortableMissingKeyError,
+  PortableTofuMismatchError,
   PortableTofuPinStore,
   PQC_SUITE_VERSION,
   VAULT_AAD_PASSWORD,
@@ -717,6 +722,30 @@ export class CampfirePortableClient {
     return this.requestJson<UserDirectoryEntry[]>("GET", "/api/v1/users");
   }
 
+  async *iterUsers(
+    options: { pageSize?: number; maxUsers?: number } = {},
+  ): AsyncGenerator<UserDirectoryEntry> {
+    const maxUsers = options.maxUsers;
+    if (maxUsers !== undefined && maxUsers <= 0) return;
+    const clampedPageSize = Math.max(1, Math.min(200, Math.floor(options.pageSize ?? 100)));
+    let yielded = 0;
+    let afterId: string | null = null;
+    const seenCursors = new Set<string>();
+    while (true) {
+      const reqLimit =
+        maxUsers !== undefined ? Math.min(clampedPageSize, maxUsers - yielded) : clampedPageSize;
+      const page = await this.listUsers({ paginated: true, limit: reqLimit, afterId });
+      for (const user of page.items) {
+        yield user;
+        yielded += 1;
+        if (maxUsers !== undefined && yielded >= maxUsers) return;
+      }
+      if (!page.has_more || !page.next_cursor || seenCursors.has(page.next_cursor)) return;
+      seenCursors.add(page.next_cursor);
+      afterId = page.next_cursor;
+    }
+  }
+
   async getUserAvatar(
     userId: string,
     options: { ifNoneMatch?: string | null; maxBytes?: number } = {},
@@ -1223,7 +1252,11 @@ export class CampfirePortableClient {
     );
   }
 
-  async decryptMessagePayload(payload: Record<string, any>): Promise<DecryptedMessage> {
+  async decryptMessagePayload(
+    payload: Record<string, any>,
+    options: { requireValidSignature?: boolean } = {},
+  ): Promise<DecryptedMessage> {
+    const requireValidSignature = options.requireValidSignature ?? true;
     const channelId = String(payload.channel_id);
     const msgId = String(payload.id);
     const authorId = String(payload.author_id);
@@ -1240,26 +1273,32 @@ export class CampfirePortableClient {
       const keys = await this.getChannelKeys(channelId, true);
       dk = keys.find((k) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
     }
-    if (!dk) {
+    if (!dk && requireValidSignature) {
       throw new PortableClientError(`Unknown sender device ${senderDeviceId}`);
     }
 
     const nonce = b64Decode(String(payload.nonce));
     const ciphertext = b64Decode(String(payload.ciphertext));
-    const senderSig = b64Decode(String(payload.sender_sig));
+    const senderSig =
+      typeof payload.sender_sig === "string" && payload.sender_sig.length > 0
+        ? b64Decode(payload.sender_sig)
+        : new Uint8Array(0);
+    let sigOk = false;
     let plaintext: Uint8Array;
     if (payload.edited_at) {
       const editAad = utf8Encode(
         `campfire-msg-edit-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}`,
       );
-      const sigPayload = concatBytes(editAad, utf8Encode("|"), nonce, ciphertext);
-      const sigOk = await this.crypto.hybridVerify(
-        dk.ik_sig_pub,
-        utf8Encode("campfire-msg-edit-sig-v1|"),
-        sigPayload,
-        senderSig,
-      );
-      if (!sigOk) {
+      if (dk && senderSig.length > 0) {
+        const sigPayload = concatBytes(editAad, utf8Encode("|"), nonce, ciphertext);
+        sigOk = await this.crypto.hybridVerify(
+          dk.ik_sig_pub,
+          utf8Encode("campfire-msg-edit-sig-v1|"),
+          sigPayload,
+          senderSig,
+        );
+      }
+      if (requireValidSignature && !sigOk) {
         throw new PortableClientError(`Invalid Hybrid PQ edit signature for ${msgId}`);
       }
       const kObj = await deriveObjectKeyPortable(cek, nonce, msgId);
@@ -1269,14 +1308,16 @@ export class CampfirePortableClient {
       const aadPrefix = utf8Encode(
         `campfire-msg-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}|${replyToId ?? ""}`,
       );
-      const sigOk = await this.crypto.verifyMessageSignature(
-        dk.ik_sig_pub,
-        aadPrefix,
-        nonce,
-        ciphertext,
-        senderSig,
-      );
-      if (!sigOk) {
+      if (dk && senderSig.length > 0) {
+        sigOk = await this.crypto.verifyMessageSignature(
+          dk.ik_sig_pub,
+          aadPrefix,
+          nonce,
+          ciphertext,
+          senderSig,
+        );
+      }
+      if (requireValidSignature && !sigOk) {
         throw new PortableClientError(`Invalid Hybrid PQ message signature for ${msgId}`);
       }
       plaintext = await this.crypto.decryptMessage({
@@ -1298,24 +1339,163 @@ export class CampfirePortableClient {
       epoch,
       reply_to_id: replyToId,
       envelope: parseMessageEnvelope(plaintext),
-      signature_valid: true,
+      signature_valid: sigOk,
       message_type: String(payload.message_type ?? "default"),
       created_at: payload.created_at ?? null,
       edited_at: payload.edited_at ?? null,
     };
   }
 
-  async listMessages(channelId: string, limit = 50): Promise<DecryptedMessage[]> {
-    const rows = await this.requestJson<any[]>(
+  async listMessagesPage(
+    channelId: string,
+    options: ListMessagesOptions = {},
+  ): Promise<MessageHistoryPage> {
+    const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 50)));
+    const requireValidSignature = options.requireValidSignature ?? true;
+    const skipUndecryptable = options.skipUndecryptable ?? true;
+    const autoFetchEnvelopes = options.autoFetchEnvelopes ?? true;
+
+    const params = new URLSearchParams();
+    params.set("paginated", "true");
+    params.set("limit", String(limit));
+    const cursorId = options.beforeId ?? options.before;
+    if (cursorId) params.set("before_id", cursorId);
+    if (options.beforeCreatedAt) params.set("before_created_at", options.beforeCreatedAt);
+
+    const raw = await this.requestJson<any>(
       "GET",
-      `/api/v1/channels/${encodeURIComponent(channelId)}/messages?limit=${limit}`,
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages?${params.toString()}`,
     );
+    const isPage = raw && typeof raw === "object" && !Array.isArray(raw);
+    const rows: any[] = isPage
+      ? Array.isArray(raw.messages)
+        ? raw.messages
+        : []
+      : Array.isArray(raw)
+        ? raw
+        : [];
+    const hasMore = isPage ? Boolean(raw.has_more) : false;
+    const nextBeforeId = isPage && raw.next_before_id ? String(raw.next_before_id) : null;
+    const nextBeforeCreatedAt =
+      isPage && raw.next_before_created_at ? String(raw.next_before_created_at) : null;
+
     const out: DecryptedMessage[] = [];
+    const skipped: UndecryptableMessageEntry[] = [];
+    const missingEpochs = new Set<number>();
+    let attemptedEnvelopeFetch = false;
+
     for (const r of rows) {
       if (r.deleted_at) continue;
-      out.push(await this.decryptMessagePayload(r));
+      const epoch = Number(r.epoch);
+      if (!this.getChannelCek(channelId, epoch) && autoFetchEnvelopes && !attemptedEnvelopeFetch) {
+        attemptedEnvelopeFetch = true;
+        try {
+          await this.fetchAndUnwrapEnvelopes(channelId, 1);
+        } catch (err) {
+          if (err instanceof PortableTofuMismatchError) throw err;
+          if (err instanceof PortableClientError && err.status === 401) throw err;
+        }
+      }
+      try {
+        out.push(await this.decryptMessagePayload(r, { requireValidSignature }));
+      } catch (err) {
+        if (err instanceof PortableTofuMismatchError) throw err;
+        if (!skipUndecryptable) throw err;
+        const detail = err instanceof Error ? err.message : String(err);
+        let reason: UndecryptableMessageReason;
+        if (err instanceof PortableMissingKeyError) {
+          reason = "missing_key";
+          if (Number.isFinite(epoch) && epoch > 0) missingEpochs.add(epoch);
+        } else if (detail.toLowerCase().includes("unknown sender device")) {
+          reason = "unknown_device";
+        } else if (detail.toLowerCase().includes("signature")) {
+          reason = "invalid_signature";
+        } else {
+          reason = "decrypt_failed";
+        }
+        skipped.push({
+          id: String(r.id ?? ""),
+          channel_id: String(r.channel_id ?? channelId),
+          author_id: String(r.author_id ?? ""),
+          sender_device_id: String(r.sender_device_id ?? ""),
+          epoch: Number.isFinite(epoch) ? epoch : 0,
+          created_at: r.created_at ? String(r.created_at) : null,
+          reason,
+          detail,
+        });
+      }
     }
-    return out;
+
+    return {
+      messages: out,
+      has_more: hasMore,
+      next_before_id: nextBeforeId,
+      next_before_created_at: nextBeforeCreatedAt,
+      skipped,
+      missing_epochs: [...missingEpochs].sort((a, b) => a - b),
+    };
+  }
+
+  async listMessages(
+    channelId: string,
+    options: ListMessagesOptions & { paginated: true },
+  ): Promise<MessageHistoryPage>;
+  async listMessages(
+    channelId: string,
+    limitOrOptions?: number | (ListMessagesOptions & { paginated?: false }),
+  ): Promise<DecryptedMessage[]>;
+  async listMessages(
+    channelId: string,
+    limitOrOptions: number | ListMessagesOptions = 50,
+  ): Promise<DecryptedMessage[] | MessageHistoryPage> {
+    const opts: ListMessagesOptions =
+      typeof limitOrOptions === "number" ? { limit: limitOrOptions } : limitOrOptions;
+    const page = await this.listMessagesPage(channelId, opts);
+    if (opts.paginated) return page;
+    return page.messages;
+  }
+
+  async *iterMessages(
+    channelId: string,
+    options: {
+      pageSize?: number;
+      maxMessages?: number;
+      requireValidSignature?: boolean;
+      skipUndecryptable?: boolean;
+      autoFetchEnvelopes?: boolean;
+    } = {},
+  ): AsyncGenerator<DecryptedMessage> {
+    const maxMessages = options.maxMessages;
+    if (maxMessages !== undefined && maxMessages <= 0) return;
+    const clampedPageSize = Math.max(1, Math.min(100, Math.floor(options.pageSize ?? 50)));
+    let yielded = 0;
+    let beforeId: string | undefined;
+    let beforeCreatedAt: string | undefined;
+    const seenCursors = new Set<string>();
+    while (true) {
+      const reqLimit =
+        maxMessages !== undefined ? Math.min(clampedPageSize, maxMessages - yielded) : clampedPageSize;
+      const page = await this.listMessagesPage(channelId, {
+        limit: reqLimit,
+        beforeId,
+        beforeCreatedAt,
+        requireValidSignature: options.requireValidSignature,
+        skipUndecryptable: options.skipUndecryptable,
+        autoFetchEnvelopes: options.autoFetchEnvelopes,
+      });
+      for (const msg of page.messages) {
+        yield msg;
+        yielded += 1;
+        if (maxMessages !== undefined && yielded >= maxMessages) return;
+      }
+      if (!page.has_more) return;
+      if (!page.next_before_id && !page.next_before_created_at) return;
+      const cursorKey = `${page.next_before_created_at ?? ""}|${page.next_before_id ?? ""}`;
+      if (seenCursors.has(cursorKey)) return;
+      seenCursors.add(cursorKey);
+      beforeId = page.next_before_id ?? undefined;
+      beforeCreatedAt = page.next_before_created_at ?? undefined;
+    }
   }
 
   // ------------------------------------------------------------------

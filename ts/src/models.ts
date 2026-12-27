@@ -730,6 +730,47 @@ export interface DecryptedMessage {
   edited_at: string | null;
 }
 
+export type UndecryptableMessageReason =
+  | "missing_key"
+  | "unknown_device"
+  | "invalid_signature"
+  | "decrypt_failed";
+
+export interface UndecryptableMessageEntry {
+  id: string;
+  channel_id: string;
+  author_id: string;
+  sender_device_id: string;
+  epoch: number;
+  created_at: string | null;
+  reason: UndecryptableMessageReason;
+  detail: string;
+}
+
+export interface MessageHistoryPage {
+  /** Decrypted messages in server order (newest-first, DESC). */
+  messages: DecryptedMessage[];
+  has_more: boolean;
+  next_before_id: string | null;
+  next_before_created_at: string | null;
+  skipped: UndecryptableMessageEntry[];
+  missing_epochs: number[];
+}
+
+export interface ListMessagesOptions {
+  /** When true, `listMessages()` returns a `MessageHistoryPage` instead of `DecryptedMessage[]`. */
+  paginated?: boolean;
+  limit?: number;
+  before?: string;
+  beforeId?: string;
+  beforeCreatedAt?: string;
+  requireValidSignature?: boolean;
+  /** Default true: skip rows that fail key/device/signature checks instead of aborting the whole page. TOFU mismatches are never skipped. */
+  skipUndecryptable?: boolean;
+  /** Default true: attempt one fetchAndUnwrapEnvelopes(channelId, 1) on first missing-epoch row. */
+  autoFetchEnvelopes?: boolean;
+}
+
 export interface DmParticipant {
   id: string;
   username: string;

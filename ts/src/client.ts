@@ -11,6 +11,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import * as crypto from "./crypto.ts";
@@ -45,7 +46,9 @@ import {
   type GuestExchangeResponse,
   type GuestPassportResponse,
   type IceServerConfig,
+  type ListMessagesOptions,
   type MessageEnvelope,
+  type MessageHistoryPage,
   type NexusDirectoryResponse,
   type NexusEdge,
   type PresenceStatus,
@@ -53,6 +56,8 @@ import {
   type ServerCard,
   type ServerInfo,
   type ToyEvent,
+  type UndecryptableMessageEntry,
+  type UndecryptableMessageReason,
   type UserDirectoryEntry,
   type UserDirectoryPage,
   type VerifiedServerCard,
@@ -385,22 +390,18 @@ export function createNodeCryptoProvider(): CampfireCryptoProvider {
       return crypto.sigFingerprintSha384(ikSigPub);
     },
     async derivePasswordKeys(password, salt, params) {
-      return crypto.derivePasswordKeys(
-        password,
-        salt,
-        params?.memoryKib,
-        params?.timeCost,
-        params?.parallelism,
-      );
+      return crypto.derivePasswordKeysAsync(password, salt, {
+        memoryKib: params?.memoryKib,
+        timeCost: params?.timeCost,
+        parallelism: params?.parallelism,
+      });
     },
     async deriveRecoveryKeys(recoveryKey, salt, params) {
-      return crypto.deriveRecoveryKeys(
-        recoveryKey,
-        salt,
-        params?.memoryKib,
-        params?.timeCost,
-        params?.parallelism,
-      );
+      return crypto.deriveRecoveryKeysAsync(recoveryKey, salt, {
+        memoryKib: params?.memoryKib,
+        timeCost: params?.timeCost,
+        parallelism: params?.parallelism,
+      });
     },
     async signDeviceSelfSig(ikSigPriv, deviceId, ikSigPub, dkKemPub) {
       return crypto.signDeviceSelfSig(ikSigPriv, deviceId, ikSigPub, dkKemPub);
@@ -554,6 +555,35 @@ export class TofuPinStore {
     }
   }
 
+  async loadAsync(): Promise<void> {
+    if (!this.path) return;
+    let raw: string;
+    try {
+      raw = await readFile(this.path, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    const loaded = JSON.parse(raw) as Record<string, string>;
+    for (const [k, v] of Object.entries(loaded)) {
+      this.pins[k] = String(v);
+    }
+  }
+
+  async saveAsync(): Promise<void> {
+    this.dirty = false;
+    if (!this.path) return;
+    await mkdir(dirname(this.path), { recursive: true });
+    const tmp = `${this.path}.tmp`;
+    await writeFile(tmp, JSON.stringify(this.pins, null, 2), { encoding: "utf8", mode: 0o600 });
+    try {
+      await chmod(tmp, 0o600);
+    } catch {
+      // ignore on non-POSIX filesystems
+    }
+    await rename(tmp, this.path);
+  }
+
   runInBatch<T>(fn: () => T): T {
     this.batchDepth += 1;
     try {
@@ -573,7 +603,7 @@ export class TofuPinStore {
     } finally {
       this.batchDepth -= 1;
       if (this.batchDepth === 0 && this.dirty) {
-        this.save();
+        await this.saveAsync();
       }
     }
   }
@@ -718,6 +748,52 @@ export function loadOrGenerateBotKeys(path: string, deviceId?: string): BotKeyBu
     // ignore on non-POSIX filesystems
   }
   renameSync(tmp, path);
+  return { sigKeypair, kemKeypair, deviceId };
+}
+
+export async function loadOrCreateDeviceIdentityAsync(
+  path: string,
+  deviceId?: string,
+): Promise<BotKeyBundle> {
+  try {
+    const raw = await readFile(path, "utf8");
+    const data = JSON.parse(raw) as Record<string, unknown>;
+    const sigPriv = crypto.b64Decode(String(data.ik_sig_priv_b64));
+    const kemPriv = crypto.b64Decode(String(data.dk_kem_priv_b64));
+    const storedDev = typeof data.device_id === "string" ? data.device_id : undefined;
+    return {
+      sigKeypair: {
+        publicKey: crypto.sigPublicFromPrivate(sigPriv),
+        privateKey: sigPriv,
+      },
+      kemKeypair: {
+        publicKey: crypto.kemPublicFromPrivate(kemPriv),
+        privateKey: kemPriv,
+      },
+      deviceId: deviceId ?? storedDev,
+    };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const sigKeypair = crypto.sigKeygen();
+  const kemKeypair = crypto.kemKeygen();
+  const payload: Record<string, string> = {
+    pqc_suite_version: crypto.PQC_SUITE_VERSION,
+    ik_sig_pub_b64: crypto.b64Encode(sigKeypair.publicKey),
+    ik_sig_priv_b64: crypto.b64Encode(sigKeypair.privateKey),
+    dk_kem_pub_b64: crypto.b64Encode(kemKeypair.publicKey),
+    dk_kem_priv_b64: crypto.b64Encode(kemKeypair.privateKey),
+  };
+  if (deviceId) payload.device_id = deviceId;
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp`;
+  await writeFile(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+  try {
+    await chmod(tmp, 0o600);
+  } catch {
+    // ignore on non-POSIX filesystems
+  }
+  await rename(tmp, path);
   return { sigKeypair, kemKeypair, deviceId };
 }
 
@@ -1965,8 +2041,8 @@ export class CampfireClient {
     if (!this.kemKeypair) this.kemKeypair = crypto.kemKeygen();
     const authSalt = randomBytes(crypto.ARGON2_SALT_LEN);
     const recSalt = randomBytes(crypto.ARGON2_SALT_LEN);
-    const pwKeys = crypto.derivePasswordKeys(Buffer.from(params.password, "utf8"), authSalt);
-    const recKeys = crypto.deriveRecoveryKeys(Buffer.from(params.recoveryKey, "utf8"), recSalt);
+    const pwKeys = await crypto.derivePasswordKeysAsync(Buffer.from(params.password, "utf8"), authSalt);
+    const recKeys = await crypto.deriveRecoveryKeysAsync(Buffer.from(params.recoveryKey, "utf8"), recSalt);
     const vaultPlain = Buffer.from(
       JSON.stringify({
         v: 1,
@@ -2041,12 +2117,14 @@ export class CampfireClient {
     const challenge = (await this.loginChallenge(params.username)) as Record<string, any>;
     const authSalt = crypto.b64Decode(String(challenge.auth_salt));
     const kdf = (challenge.kdf_params_json ?? {}) as Record<string, unknown>;
-    const pwKeys = crypto.derivePasswordKeys(
+    const pwKeys = await crypto.derivePasswordKeysAsync(
       Buffer.from(params.password, "utf8"),
       authSalt,
-      Number(kdf.memory_kib ?? crypto.ARGON2_MEMORY_KIB),
-      Number(kdf.time_cost ?? crypto.ARGON2_TIME_COST),
-      Number(kdf.parallelism ?? crypto.ARGON2_PARALLELISM),
+      {
+        memoryKib: Number(kdf.memory_kib ?? crypto.ARGON2_MEMORY_KIB),
+        timeCost: Number(kdf.time_cost ?? crypto.ARGON2_TIME_COST),
+        parallelism: Number(kdf.parallelism ?? crypto.ARGON2_PARALLELISM),
+      },
     );
     const body: Record<string, unknown> = {
       username: params.username.trim().toLowerCase(),
@@ -2137,8 +2215,8 @@ export class CampfireClient {
     if (!this.kemKeypair) this.kemKeypair = crypto.kemKeygen();
     const authSalt = randomBytes(crypto.ARGON2_SALT_LEN);
     const recSalt = randomBytes(crypto.ARGON2_SALT_LEN);
-    const pwKeys = crypto.derivePasswordKeys(Buffer.from(params.password, "utf8"), authSalt);
-    const recKeys = crypto.deriveRecoveryKeys(Buffer.from(params.recoveryKey, "utf8"), recSalt);
+    const pwKeys = await crypto.derivePasswordKeysAsync(Buffer.from(params.password, "utf8"), authSalt);
+    const recKeys = await crypto.deriveRecoveryKeysAsync(Buffer.from(params.recoveryKey, "utf8"), recSalt);
     const vaultPlain = Buffer.from(
       JSON.stringify({
         v: 1,
@@ -2258,6 +2336,30 @@ export class CampfireClient {
       };
     }
     return this.request<UserDirectoryEntry[]>("GET", "/api/v1/users");
+  }
+
+  async *iterUsers(
+    options: { pageSize?: number; maxUsers?: number } = {},
+  ): AsyncGenerator<UserDirectoryEntry> {
+    const maxUsers = options.maxUsers;
+    if (maxUsers !== undefined && maxUsers <= 0) return;
+    const clampedPageSize = Math.max(1, Math.min(200, Math.floor(options.pageSize ?? 100)));
+    let yielded = 0;
+    let afterId: string | null = null;
+    const seenCursors = new Set<string>();
+    while (true) {
+      const reqLimit =
+        maxUsers !== undefined ? Math.min(clampedPageSize, maxUsers - yielded) : clampedPageSize;
+      const page = await this.listUsers({ paginated: true, limit: reqLimit, afterId });
+      for (const user of page.items) {
+        yield user;
+        yielded += 1;
+        if (maxUsers !== undefined && yielded >= maxUsers) return;
+      }
+      if (!page.has_more || !page.next_cursor || seenCursors.has(page.next_cursor)) return;
+      seenCursors.add(page.next_cursor);
+      afterId = page.next_cursor;
+    }
   }
 
   async getUserAvatar(
@@ -2457,6 +2559,73 @@ export class CampfireClient {
     return this.sendMessage(channelId, env, options);
   }
 
+  async editMessage(
+    channelId: string,
+    messageId: string,
+    content: string | Embed | MessageEnvelope,
+    epochOrOptions?: number | { epoch?: number },
+  ): Promise<Record<string, unknown>> {
+    if (!this.sigKeypair) {
+      throw new CampfireClientError("sigKeypair is required to sign message edits");
+    }
+    if (!this.userId) await this.getMe();
+    let epoch = typeof epochOrOptions === "number" ? epochOrOptions : epochOrOptions?.epoch;
+    let cek: Buffer | undefined;
+    if (epoch === undefined) {
+      const latest = this.getLatestChannelCek(channelId);
+      if (!latest) throw new MissingChannelKeyError(`No CEK cached for channel ${channelId}`);
+      epoch = latest.epoch;
+      cek = latest.cek;
+    } else {
+      cek = this.getChannelCek(channelId, epoch);
+      if (!cek) {
+        throw new MissingChannelKeyError(`No CEK cached for channel ${channelId} epoch ${epoch}`);
+      }
+    }
+
+    const env: MessageEnvelope =
+      typeof content === "string"
+        ? buildTextEnvelope(content)
+        : "kind" in content
+          ? content
+          : buildEmbedEnvelope(content);
+
+    const encrypted = crypto.encryptMessageEdit({
+      cek,
+      channelId,
+      messageId,
+      authorId: this.userId!,
+      epoch,
+      plaintext: encodeEnvelope(env),
+    });
+    const sig = crypto.signMessageEdit(
+      this.sigKeypair.privateKey,
+      encrypted.aad,
+      encrypted.nonce,
+      encrypted.ciphertext,
+    );
+    return this.request<Record<string, unknown>>(
+      "PATCH",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        body: {
+          sender_device_id: this.deviceId,
+          epoch,
+          nonce: crypto.b64Encode(encrypted.nonce),
+          ciphertext: crypto.b64Encode(encrypted.ciphertext),
+          sender_sig: crypto.b64Encode(sig),
+        },
+      },
+    );
+  }
+
+  async deleteMessage(channelId: string, messageId: string): Promise<void> {
+    await this.request<void>(
+      "DELETE",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+    );
+  }
+
   async decryptMessagePayload(
     row: Record<string, any>,
     options: { requireValidSignature?: boolean } = {},
@@ -2498,31 +2667,54 @@ export class CampfireClient {
         senderSig = Buffer.alloc(0);
       }
     }
-    const aad = crypto.buildMessageAad(channelId, msgId, authorId, epoch, replyToId);
     let senderKey = this.getCachedDeviceKey(senderDeviceId);
     if (!senderKey) {
       await this.fetchChannelKeysRateLimited(channelId, true);
       senderKey = this.getCachedDeviceKey(senderDeviceId);
     }
-    const sigValid =
-      senderKey && senderSig.length > 0
-        ? crypto.verifyMessageSig(senderKey.ik_sig_pub, aad, nonce, ciphertext, senderSig)
-        : false;
-    if (requireValidSignature && !sigValid) {
-      throw new crypto.CampfireCryptoError(
-        `Message ${msgId} from device ${senderDeviceId} failed hybrid Ed25519+ML-DSA-65 signature verification`,
-      );
+    let sigValid = false;
+    let plaintext: Buffer;
+    if (row.edited_at) {
+      const editAad = crypto.buildMessageEditAad(channelId, msgId, authorId, epoch);
+      if (senderKey && senderSig.length > 0) {
+        const sigPayload = Buffer.concat([editAad, Buffer.from("|", "utf8"), nonce, ciphertext]);
+        sigValid = crypto.sigVerify(
+          senderKey.ik_sig_pub,
+          sigPayload,
+          senderSig,
+          crypto.MSG_EDIT_SIG_DOMAIN,
+        );
+      }
+      if (requireValidSignature && !sigValid) {
+        throw new crypto.CampfireCryptoError(
+          `Message ${msgId} from device ${senderDeviceId} failed hybrid Ed25519+ML-DSA-65 edit signature verification`,
+        );
+      }
+      const kObj = crypto.deriveObjectKey(cek, nonce, msgId);
+      plaintext = crypto.aeadDecrypt(kObj, nonce, ciphertext, editAad);
+      kObj.fill(0);
+    } else {
+      const aad = crypto.buildMessageAad(channelId, msgId, authorId, epoch, replyToId);
+      sigValid =
+        senderKey && senderSig.length > 0
+          ? crypto.verifyMessageSig(senderKey.ik_sig_pub, aad, nonce, ciphertext, senderSig)
+          : false;
+      if (requireValidSignature && !sigValid) {
+        throw new crypto.CampfireCryptoError(
+          `Message ${msgId} from device ${senderDeviceId} failed hybrid Ed25519+ML-DSA-65 signature verification`,
+        );
+      }
+      plaintext = crypto.decryptMessage({
+        cek,
+        channelId,
+        objUuid: msgId,
+        authorId,
+        epoch,
+        nonce,
+        ciphertext,
+        replyToId,
+      });
     }
-    const plaintext = crypto.decryptMessage({
-      cek,
-      channelId,
-      objUuid: msgId,
-      authorId,
-      epoch,
-      nonce,
-      ciphertext,
-      replyToId,
-    });
     return {
       id: msgId,
       channel_id: channelId,
@@ -2536,6 +2728,178 @@ export class CampfireClient {
       created_at: row.created_at ? String(row.created_at) : null,
       edited_at: row.edited_at ? String(row.edited_at) : null,
     };
+  }
+
+  async listMessagesPage(
+    channelId: string,
+    options: ListMessagesOptions = {},
+  ): Promise<MessageHistoryPage> {
+    const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 50)));
+    const requireValidSignature = options.requireValidSignature ?? true;
+    const skipUndecryptable = options.skipUndecryptable ?? true;
+    const autoFetchEnvelopes = options.autoFetchEnvelopes ?? true;
+
+    const params = new URLSearchParams();
+    params.set("paginated", "true");
+    params.set("limit", String(limit));
+    const cursorId = options.beforeId ?? options.before;
+    if (cursorId) params.set("before_id", cursorId);
+    if (options.beforeCreatedAt) params.set("before_created_at", options.beforeCreatedAt);
+
+    const raw = await this.request<any>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages?${params.toString()}`,
+    );
+    const isPage = raw && typeof raw === "object" && !Array.isArray(raw);
+    const rows: any[] = isPage
+      ? Array.isArray(raw.messages)
+        ? raw.messages
+        : []
+      : Array.isArray(raw)
+        ? raw
+        : [];
+    const hasMore = isPage ? Boolean(raw.has_more) : false;
+    const nextBeforeId = isPage && raw.next_before_id ? String(raw.next_before_id) : null;
+    const nextBeforeCreatedAt =
+      isPage && raw.next_before_created_at ? String(raw.next_before_created_at) : null;
+
+    const out: DecryptedMessage[] = [];
+    const skipped: UndecryptableMessageEntry[] = [];
+    const missingEpochs = new Set<number>();
+    let attemptedEnvelopeFetch = false;
+
+    for (const r of rows) {
+      if (r.deleted_at) continue;
+      const epoch = Number(r.epoch);
+      if (!this.getChannelCek(channelId, epoch)) {
+        if (autoFetchEnvelopes && !attemptedEnvelopeFetch) {
+          attemptedEnvelopeFetch = true;
+          try {
+            await this.fetchAndUnwrapEnvelopes(channelId, 1);
+          } catch (err) {
+            if (err instanceof TofuKeyMismatchError) throw err;
+            if (err instanceof CampfireClientError && err.statusCode === 401) throw err;
+          }
+        }
+        if (!this.getChannelCek(channelId, epoch)) {
+          const missErr = new MissingChannelKeyError(
+            `No CEK available for ${channelId} epoch ${epoch}`,
+          );
+          if (!skipUndecryptable) throw missErr;
+          if (Number.isFinite(epoch) && epoch > 0) missingEpochs.add(epoch);
+          skipped.push({
+            id: String(r.id ?? ""),
+            channel_id: String(r.channel_id ?? channelId),
+            author_id: String(r.author_id ?? ""),
+            sender_device_id: String(r.sender_device_id ?? ""),
+            epoch: Number.isFinite(epoch) ? epoch : 0,
+            created_at: r.created_at ? String(r.created_at) : null,
+            reason: "missing_key",
+            detail: missErr.message,
+          });
+          continue;
+        }
+      }
+      try {
+        out.push(await this.decryptMessagePayload(r, { requireValidSignature }));
+      } catch (err) {
+        if (err instanceof TofuKeyMismatchError) throw err;
+        if (!skipUndecryptable) throw err;
+        const detail = err instanceof Error ? err.message : String(err);
+        let reason: UndecryptableMessageReason;
+        if (err instanceof MissingChannelKeyError) {
+          reason = "missing_key";
+          if (Number.isFinite(epoch) && epoch > 0) missingEpochs.add(epoch);
+        } else if (detail.toLowerCase().includes("unknown sender device")) {
+          reason = "unknown_device";
+        } else if (detail.toLowerCase().includes("signature")) {
+          reason = "invalid_signature";
+        } else {
+          reason = "decrypt_failed";
+        }
+        skipped.push({
+          id: String(r.id ?? ""),
+          channel_id: String(r.channel_id ?? channelId),
+          author_id: String(r.author_id ?? ""),
+          sender_device_id: String(r.sender_device_id ?? ""),
+          epoch: Number.isFinite(epoch) ? epoch : 0,
+          created_at: r.created_at ? String(r.created_at) : null,
+          reason,
+          detail,
+        });
+      }
+    }
+
+    return {
+      messages: out,
+      has_more: hasMore,
+      next_before_id: nextBeforeId,
+      next_before_created_at: nextBeforeCreatedAt,
+      skipped,
+      missing_epochs: [...missingEpochs].sort((a, b) => a - b),
+    };
+  }
+
+  async listMessages(
+    channelId: string,
+    options: ListMessagesOptions & { paginated: true },
+  ): Promise<MessageHistoryPage>;
+  async listMessages(
+    channelId: string,
+    limitOrOptions?: number | (ListMessagesOptions & { paginated?: false }),
+  ): Promise<DecryptedMessage[]>;
+  async listMessages(
+    channelId: string,
+    limitOrOptions: number | ListMessagesOptions = 50,
+  ): Promise<DecryptedMessage[] | MessageHistoryPage> {
+    const opts: ListMessagesOptions =
+      typeof limitOrOptions === "number" ? { limit: limitOrOptions } : limitOrOptions;
+    const page = await this.listMessagesPage(channelId, opts);
+    if (opts.paginated) return page;
+    return page.messages;
+  }
+
+  async *iterMessages(
+    channelId: string,
+    options: {
+      pageSize?: number;
+      maxMessages?: number;
+      requireValidSignature?: boolean;
+      skipUndecryptable?: boolean;
+      autoFetchEnvelopes?: boolean;
+    } = {},
+  ): AsyncGenerator<DecryptedMessage> {
+    const maxMessages = options.maxMessages;
+    if (maxMessages !== undefined && maxMessages <= 0) return;
+    const clampedPageSize = Math.max(1, Math.min(100, Math.floor(options.pageSize ?? 50)));
+    let yielded = 0;
+    let beforeId: string | undefined;
+    let beforeCreatedAt: string | undefined;
+    const seenCursors = new Set<string>();
+    while (true) {
+      const reqLimit =
+        maxMessages !== undefined ? Math.min(clampedPageSize, maxMessages - yielded) : clampedPageSize;
+      const page = await this.listMessagesPage(channelId, {
+        limit: reqLimit,
+        beforeId,
+        beforeCreatedAt,
+        requireValidSignature: options.requireValidSignature,
+        skipUndecryptable: options.skipUndecryptable,
+        autoFetchEnvelopes: options.autoFetchEnvelopes,
+      });
+      for (const msg of page.messages) {
+        yield msg;
+        yielded += 1;
+        if (maxMessages !== undefined && yielded >= maxMessages) return;
+      }
+      if (!page.has_more) return;
+      if (!page.next_before_id && !page.next_before_created_at) return;
+      const cursorKey = `${page.next_before_created_at ?? ""}|${page.next_before_id ?? ""}`;
+      if (seenCursors.has(cursorKey)) return;
+      seenCursors.add(cursorKey);
+      beforeId = page.next_before_id ?? undefined;
+      beforeCreatedAt = page.next_before_created_at ?? undefined;
+    }
   }
 
   // ------------------------------------------------------------------

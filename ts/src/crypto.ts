@@ -1022,11 +1022,10 @@ export function deriveMek(cek: Uint8Array, channelId: string, epoch: number): Bu
 // 5. Password & Recovery KDF (Argon2id + HKDF-SHA384)
 // ---------------------------------------------------------------------------
 
-function deriveArgon2idMaster(
-  secretBytes: Uint8Array,
+function validateArgon2Params(
   salt: Uint8Array,
   params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
-): Buffer {
+): { memoryKib: number; timeCost: number; parallelism: number } {
   const memoryKib = params?.memoryKib ?? ARGON2_MEMORY_KIB;
   const timeCost = params?.timeCost ?? ARGON2_TIME_COST;
   const parallelism = params?.parallelism ?? ARGON2_PARALLELISM;
@@ -1042,6 +1041,15 @@ function deriveArgon2idMaster(
   if (parallelism < ARGON2_MIN_PARALLELISM || parallelism > ARGON2_MAX_PARALLELISM) {
     throw new Error(`Argon2id parallelism out of bounds: ${parallelism}`);
   }
+  return { memoryKib, timeCost, parallelism };
+}
+
+function deriveArgon2idMaster(
+  secretBytes: Uint8Array,
+  salt: Uint8Array,
+  params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
+): Buffer {
+  const { memoryKib, timeCost, parallelism } = validateArgon2Params(salt, params);
   return nodeCrypto.argon2Sync("argon2id", {
     message: secretBytes,
     nonce: salt,
@@ -1049,6 +1057,34 @@ function deriveArgon2idMaster(
     passes: timeCost,
     parallelism,
     tagLength: ARGON2_HASH_LEN,
+  });
+}
+
+function deriveArgon2idMasterAsync(
+  secretBytes: Uint8Array,
+  salt: Uint8Array,
+  params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
+): Promise<Buffer> {
+  const { memoryKib, timeCost, parallelism } = validateArgon2Params(salt, params);
+  return new Promise<Buffer>((resolve, reject) => {
+    nodeCrypto.argon2(
+      "argon2id",
+      {
+        message: secretBytes,
+        nonce: salt,
+        memory: memoryKib,
+        passes: timeCost,
+        parallelism,
+        tagLength: ARGON2_HASH_LEN,
+      },
+      (err, derivedKey) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(derivedKey);
+      },
+    );
   });
 }
 
@@ -1071,6 +1107,32 @@ export function deriveRecoveryKeys(
   params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
 ): RecoveryDerivedKeys {
   const master = deriveArgon2idMaster(recoveryKeyBytes, salt, params);
+  return {
+    master,
+    recoveryAuthSecret: hkdfSha384(master, Buffer.alloc(0), RECOVERY_AUTH_INFO, ARGON2_HASH_LEN),
+    recoveryVaultKey: hkdfSha384(master, Buffer.alloc(0), RECOVERY_VAULT_INFO, ARGON2_HASH_LEN),
+  };
+}
+
+export async function derivePasswordKeysAsync(
+  passwordBytes: Uint8Array,
+  salt: Uint8Array,
+  params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
+): Promise<PasswordDerivedKeys> {
+  const master = await deriveArgon2idMasterAsync(passwordBytes, salt, params);
+  return {
+    master,
+    authSecret: hkdfSha384(master, Buffer.alloc(0), AUTH_SECRET_INFO, ARGON2_HASH_LEN),
+    vaultKey: hkdfSha384(master, Buffer.alloc(0), VAULT_KEY_INFO, ARGON2_HASH_LEN),
+  };
+}
+
+export async function deriveRecoveryKeysAsync(
+  recoveryKeyBytes: Uint8Array,
+  salt: Uint8Array,
+  params?: { memoryKib?: number; timeCost?: number; parallelism?: number },
+): Promise<RecoveryDerivedKeys> {
+  const master = await deriveArgon2idMasterAsync(recoveryKeyBytes, salt, params);
   return {
     master,
     recoveryAuthSecret: hkdfSha384(master, Buffer.alloc(0), RECOVERY_AUTH_INFO, ARGON2_HASH_LEN),

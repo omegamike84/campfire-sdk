@@ -53,6 +53,7 @@ from campfire_sdk.models import (
     GuestPassportResponse,
     IceServerConfig,
     MessageEnvelope,
+    MessageHistoryPage,
     NexusDirectoryResponse,
     NexusEdge,
     PresenceStatus,
@@ -60,6 +61,7 @@ from campfire_sdk.models import (
     ServerCard,
     ServerInfo,
     ToyEvent,
+    UndecryptableMessageEntry,
     UserDirectoryEntry,
     UserDirectoryPage,
     UserPublic,
@@ -961,14 +963,14 @@ class CampfireClient:
         device_label: str = "campfire-sdk",
     ) -> dict[str, Any]:
         if self.sig_keypair is None:
-            self.sig_keypair = crypto.sig_keygen()
+            self.sig_keypair = await crypto.sig_keygen_async()
         if self.kem_keypair is None:
-            self.kem_keypair = crypto.kem_keygen()
+            self.kem_keypair = await crypto.kem_keygen_async()
 
         auth_salt = os.urandom(crypto.ARGON2_SALT_LEN)
         rec_salt = os.urandom(crypto.ARGON2_SALT_LEN)
-        pw_keys = crypto.derive_password_keys(password.encode("utf-8"), auth_salt)
-        rec_keys = crypto.derive_recovery_keys(recovery_key.encode("utf-8"), rec_salt)
+        pw_keys = await crypto.derive_password_keys_async(password.encode("utf-8"), auth_salt)
+        rec_keys = await crypto.derive_recovery_keys_async(recovery_key.encode("utf-8"), rec_salt)
 
         vault_plain = json.dumps(
             {
@@ -989,7 +991,8 @@ class CampfireClient:
         label_ct = crypto.VaultManager.encrypt_device_label(
             pw_keys.vault_key, self.device_id, device_label
         )
-        device_self_sig = crypto.sign_device_self_sig(
+        device_self_sig = await asyncio.to_thread(
+            crypto.sign_device_self_sig,
             self.sig_keypair.private_key,
             self.device_id,
             self.sig_keypair.public_key,
@@ -1042,7 +1045,7 @@ class CampfireClient:
         challenge = await self.login_challenge(username)
         auth_salt = crypto.b64_decode(str(challenge["auth_salt"]))
         params = challenge.get("kdf_params_json") or {}
-        pw_keys = crypto.derive_password_keys(
+        pw_keys = await crypto.derive_password_keys_async(
             password.encode("utf-8"),
             auth_salt,
             memory_kib=int(params.get("memory_kib", crypto.ARGON2_MEMORY_KIB)),
@@ -1062,12 +1065,13 @@ class CampfireClient:
         pending_sig: crypto.HybridSigKeypair | None = None
         pending_kem: crypto.HybridKemKeypair | None = None
         if register_device_if_new:
-            pending_sig = self.sig_keypair or crypto.sig_keygen()
-            pending_kem = self.kem_keypair or crypto.kem_keygen()
+            pending_sig = self.sig_keypair or await crypto.sig_keygen_async()
+            pending_kem = self.kem_keypair or await crypto.kem_keygen_async()
             label_ct = crypto.VaultManager.encrypt_device_label(
                 pw_keys.vault_key, self.device_id, device_label
             )
-            device_self_sig = crypto.sign_device_self_sig(
+            device_self_sig = await asyncio.to_thread(
+                crypto.sign_device_self_sig,
                 pending_sig.private_key,
                 self.device_id,
                 pending_sig.public_key,
@@ -1122,11 +1126,15 @@ class CampfireClient:
                     sig_priv = crypto.b64_decode(vault["ik_sig_priv_b64"])
                     kem_priv = crypto.b64_decode(vault["dk_kem_priv_b64"])
                     self.sig_keypair = crypto.HybridSigKeypair(
-                        public_key=crypto.sig_public_from_private(sig_priv),
+                        public_key=await asyncio.to_thread(
+                            crypto.sig_public_from_private, sig_priv
+                        ),
                         private_key=sig_priv,
                     )
                     self.kem_keypair = crypto.HybridKemKeypair(
-                        public_key=crypto.kem_public_from_private(kem_priv),
+                        public_key=await asyncio.to_thread(
+                            crypto.kem_public_from_private, kem_priv
+                        ),
                         private_key=kem_priv,
                     )
         return data
@@ -1141,14 +1149,14 @@ class CampfireClient:
     ) -> dict[str, Any]:
         """Claim an admin-provisioned ``pending_claim`` account using client-generated PQ keys."""
         if self.sig_keypair is None:
-            self.sig_keypair = crypto.sig_keygen()
+            self.sig_keypair = await crypto.sig_keygen_async()
         if self.kem_keypair is None:
-            self.kem_keypair = crypto.kem_keygen()
+            self.kem_keypair = await crypto.kem_keygen_async()
 
         auth_salt = os.urandom(crypto.ARGON2_SALT_LEN)
         rec_salt = os.urandom(crypto.ARGON2_SALT_LEN)
-        pw_keys = crypto.derive_password_keys(password.encode("utf-8"), auth_salt)
-        rec_keys = crypto.derive_recovery_keys(recovery_key.encode("utf-8"), rec_salt)
+        pw_keys = await crypto.derive_password_keys_async(password.encode("utf-8"), auth_salt)
+        rec_keys = await crypto.derive_recovery_keys_async(recovery_key.encode("utf-8"), rec_salt)
 
         vault_plain = json.dumps(
             {
@@ -1168,7 +1176,8 @@ class CampfireClient:
         label_ct = crypto.VaultManager.encrypt_device_label(
             pw_keys.vault_key, self.device_id, device_label
         )
-        device_self_sig = crypto.sign_device_self_sig(
+        device_self_sig = await asyncio.to_thread(
+            crypto.sign_device_self_sig,
             self.sig_keypair.private_key,
             self.device_id,
             self.sig_keypair.public_key,
@@ -1272,6 +1281,39 @@ class CampfireClient:
         rows = (await self._request("GET", "/api/v1/users")).json()
         return [UserDirectoryEntry.from_dict(r) for r in rows]
 
+    async def iter_users(
+        self,
+        *,
+        page_size: int = 100,
+        max_users: int | None = None,
+    ) -> AsyncIterator[UserDirectoryEntry]:
+        """Yield local directory users across cursor-paginated ``GET /api/v1/users`` pages."""
+        if max_users is not None and max_users <= 0:
+            return
+        clamped_page_size = max(1, min(200, int(page_size)))
+        yielded = 0
+        after_id: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            req_limit = clamped_page_size
+            if max_users is not None:
+                req_limit = min(req_limit, max_users - yielded)
+            page = await self.list_users(
+                paginated=True,
+                limit=req_limit,
+                after_id=after_id,
+            )
+            assert isinstance(page, UserDirectoryPage)
+            for user in page.items:
+                yield user
+                yielded += 1
+                if max_users is not None and yielded >= max_users:
+                    return
+            if not page.has_more or not page.next_cursor or page.next_cursor in seen_cursors:
+                return
+            seen_cursors.add(page.next_cursor)
+            after_id = page.next_cursor
+
     async def get_user_avatar(
         self,
         user_id: str,
@@ -1363,7 +1405,8 @@ class CampfireClient:
             if exc.response.status_code != 401:
                 raise
 
-        device_self_sig = crypto.sign_device_self_sig(
+        device_self_sig = await asyncio.to_thread(
+            crypto.sign_device_self_sig,
             self.sig_keypair.private_key,
             self.device_id,
             self.sig_keypair.public_key,
@@ -1556,15 +1599,18 @@ class CampfireClient:
                     # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
                     self.tofu.verify_device_key(dk)
         envelopes: list[dict[str, str]] = []
+        sig_priv = self.sig_keypair.private_key
         for dk in peer_keys:
-            wrapped = crypto.wrap_cek_envelope(
-                cek=actual_cek,
-                channel_id=channel_id,
-                epoch=epoch,
-                sender_device_id=self.device_id,
-                recipient_device_id=dk.device_id,
-                recipient_dk_kem_pub=dk.dk_kem_pub,
-                sender_ik_sig_priv=self.sig_keypair.private_key,
+            wrapped = await asyncio.to_thread(
+                lambda dk=dk, sig_priv=sig_priv: crypto.wrap_cek_envelope(
+                    cek=actual_cek,
+                    channel_id=channel_id,
+                    epoch=epoch,
+                    sender_device_id=self.device_id,
+                    recipient_device_id=dk.device_id,
+                    recipient_dk_kem_pub=dk.dk_kem_pub,
+                    sender_ik_sig_priv=sig_priv,
+                )
             )
             envelopes.append(
                 {
@@ -1631,7 +1677,8 @@ class CampfireClient:
                     if isinstance(raw_dk_kem, str) and isinstance(raw_self_sig, str):
                         sender_dk_kem = crypto.b64_decode(raw_dk_kem)
                         sender_self_sig = crypto.b64_decode(raw_self_sig)
-                        if not crypto.verify_device_self_sig(
+                        if not await asyncio.to_thread(
+                            crypto.verify_device_self_sig,
                             env.sender_device_id,
                             env.sender_ik_sig_pub,
                             sender_dk_kem,
@@ -1662,17 +1709,21 @@ class CampfireClient:
                             )
                         fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
                         self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
-                cek = crypto.unwrap_cek_envelope(
-                    channel_id=env.channel_id,
-                    epoch=env.epoch,
-                    sender_device_id=env.sender_device_id,
-                    recipient_device_id=env.recipient_device_id,
-                    recipient_dk_kem_priv=self.kem_keypair.private_key,
-                    sender_ik_sig_pub=env.sender_ik_sig_pub,
-                    kem_ciphertext=env.kem_ciphertext,
-                    wrapped_cek=env.wrapped_cek,
-                    sender_sig=env.sender_sig,
-                    recipient_dk_kem_pub=self.kem_keypair.public_key,
+                kem_priv = self.kem_keypair.private_key
+                kem_pub = self.kem_keypair.public_key
+                cek = await asyncio.to_thread(
+                    lambda env=env, kem_priv=kem_priv, kem_pub=kem_pub: crypto.unwrap_cek_envelope(
+                        channel_id=env.channel_id,
+                        epoch=env.epoch,
+                        sender_device_id=env.sender_device_id,
+                        recipient_device_id=env.recipient_device_id,
+                        recipient_dk_kem_priv=kem_priv,
+                        sender_ik_sig_pub=env.sender_ik_sig_pub,
+                        kem_ciphertext=env.kem_ciphertext,
+                        wrapped_cek=env.wrapped_cek,
+                        sender_sig=env.sender_sig,
+                        recipient_dk_kem_pub=kem_pub,
+                    )
                 )
                 self.set_channel_cek(env.channel_id, env.epoch, cek)
                 unwrapped_map[env.epoch] = cek
@@ -1731,7 +1782,8 @@ class CampfireClient:
             plaintext=env.to_bytes(),
             reply_to_id=reply_to_id,
         )
-        sig = crypto.sign_message(
+        sig = await asyncio.to_thread(
+            crypto.sign_message,
             self.sig_keypair.private_key,
             encrypted.aad,
             encrypted.nonce,
@@ -1816,7 +1868,8 @@ class CampfireClient:
             epoch=epoch,
             plaintext=env.to_bytes(),
         )
-        sig = crypto.sign_message_edit(
+        sig = await asyncio.to_thread(
+            crypto.sign_message_edit,
             self.sig_keypair.private_key,
             encrypted.aad,
             encrypted.nonce,
@@ -1838,32 +1891,198 @@ class CampfireClient:
     async def delete_message(self, channel_id: str, message_id: str) -> None:
         await self._request("DELETE", f"/api/v1/channels/{channel_id}/messages/{message_id}")
 
+    async def list_messages_page(
+        self,
+        channel_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        before_id: str | None = None,
+        before_created_at: str | None = None,
+        require_valid_signature: bool = True,
+        skip_undecryptable: bool = True,
+        auto_fetch_envelopes: bool = True,
+    ) -> MessageHistoryPage:
+        clamped_limit = max(1, min(100, int(limit)))
+        params: dict[str, Any] = {"paginated": "true", "limit": clamped_limit}
+        cursor_id = before_id or before
+        if cursor_id:
+            params["before_id"] = cursor_id
+        if before_created_at:
+            params["before_created_at"] = before_created_at
+
+        raw = (
+            await self._request("GET", f"/api/v1/channels/{channel_id}/messages", params=params)
+        ).json()
+        is_page = isinstance(raw, dict)
+        rows = raw.get("messages", []) if is_page else (raw if isinstance(raw, list) else [])
+        has_more = bool(raw.get("has_more", False)) if is_page else False
+        next_before_id = (
+            str(raw["next_before_id"]) if (is_page and raw.get("next_before_id")) else None
+        )
+        next_before_created_at = (
+            str(raw["next_before_created_at"])
+            if (is_page and raw.get("next_before_created_at"))
+            else None
+        )
+
+        messages: list[DecryptedMessage] = []
+        skipped: list[UndecryptableMessageEntry] = []
+        missing_epochs: set[int] = set()
+        attempted_envelope_fetch = False
+
+        for r in rows:
+            if r.get("deleted_at") is not None:
+                continue
+            epoch = int(r.get("epoch", 0))
+            if self.get_channel_cek(channel_id, epoch) is None:
+                if auto_fetch_envelopes and not attempted_envelope_fetch:
+                    attempted_envelope_fetch = True
+                    try:
+                        await self.fetch_and_unwrap_envelopes(channel_id, since_epoch=1)
+                    except TofuKeyMismatchError:
+                        raise
+                    except CampfireClientError as exc:
+                        if getattr(exc, "status_code", None) == 401:
+                            raise
+                    except Exception:
+                        pass
+                if self.get_channel_cek(channel_id, epoch) is None:
+                    miss_err = MissingChannelKeyError(
+                        f"No CEK available for channel {channel_id} epoch {epoch}"
+                    )
+                    if not skip_undecryptable:
+                        raise miss_err
+                    if epoch > 0:
+                        missing_epochs.add(epoch)
+                    skipped.append(
+                        UndecryptableMessageEntry(
+                            id=str(r.get("id", "")),
+                            channel_id=str(r.get("channel_id", channel_id)),
+                            author_id=str(r.get("author_id", "")),
+                            sender_device_id=str(r.get("sender_device_id", "")),
+                            epoch=epoch,
+                            created_at=str(r["created_at"]) if r.get("created_at") else None,
+                            reason="missing_key",
+                            detail=str(miss_err),
+                        )
+                    )
+                    continue
+            try:
+                messages.append(
+                    await self.decrypt_message_payload(
+                        r, require_valid_signature=require_valid_signature
+                    )
+                )
+            except TofuKeyMismatchError:
+                raise
+            except Exception as exc:
+                if not skip_undecryptable:
+                    raise
+                detail = str(exc)
+                low = detail.lower()
+                if isinstance(exc, MissingChannelKeyError):
+                    reason = "missing_key"
+                    if epoch > 0:
+                        missing_epochs.add(epoch)
+                elif "unknown sender device" in low:
+                    reason = "unknown_device"
+                elif "signature" in low:
+                    reason = "invalid_signature"
+                else:
+                    reason = "decrypt_failed"
+                skipped.append(
+                    UndecryptableMessageEntry(
+                        id=str(r.get("id", "")),
+                        channel_id=str(r.get("channel_id", channel_id)),
+                        author_id=str(r.get("author_id", "")),
+                        sender_device_id=str(r.get("sender_device_id", "")),
+                        epoch=epoch,
+                        created_at=str(r["created_at"]) if r.get("created_at") else None,
+                        reason=reason,
+                        detail=detail,
+                    )
+                )
+
+        return MessageHistoryPage(
+            messages=messages,
+            has_more=has_more,
+            next_before_id=next_before_id,
+            next_before_created_at=next_before_created_at,
+            skipped=skipped,
+            missing_epochs=sorted(missing_epochs),
+        )
+
     async def list_messages(
         self,
         channel_id: str,
         *,
         before: str | None = None,
+        before_id: str | None = None,
+        before_created_at: str | None = None,
         limit: int = 50,
         require_valid_signature: bool = True,
+        skip_undecryptable: bool = True,
+        auto_fetch_envelopes: bool = True,
     ) -> list[DecryptedMessage]:
-        params: dict[str, Any] = {"limit": limit}
-        if before:
-            params["before"] = before
-        rows = (
-            await self._request("GET", f"/api/v1/channels/{channel_id}/messages", params=params)
-        ).json()
-        if isinstance(rows, dict):
-            rows = rows.get("messages", [])
-        messages: list[DecryptedMessage] = []
-        for r in rows:
-            if r.get("deleted_at") is not None:
-                continue
-            messages.append(
-                await self.decrypt_message_payload(
-                    r, require_valid_signature=require_valid_signature
-                )
+        page = await self.list_messages_page(
+            channel_id,
+            limit=limit,
+            before=before,
+            before_id=before_id,
+            before_created_at=before_created_at,
+            require_valid_signature=require_valid_signature,
+            skip_undecryptable=skip_undecryptable,
+            auto_fetch_envelopes=auto_fetch_envelopes,
+        )
+        return page.messages
+
+    async def iter_messages(
+        self,
+        channel_id: str,
+        *,
+        page_size: int = 50,
+        max_messages: int | None = None,
+        require_valid_signature: bool = True,
+        skip_undecryptable: bool = True,
+        auto_fetch_envelopes: bool = True,
+    ) -> AsyncIterator[DecryptedMessage]:
+        """Yield decrypted messages from newest to oldest across paginated history."""
+        if max_messages is not None and max_messages <= 0:
+            return
+        clamped_page_size = max(1, min(100, int(page_size)))
+        yielded = 0
+        before_id: str | None = None
+        before_created_at: str | None = None
+        seen_cursors: set[tuple[str | None, str | None]] = set()
+        while True:
+            req_limit = clamped_page_size
+            if max_messages is not None:
+                req_limit = min(req_limit, max_messages - yielded)
+            page = await self.list_messages_page(
+                channel_id,
+                limit=req_limit,
+                before_id=before_id,
+                before_created_at=before_created_at,
+                require_valid_signature=require_valid_signature,
+                skip_undecryptable=skip_undecryptable,
+                auto_fetch_envelopes=auto_fetch_envelopes,
             )
-        return messages
+            for msg in page.messages:
+                yield msg
+                yielded += 1
+                if max_messages is not None and yielded >= max_messages:
+                    return
+            if not page.has_more:
+                return
+            next_cursor = (page.next_before_created_at, page.next_before_id)
+            if (not page.next_before_id and not page.next_before_created_at) or (
+                next_cursor in seen_cursors
+            ):
+                return
+            seen_cursors.add(next_cursor)
+            before_id = page.next_before_id
+            before_created_at = page.next_before_created_at
 
     async def decrypt_message_payload(
         self,
@@ -1909,8 +2128,13 @@ class CampfireClient:
             await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
             sender_key = self._get_cached_device_key(sender_device_id)
         if sender_key is not None and sender_sig:
-            sig_valid = crypto.verify_message_sig(
-                sender_key.ik_sig_pub, aad, nonce, ciphertext, sender_sig
+            sig_valid = await asyncio.to_thread(
+                crypto.verify_message_sig,
+                sender_key.ik_sig_pub,
+                aad,
+                nonce,
+                ciphertext,
+                sender_sig,
             )
 
         if require_valid_signature and not sig_valid:

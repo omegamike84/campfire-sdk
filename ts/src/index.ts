@@ -1,4 +1,5 @@
 export * as crypto from "./crypto.ts";
+export { derivePasswordKeysAsync, deriveRecoveryKeysAsync } from "./crypto.ts";
 export * as bip39 from "./bip39.ts";
 export * from "./models.ts";
 export * from "./provider.ts";

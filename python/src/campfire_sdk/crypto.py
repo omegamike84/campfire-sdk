@@ -14,6 +14,7 @@ Apache-2.0 License.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import ctypes
 import ctypes.util
@@ -338,6 +339,8 @@ class _OpenSslPqcBackend:
         lib.OpenSSL_version.argtypes = [c_int]
         lib.OpenSSL_version.restype = c_char_p
 
+        lib.ERR_clear_error.argtypes = []
+        lib.ERR_clear_error.restype = None
         lib.ERR_get_error.argtypes = []
         lib.ERR_get_error.restype = c_ulong
         lib.ERR_error_string_n.argtypes = [c_ulong, c_char_p, c_size_t]
@@ -433,6 +436,7 @@ class _OpenSslPqcBackend:
         return "; ".join(messages) if messages else "unknown OpenSSL error"
 
     def _verify_pqc_support(self) -> None:
+        self._lib.ERR_clear_error()
         for alg in (b"ML-KEM-768", b"ML-DSA-65"):
             pkey = self._lib.EVP_PKEY_Q_keygen(None, None, alg)
             if not pkey:
@@ -463,6 +467,7 @@ class _OpenSslPqcBackend:
         return buf.raw
 
     def mlkem768_keygen(self) -> tuple[bytes, bytes]:
+        self._lib.ERR_clear_error()
         pkey = self._lib.EVP_PKEY_Q_keygen(None, None, b"ML-KEM-768")
         if not pkey:
             raise PqcBackendError(f"ML-KEM-768 keygen failed: {self._drain_errors()}")
@@ -475,6 +480,7 @@ class _OpenSslPqcBackend:
             self._lib.EVP_PKEY_free(pkey)
 
     def mlkem768_public_from_private(self, priv_bytes: bytes) -> bytes:
+        self._lib.ERR_clear_error()
         if len(priv_bytes) != MLKEM768_PRIV_LEN:
             raise ValueError(
                 f"ML-KEM-768 private key must be {MLKEM768_PRIV_LEN} bytes, got {len(priv_bytes)}"
@@ -492,6 +498,7 @@ class _OpenSslPqcBackend:
             self._lib.EVP_PKEY_free(pkey)
 
     def mlkem768_encapsulate(self, pub_bytes: bytes) -> tuple[bytes, bytes]:
+        self._lib.ERR_clear_error()
         if len(pub_bytes) != MLKEM768_PUB_LEN:
             raise ValueError(
                 f"ML-KEM-768 public key must be {MLKEM768_PUB_LEN} bytes, got {len(pub_bytes)}"
@@ -543,6 +550,7 @@ class _OpenSslPqcBackend:
             self._lib.EVP_PKEY_free(pkey)
 
     def mlkem768_decapsulate(self, priv_bytes: bytes, ct_bytes: bytes) -> bytes:
+        self._lib.ERR_clear_error()
         if len(priv_bytes) != MLKEM768_PRIV_LEN:
             raise ValueError(
                 f"ML-KEM-768 private key must be {MLKEM768_PRIV_LEN} bytes, got {len(priv_bytes)}"
@@ -594,6 +602,7 @@ class _OpenSslPqcBackend:
             self._lib.EVP_PKEY_free(pkey)
 
     def mldsa65_keygen(self) -> tuple[bytes, bytes]:
+        self._lib.ERR_clear_error()
         pkey = self._lib.EVP_PKEY_Q_keygen(None, None, b"ML-DSA-65")
         if not pkey:
             raise PqcBackendError(f"ML-DSA-65 keygen failed: {self._drain_errors()}")
@@ -606,6 +615,7 @@ class _OpenSslPqcBackend:
             self._lib.EVP_PKEY_free(pkey)
 
     def mldsa65_public_from_private(self, priv_bytes: bytes) -> bytes:
+        self._lib.ERR_clear_error()
         if len(priv_bytes) != MLDSA65_PRIV_LEN:
             raise ValueError(
                 f"ML-DSA-65 private key must be {MLDSA65_PRIV_LEN} bytes, got {len(priv_bytes)}"
@@ -621,6 +631,7 @@ class _OpenSslPqcBackend:
             self._lib.EVP_PKEY_free(pkey)
 
     def mldsa65_sign(self, priv_bytes: bytes, message: bytes) -> bytes:
+        self._lib.ERR_clear_error()
         if len(priv_bytes) != MLDSA65_PRIV_LEN:
             raise ValueError(
                 f"ML-DSA-65 private key must be {MLDSA65_PRIV_LEN} bytes, got {len(priv_bytes)}"
@@ -666,6 +677,7 @@ class _OpenSslPqcBackend:
             self._lib.EVP_PKEY_free(pkey)
 
     def mldsa65_verify(self, pub_bytes: bytes, message: bytes, sig_bytes: bytes) -> bool:
+        self._lib.ERR_clear_error()
         if len(pub_bytes) != MLDSA65_PUB_LEN or len(sig_bytes) != MLDSA65_SIG_LEN:
             return False
         pkey = self._lib.EVP_PKEY_new_raw_public_key_ex(
@@ -824,6 +836,25 @@ def kem_decapsulate(
     )
 
 
+async def kem_keygen_async() -> HybridKemKeypair:
+    """Async thread-offloaded wrapper for :func:`kem_keygen`."""
+    return await asyncio.to_thread(kem_keygen)
+
+
+async def kem_encapsulate_async(dk_kem_pub: bytes) -> tuple[bytes, bytes]:
+    """Async thread-offloaded wrapper for :func:`kem_encapsulate`."""
+    return await asyncio.to_thread(kem_encapsulate, dk_kem_pub)
+
+
+async def kem_decapsulate_async(
+    dk_kem_priv: bytes,
+    kem_ciphertext: bytes,
+    dk_kem_pub: bytes | None = None,
+) -> bytes:
+    """Async thread-offloaded wrapper for :func:`kem_decapsulate`."""
+    return await asyncio.to_thread(kem_decapsulate, dk_kem_priv, kem_ciphertext, dk_kem_pub)
+
+
 # ---------------------------------------------------------------------------
 # 2. Hybrid Signatures: Ed25519 + ML-DSA-65
 # ---------------------------------------------------------------------------
@@ -891,6 +922,30 @@ def sig_verify(
         ik_sig_pub[ED25519_PUB_LEN:], signing_input, signature[ED25519_SIG_LEN:]
     )
     return ed_ok and ml_ok
+
+
+async def sig_keygen_async() -> HybridSigKeypair:
+    """Async thread-offloaded wrapper for :func:`sig_keygen`."""
+    return await asyncio.to_thread(sig_keygen)
+
+
+async def sig_sign_async(
+    ik_sig_priv: bytes,
+    message: bytes,
+    domain_prefix: bytes = MSG_SIG_DOMAIN,
+) -> bytes:
+    """Async thread-offloaded wrapper for :func:`sig_sign`."""
+    return await asyncio.to_thread(sig_sign, ik_sig_priv, message, domain_prefix)
+
+
+async def sig_verify_async(
+    ik_sig_pub: bytes,
+    message: bytes,
+    signature: bytes,
+    domain_prefix: bytes = MSG_SIG_DOMAIN,
+) -> bool:
+    """Async thread-offloaded wrapper for :func:`sig_verify`."""
+    return await asyncio.to_thread(sig_verify, ik_sig_pub, message, signature, domain_prefix)
 
 
 def sig_fingerprint_sha384(ik_sig_pub: bytes) -> bytes:
@@ -1669,6 +1724,46 @@ def derive_recovery_keys(
         recovery_vault_key=hkdf_sha384(
             ikm=master, salt=b"", info=RECOVERY_VAULT_INFO, length=ARGON2_HASH_LEN
         ),
+    )
+
+
+async def derive_password_keys_async(
+    password_bytes: bytes,
+    salt: bytes,
+    *,
+    memory_kib: int = ARGON2_MEMORY_KIB,
+    time_cost: int = ARGON2_TIME_COST,
+    parallelism: int = ARGON2_PARALLELISM,
+) -> PasswordDerivedKeys:
+    """Async thread-offloaded wrapper for :func:`derive_password_keys`."""
+    return await asyncio.to_thread(
+        lambda: derive_password_keys(
+            password_bytes,
+            salt,
+            memory_kib=memory_kib,
+            time_cost=time_cost,
+            parallelism=parallelism,
+        )
+    )
+
+
+async def derive_recovery_keys_async(
+    recovery_key_bytes: bytes,
+    salt: bytes,
+    *,
+    memory_kib: int = ARGON2_MEMORY_KIB,
+    time_cost: int = ARGON2_TIME_COST,
+    parallelism: int = ARGON2_PARALLELISM,
+) -> RecoveryDerivedKeys:
+    """Async thread-offloaded wrapper for :func:`derive_recovery_keys`."""
+    return await asyncio.to_thread(
+        lambda: derive_recovery_keys(
+            recovery_key_bytes,
+            salt,
+            memory_kib=memory_kib,
+            time_cost=time_cost,
+            parallelism=parallelism,
+        )
     )
 
 

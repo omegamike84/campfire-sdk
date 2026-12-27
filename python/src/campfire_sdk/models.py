@@ -872,6 +872,30 @@ class DecryptedMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class UndecryptableMessageEntry:
+    id: str
+    channel_id: str
+    author_id: str
+    sender_device_id: str
+    epoch: int
+    created_at: str | None
+    reason: str
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class MessageHistoryPage:
+    """Paginated decrypted message history in server order (newest-first, DESC)."""
+
+    messages: list[DecryptedMessage]
+    has_more: bool
+    next_before_id: str | None = None
+    next_before_created_at: str | None = None
+    skipped: list[UndecryptableMessageEntry] = field(default_factory=list)
+    missing_epochs: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
 class DmParticipant:
     id: str
     username: str
