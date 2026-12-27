@@ -318,13 +318,20 @@ def test_booth_and_posture_rest_client_methods() -> None:
                     "channel_id": CH_ID,
                     "booth_id": BOOTH_ID,
                     "booth_epoch": 2,
-                    "members": [SENDER_DEV_ID, RECIP_DEV_ID],
+                    "occupant_ids": [SENDER_DEV_ID, RECIP_DEV_ID],
+                    "key_leader_user_id": SENDER_DEV_ID,
                 },
             )
         if request.method == "POST" and request.url.path.endswith("/booths/leave"):
             return httpx.Response(
                 200,
-                json={"channel_id": CH_ID, "booth_id": None, "booth_epoch": 2, "members": []},
+                json={
+                    "channel_id": CH_ID,
+                    "left": True,
+                    "booth_id": None,
+                    "booth_epoch": 2,
+                    "occupant_ids": [],
+                },
             )
         if request.method == "POST" and request.url.path.endswith(f"/booths/{BOOTH_ID}/envelopes"):
             return httpx.Response(200, json={"stored": 1, "booth_epoch": 2})
@@ -361,10 +368,12 @@ def test_booth_and_posture_rest_client_methods() -> None:
             assert entered.booth_id == BOOTH_ID
             assert entered.booth_epoch == 2
             assert entered.members == (SENDER_DEV_ID, RECIP_DEV_ID)
+            assert entered.key_leader_user_id == SENDER_DEV_ID
 
             left = await client.leave_booth(CH_ID)
             assert left.booth_id is None
             assert left.members == ()
+            assert left.key_leader_user_id is None
 
             env = BoothKeyEnvelope(
                 recipient_device_id=RECIP_DEV_ID,
@@ -435,6 +444,44 @@ def test_booth_and_posture_rest_client_methods() -> None:
         {"posture": "heads_down"},
         {},
     )
+
+
+def test_booth_state_from_dict_occupant_ids_and_fallbacks() -> None:
+    server_state = BoothState.from_dict(
+        {
+            "channel_id": CH_ID,
+            "booth_id": BOOTH_ID,
+            "booth_epoch": 5,
+            "occupant_ids": ["user_a", "user_b"],
+            "members": ["stale_member"],
+            "key_leader_user_id": "user_a",
+        }
+    )
+    assert server_state.channel_id == CH_ID
+    assert server_state.booth_id == BOOTH_ID
+    assert server_state.booth_epoch == 5
+    assert server_state.members == ("user_a", "user_b")
+    assert server_state.key_leader_user_id == "user_a"
+
+    empty_occ = BoothState.from_dict(
+        {
+            "booth_id": BOOTH_ID,
+            "booth_epoch": 6,
+            "occupant_ids": [],
+            "members": ["should_not_be_used"],
+        },
+        channel_id=CH_ID,
+    )
+    assert empty_occ.channel_id == CH_ID
+    assert empty_occ.members == ()
+    assert empty_occ.key_leader_user_id is None
+
+    for key in ("members", "member_ids", "user_ids"):
+        fallback = BoothState.from_dict(
+            {"channel_id": CH_ID, "booth_id": BOOTH_ID, "booth_epoch": 1, key: ["u1", "u2"]}
+        )
+        assert fallback.members == ("u1", "u2")
+        assert fallback.key_leader_user_id is None
 
 
 def test_send_ws_posture_frame_and_guards() -> None:

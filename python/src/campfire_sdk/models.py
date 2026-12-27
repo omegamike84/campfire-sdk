@@ -2106,19 +2106,28 @@ class BoothState:
     booth_id: str | None = None
     booth_epoch: int = 0
     members: tuple[str, ...] = ()
+    key_leader_user_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], *, channel_id: str = "") -> BoothState:
         raw_bid = data.get("booth_id") if "booth_id" in data else data.get("active_booth_id")
         raw_epoch = data.get("booth_epoch") if "booth_epoch" in data else data.get("epoch")
-        raw_members = data.get("members")
+        raw_members = data.get("occupant_ids")
         if raw_members is None:
-            raw_members = data.get("member_ids") or data.get("user_ids") or ()
+            raw_members = data.get("members")
+        if raw_members is None:
+            raw_members = data.get("member_ids")
+        if raw_members is None:
+            raw_members = data.get("user_ids")
+        if raw_members is None:
+            raw_members = ()
+        raw_leader = data.get("key_leader_user_id")
         return cls(
             channel_id=str(data.get("channel_id") or channel_id),
             booth_id=str(raw_bid) if raw_bid is not None else None,
             booth_epoch=int(raw_epoch) if raw_epoch is not None else 0,
             members=tuple(str(m) for m in raw_members),
+            key_leader_user_id=str(raw_leader) if raw_leader is not None else None,
         )
 
 

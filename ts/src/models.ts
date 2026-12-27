@@ -1848,6 +1848,7 @@ export interface BoothState {
   booth_id: string | null;
   booth_epoch: number;
   members: string[];
+  key_leader_user_id?: string | null;
 }
 
 export interface BoothKeyEnvelope {
@@ -1868,12 +1869,16 @@ export interface BoothKeyEnvelope {
 export function parseBoothState(raw: Record<string, any>, fallbackChannelId = ""): BoothState {
   const rawBid = "booth_id" in raw ? raw.booth_id : raw.active_booth_id;
   const rawEpoch = "booth_epoch" in raw ? raw.booth_epoch : raw.epoch;
-  const rawMembers = raw.members ?? raw.member_ids ?? raw.user_ids ?? [];
+  const rawMembers =
+    raw.occupant_ids ?? raw.members ?? raw.member_ids ?? raw.user_ids ?? [];
+  const rawLeader = raw.key_leader_user_id;
   return {
     channel_id: String(raw.channel_id ?? fallbackChannelId),
     booth_id: rawBid !== null && rawBid !== undefined ? String(rawBid) : null,
     booth_epoch: rawEpoch !== null && rawEpoch !== undefined ? Number(rawEpoch) : 0,
     members: Array.isArray(rawMembers) ? rawMembers.map((m) => String(m)) : [],
+    key_leader_user_id:
+      rawLeader !== null && rawLeader !== undefined ? String(rawLeader) : null,
   };
 }
 

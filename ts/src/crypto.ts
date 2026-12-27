@@ -1123,16 +1123,20 @@ export function wrapBoothKey(params: {
     params.recipientDeviceId,
   );
   const { kemCiphertext, sharedSecret } = kemEncapsulate(params.recipientDkKemPub);
-  const nonce = params.wrapNonce
-    ? Buffer.from(params.wrapNonce)
-    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
-  const wrappedBoothKey = Buffer.concat([
-    nonce,
-    aeadEncrypt(sharedSecret, nonce, params.boothSecret, aad),
-  ]);
-  const sigPayload = Buffer.concat([aad, PIPE_BYTE, kemCiphertext, wrappedBoothKey]);
-  const senderSig = sigSign(params.senderIkSigPriv, sigPayload, BOOTH_KEY_SIG_DOMAIN);
-  return { kemCiphertext, wrappedBoothKey, senderSig, aad };
+  try {
+    const nonce = params.wrapNonce
+      ? Buffer.from(params.wrapNonce)
+      : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+    const wrappedBoothKey = Buffer.concat([
+      nonce,
+      aeadEncrypt(sharedSecret, nonce, params.boothSecret, aad),
+    ]);
+    const sigPayload = Buffer.concat([aad, PIPE_BYTE, kemCiphertext, wrappedBoothKey]);
+    const senderSig = sigSign(params.senderIkSigPriv, sigPayload, BOOTH_KEY_SIG_DOMAIN);
+    return { kemCiphertext, wrappedBoothKey, senderSig, aad };
+  } finally {
+    sharedSecret.fill(0);
+  }
 }
 
 export function unwrapBoothKey(params: {
@@ -1172,13 +1176,23 @@ export function unwrapBoothKey(params: {
     params.kemCiphertext,
     params.recipientDkKemPub,
   );
-  const nonce = params.wrappedBoothKey.subarray(0, AES256GCM_NONCE_LEN);
-  const ct = params.wrappedBoothKey.subarray(AES256GCM_NONCE_LEN);
-  const boothSecret = aeadDecrypt(ss, nonce, ct, aad);
-  if (boothSecret.length !== AES256GCM_KEY_LEN) {
-    throw new DecryptionError(`Unexpected unwrapped booth_secret length: ${boothSecret.length}`);
+  let boothSecret: Buffer | undefined;
+  let returning = false;
+  try {
+    const nonce = params.wrappedBoothKey.subarray(0, AES256GCM_NONCE_LEN);
+    const ct = params.wrappedBoothKey.subarray(AES256GCM_NONCE_LEN);
+    boothSecret = aeadDecrypt(ss, nonce, ct, aad);
+    if (boothSecret.length !== AES256GCM_KEY_LEN) {
+      throw new DecryptionError(`Unexpected unwrapped booth_secret length: ${boothSecret.length}`);
+    }
+    returning = true;
+    return boothSecret;
+  } finally {
+    ss.fill(0);
+    if (!returning && boothSecret) {
+      boothSecret.fill(0);
+    }
   }
-  return boothSecret;
 }
 
 // ---------------------------------------------------------------------------

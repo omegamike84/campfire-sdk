@@ -12,6 +12,7 @@ import {
   buildBoothKeyAad,
   crypto,
   deriveBoothMek,
+  parseBoothState,
   unwrapBoothKey,
   wrapBoothKey,
   type BoothKeyEnvelope,
@@ -196,14 +197,21 @@ function makeMockFetch(seen: Array<{ method: string; url: string; body: unknown 
           channel_id: CH_ID,
           booth_id: BOOTH_ID,
           booth_epoch: 2,
-          members: [SENDER_DEV_ID, RECIP_DEV_ID],
+          occupant_ids: [SENDER_DEV_ID, RECIP_DEV_ID],
+          key_leader_user_id: SENDER_DEV_ID,
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
     if (method === "POST" && parsedUrl.pathname.endsWith("/booths/leave")) {
       return new Response(
-        JSON.stringify({ channel_id: CH_ID, booth_id: null, booth_epoch: 2, members: [] }),
+        JSON.stringify({
+          channel_id: CH_ID,
+          left: true,
+          booth_id: null,
+          booth_epoch: 2,
+          occupant_ids: [],
+        }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
@@ -274,9 +282,12 @@ test("CampfireClient and CampfirePortableClient booth & posture REST + WS parity
     assert.equal(entered.booth_id, BOOTH_ID, label);
     assert.equal(entered.booth_epoch, 2, label);
     assert.deepEqual(entered.members, [SENDER_DEV_ID, RECIP_DEV_ID], label);
+    assert.equal(entered.key_leader_user_id, SENDER_DEV_ID, label);
 
     const left = await client.leaveBooth(CH_ID);
     assert.equal(left.booth_id, null, label);
+    assert.deepEqual(left.members, [], label);
+    assert.equal(left.key_leader_user_id, null, label);
 
     const up = await client.uploadBoothEnvelopes(CH_ID, BOOTH_ID, 2, [sampleEnv]);
     assert.equal(up.stored, 1, label);
@@ -345,5 +356,45 @@ test("CampfireClient and CampfirePortableClient booth & posture REST + WS parity
       { type: "set_posture", channel_id: CH_ID, posture: "heads_down" },
     ]);
     assert.throws(() => client.sendWsPosture(CH_ID, "invalid" as never, fakeWs as never));
+  }
+});
+
+test("parseBoothState reads server occupant_ids and key_leader_user_id with fallbacks", () => {
+  const serverState = parseBoothState({
+    channel_id: CH_ID,
+    booth_id: BOOTH_ID,
+    booth_epoch: 5,
+    occupant_ids: ["user_a", "user_b"],
+    members: ["stale_member"],
+    key_leader_user_id: "user_a",
+  });
+  assert.equal(serverState.channel_id, CH_ID);
+  assert.equal(serverState.booth_id, BOOTH_ID);
+  assert.equal(serverState.booth_epoch, 5);
+  assert.deepEqual(serverState.members, ["user_a", "user_b"]);
+  assert.equal(serverState.key_leader_user_id, "user_a");
+
+  const emptyOcc = parseBoothState(
+    {
+      booth_id: BOOTH_ID,
+      booth_epoch: 6,
+      occupant_ids: [],
+      members: ["should_not_be_used"],
+    },
+    CH_ID,
+  );
+  assert.equal(emptyOcc.channel_id, CH_ID);
+  assert.deepEqual(emptyOcc.members, []);
+  assert.equal(emptyOcc.key_leader_user_id, null);
+
+  for (const key of ["members", "member_ids", "user_ids"] as const) {
+    const fallback = parseBoothState({
+      channel_id: CH_ID,
+      booth_id: BOOTH_ID,
+      booth_epoch: 1,
+      [key]: ["u1", "u2"],
+    });
+    assert.deepEqual(fallback.members, ["u1", "u2"]);
+    assert.equal(fallback.key_leader_user_id, null);
   }
 });
