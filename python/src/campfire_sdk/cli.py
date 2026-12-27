@@ -19,6 +19,10 @@ def _default_vectors_path() -> Path:
     return Path(__file__).resolve().parents[3] / "vectors" / "pqc_v1_vectors.json"
 
 
+def _default_p2p_vectors_path() -> Path:
+    return Path(__file__).resolve().parents[3] / "vectors" / "p2p_file_v1_vectors.json"
+
+
 async def _cmd_info(args: argparse.Namespace) -> int:
     async with CampfireClient(args.server) as client:
         info = await client.get_info(verify_tofu=not args.no_tofu)
@@ -58,15 +62,34 @@ def _cmd_keygen(_: argparse.Namespace) -> int:
 
 
 def _cmd_verify_vectors(args: argparse.Namespace) -> int:
-    path = Path(args.vectors) if args.vectors else _default_vectors_path()
-    results = crypto.verify_pqc_vectors(path)
-    all_ok = all(results.values())
-    print(
-        json.dumps(
-            {"vectors_path": str(path), "all_passed": all_ok, "checks": results},
-            indent=2,
+    if args.vectors:
+        path = Path(args.vectors)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if raw.get("protocol") == "campfire-p2p-file-v1":
+            results = crypto.verify_p2p_file_vectors(raw)
+        else:
+            results = crypto.verify_pqc_vectors(raw)
+        all_ok = all(results.values())
+        print(
+            json.dumps(
+                {"vectors_path": str(path), "all_passed": all_ok, "checks": results},
+                indent=2,
+            )
         )
-    )
+        return 0 if all_ok else 1
+
+    path = _default_vectors_path()
+    results = crypto.verify_pqc_vectors(path)
+    p2p_path = _default_p2p_vectors_path()
+    payload: dict[str, object] = {"vectors_path": str(path)}
+    if p2p_path.is_file():
+        p2p_results = crypto.verify_p2p_file_vectors(p2p_path)
+        results.update(p2p_results)
+        payload["p2p_vectors_path"] = str(p2p_path)
+    all_ok = all(results.values())
+    payload["all_passed"] = all_ok
+    payload["checks"] = results
+    print(json.dumps(payload, indent=2))
     return 0 if all_ok else 1
 
 

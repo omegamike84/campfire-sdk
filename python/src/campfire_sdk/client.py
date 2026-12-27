@@ -31,9 +31,15 @@ from campfire_sdk.models import (
     DeviceKey,
     DirectoryCardEntry,
     DirectoryResponse,
+    DmCallAcceptResult,
+    DmCallActionResult,
+    DmCallJoinResult,
+    DmCallState,
+    DmCallType,
     DmParticipant,
     DmThread,
     Embed,
+    FederatedCallJoinInfo,
     FederationPeer,
     FriendEntry,
     GuestChannelEnterResponse,
@@ -41,6 +47,7 @@ from campfire_sdk.models import (
     GuestChannelSummary,
     GuestExchangeResponse,
     GuestPassportResponse,
+    IceServerConfig,
     MessageEnvelope,
     NexusDirectoryResponse,
     NexusEdge,
@@ -65,6 +72,8 @@ _LEGACY_SERVER_PIN_KEY = "server:identity"
 CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB (2_097_152 bytes)
 MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB for large PQ key directories
+MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024  # 60 MiB cap for encrypted attachments
+MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024  # 4 MiB cap for encrypted previews
 MAX_WS_FRAME_BYTES = 256 * 1024  # 256 KiB (262_144 bytes)
 MAX_RETRY_AFTER_SECONDS = 30.0
 RETRY_BACKOFF_BASE_SECONDS = 0.5
@@ -120,6 +129,7 @@ async def _stream_request_capped(
     *,
     headers: Mapping[str, str] | None = None,
     json_body: Any = None,
+    content: bytes | None = None,
     params: Mapping[str, Any] | None = None,
     max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
 ) -> httpx.Response:
@@ -128,6 +138,7 @@ async def _stream_request_capped(
         method,
         url,
         json=json_body,
+        content=content,
         params=params,
         headers=headers,
     ) as resp:
@@ -828,6 +839,8 @@ class CampfireClient:
         path: str,
         *,
         json_body: Any = None,
+        content: bytes | None = None,
+        extra_headers: Mapping[str, str] | None = None,
         params: Mapping[str, Any] | None = None,
         auth: bool = True,
         retry_on_429: bool = False,
@@ -835,6 +848,11 @@ class CampfireClient:
         max_response_bytes: int = MAX_HTTP_RESPONSE_BYTES,
     ) -> httpx.Response:
         headers = self._auth_headers() if auth else {}
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if k.lower() == "authorization" and not auth:
+                    continue
+                headers[k] = v
         attempt = 0
         while True:
             resp = await _stream_request_capped(
@@ -843,6 +861,7 @@ class CampfireClient:
                 path,
                 headers=headers,
                 json_body=json_body,
+                content=content,
                 params=params,
                 max_bytes=max_response_bytes,
             )
@@ -2238,6 +2257,469 @@ class CampfireClient:
             json_body={"commands": [c.to_dict() for c in commands]},
         )
         return dict(resp.json())
+
+    # ------------------------------------------------------------------
+    # Phase 9.8: DM Calling, Attachments & P2P File Signaling
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_cross_origin_host_url(
+        host_api_base_url: str,
+        host_domain: str,
+        *,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+    ) -> str:
+        cleaned = host_api_base_url.strip().rstrip("/")
+        if not cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise CampfireClientError("Invalid host_api_base_url")
+        if "#" in cleaned:
+            raise CampfireClientError("host_api_base_url must not contain fragments")
+        parsed = urlsplit(cleaned)
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise CampfireClientError("host_api_base_url must not contain userinfo credentials")
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        expected = host_domain.strip().rstrip(".").lower()
+        if not host or not expected or host != expected:
+            raise CampfireClientError(
+                f"host_api_base_url host {host!r} does not match host_domain {expected!r}"
+            )
+        allow_set = {h.strip().rstrip(".").lower() for h in allowlist_hosts if h and h.strip()}
+        scheme = parsed.scheme.lower()
+        if scheme == "http":
+            if not (allow_loopback_http and host in _LOOPBACK_HOSTS) and host not in allow_set:
+                raise CampfireClientError(
+                    f"Insecure host_api_base_url scheme {scheme!r} for host {host!r}; "
+                    "https:// is required"
+                )
+        elif scheme != "https":
+            raise CampfireClientError(
+                f"Unsupported host_api_base_url scheme {scheme!r}; https:// is required"
+            )
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise CampfireClientError("host_api_base_url contains an invalid port") from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise CampfireClientError("host_api_base_url contains an invalid port")
+        return cleaned
+
+    async def get_dm_call(self, dm_id: str) -> DmCallState | None:
+        """Fetch current ringing/active call state for a DM thread, or ``None``."""
+        data = (await self._request("GET", f"/api/v1/dms/{dm_id}/call")).json()
+        if data is None:
+            return None
+        return DmCallState.from_dict(data)
+
+    async def ring_dm_call(
+        self,
+        dm_id: str,
+        *,
+        call_type: DmCallType = "audio",
+    ) -> DmCallState:
+        """Start ringing a 1:1 (local or federated) or Group DM call."""
+        if call_type not in ("audio", "video"):
+            raise ValueError(f"call_type must be 'audio' or 'video', got {call_type!r}")
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{dm_id}/call/ring",
+                json_body={"call_type": call_type},
+            )
+        ).json()
+        return DmCallState.from_dict(data)
+
+    async def accept_dm_call(self, dm_id: str, call_id: str) -> DmCallAcceptResult:
+        """Accept an incoming DM call; returns ``federated_join`` if remote-hosted."""
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{dm_id}/call/accept",
+                json_body={"call_id": call_id},
+            )
+        ).json()
+        fed_raw = data.get("federated_join")
+        fed = FederatedCallJoinInfo.from_dict(fed_raw) if isinstance(fed_raw, dict) else None
+        return DmCallAcceptResult(call=DmCallState.from_dict(data["call"]), federated_join=fed)
+
+    async def decline_dm_call(
+        self,
+        dm_id: str,
+        call_id: str,
+        *,
+        reason: str | None = None,
+    ) -> DmCallActionResult:
+        """Decline a ringing DM call."""
+        body: dict[str, Any] = {"call_id": call_id}
+        if reason is not None:
+            body["reason"] = reason
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{dm_id}/call/decline",
+                json_body=body,
+            )
+        ).json()
+        return DmCallActionResult(
+            call=DmCallState.from_dict(data["call"]),
+            ended=bool(data.get("ended", False)),
+            reason=str(data["reason"]) if data.get("reason") is not None else None,
+        )
+
+    async def end_dm_call(
+        self,
+        dm_id: str,
+        *,
+        call_id: str | None = None,
+    ) -> DmCallActionResult:
+        """Leave or end an active/ringing DM call."""
+        body: dict[str, Any] = {}
+        if call_id is not None:
+            body["call_id"] = call_id
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{dm_id}/call/end",
+                json_body=body,
+            )
+        ).json()
+        return DmCallActionResult(
+            call=DmCallState.from_dict(data["call"]),
+            ended=bool(data.get("ended", False)),
+            reason=str(data["reason"]) if data.get("reason") is not None else None,
+        )
+
+    async def join_dm_call(
+        self,
+        dm_id: str,
+        *,
+        epoch: int | None = None,
+        cek: bytes | None = None,
+        federated_join: FederatedCallJoinInfo | None = None,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        host_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> DmCallJoinResult:
+        """Join a local or federated DM LiveKit room and derive the 256-bit ``MEK``.
+
+        For federated calls, exchanges ``federated_join.passport`` against an isolated
+        host client so the home server's bearer token is NEVER sent cross-origin.
+        """
+        if federated_join is not None:
+            if federated_join.dm_id.strip().lower() != dm_id.strip().lower():
+                raise CampfireClientError(
+                    "federated_join.dm_id does not match requested dm_id"
+                )
+            host_base = self._validate_cross_origin_host_url(
+                federated_join.host_api_base_url,
+                federated_join.host_domain,
+                allow_loopback_http=allow_loopback_http,
+                allowlist_hosts=allowlist_hosts,
+            )
+            # Strict cross-origin isolation: fresh client with zero home credentials.
+            host_client = CampfireClient(
+                host_base,
+                tofu_store=self.tofu,
+                transport=host_transport,
+            )
+            try:
+                await host_client.exchange_guest_passport(
+                    federated_join.passport,
+                    apply_token=True,
+                )
+                data = (
+                    await host_client._request(
+                        "POST",
+                        f"/api/v1/channels/{federated_join.dm_id}/join",
+                    )
+                ).json()
+            finally:
+                await host_client.close()
+            target_dm_id = federated_join.dm_id
+            is_fed = True
+            host_domain: str | None = federated_join.host_domain.strip().lower()
+        else:
+            data = (await self._request("POST", f"/api/v1/channels/{dm_id}/join")).json()
+            target_dm_id = dm_id
+            is_fed = False
+            host_domain = None
+
+        current_epoch = int(data["current_key_epoch"])
+        mek_epoch = epoch if epoch is not None else current_epoch
+        if mek_epoch < 1:
+            raise ValueError(f"epoch must be >= 1, got {mek_epoch!r}")
+        resolved_cek = cek if cek is not None else self.get_channel_cek(target_dm_id, mek_epoch)
+        mek = (
+            crypto.derive_mek(resolved_cek, target_dm_id, mek_epoch)
+            if resolved_cek is not None
+            else None
+        )
+        return DmCallJoinResult(
+            livekit_url=str(data["livekit_url"]),
+            token=str(data["token"]),
+            room_name=str(data["room_name"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            reservation_expires_in_seconds=int(data.get("reservation_expires_in_seconds", 0)),
+            current_key_epoch=current_epoch,
+            mek=mek,
+            is_federated=is_fed,
+            host_domain=host_domain,
+            room_snapshot=(
+                dict(data["room_snapshot"]) if isinstance(data.get("room_snapshot"), dict) else {}
+            ),
+        )
+
+    async def start_stream(
+        self,
+        channel_id: str,
+        *,
+        stream_type: str = "screen",
+        preset: str = "720p30",
+        has_audio: bool = False,
+        surface_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a stream on an active campfire or DM call (plural ``/streams/start``)."""
+        body: dict[str, Any] = {
+            "stream_type": stream_type,
+            "preset": preset,
+            "has_audio": has_audio,
+        }
+        if surface_id is not None:
+            body["surface_id"] = surface_id
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{channel_id}/streams/start",
+            json_body=body,
+        )
+        return dict(resp.json())
+
+    async def stop_stream(self, channel_id: str) -> dict[str, Any]:
+        """Stop an active stream on a campfire or DM call (plural ``/streams/stop``)."""
+        resp = await self._request("POST", f"/api/v1/channels/{channel_id}/streams/stop")
+        return dict(resp.json())
+
+    async def upload_attachment(
+        self,
+        channel_id: str,
+        encrypted_blob: bytes,
+        *,
+        attachment_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload raw encrypted octet-stream attachment ciphertext."""
+        headers: dict[str, str] = {"Content-Type": "application/octet-stream"}
+        if attachment_id is not None and attachment_id.strip():
+            headers["X-Attachment-Id"] = attachment_id.strip()
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{channel_id}/attachments",
+            content=encrypted_blob,
+            extra_headers=headers,
+            retry_on_429=True,
+        )
+        return dict(resp.json())
+
+    async def upload_attachment_preview(
+        self,
+        attachment_id: str,
+        encrypted_preview: bytes,
+    ) -> dict[str, Any]:
+        """Upload raw encrypted octet-stream attachment preview ciphertext."""
+        resp = await self._request(
+            "POST",
+            f"/api/v1/attachments/{attachment_id}/preview",
+            content=encrypted_preview,
+            extra_headers={"Content-Type": "application/octet-stream"},
+            retry_on_429=True,
+        )
+        return dict(resp.json())
+
+    async def download_attachment(
+        self,
+        attachment_id: str,
+        *,
+        max_bytes: int = MAX_ATTACHMENT_DOWNLOAD_BYTES,
+    ) -> bytes:
+        """Download opaque encrypted attachment bytes (local or federated DM proxy)."""
+        resp = await self._request(
+            "GET",
+            f"/api/v1/attachments/{attachment_id}",
+            max_response_bytes=max_bytes,
+        )
+        return resp.content
+
+    async def download_attachment_preview(
+        self,
+        attachment_id: str,
+        *,
+        max_bytes: int = MAX_ATTACHMENT_PREVIEW_BYTES,
+    ) -> bytes:
+        """Download opaque encrypted attachment preview bytes (local or federated DM proxy)."""
+        resp = await self._request(
+            "GET",
+            f"/api/v1/attachments/{attachment_id}/preview",
+            max_response_bytes=max_bytes,
+        )
+        return resp.content
+
+    async def get_ice_servers(self) -> list[IceServerConfig]:
+        """Fetch operator-configured STUN/TURN ICE servers (empty list by default)."""
+        data = (await self._request("GET", "/api/v1/p2p/ice-servers")).json()
+        return [
+            IceServerConfig.from_dict(item)
+            for item in data.get("ice_servers", ())
+            if isinstance(item, dict)
+        ]
+
+    async def send_p2p_signal(
+        self,
+        dm_id: str,
+        *,
+        transfer_id: str,
+        target_user_id: str,
+        signal_type: str,
+        epoch: int,
+        sender_device_id: str,
+        nonce: str,
+        ciphertext: str,
+        sender_sig: str,
+        target_device_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Relay a pre-encrypted, Hybrid PQ-signed ``campfire-p2p-file-v1`` signal."""
+        if signal_type not in crypto.P2P_VALID_SIGNAL_TYPES:
+            raise ValueError(f"Invalid P2P signal_type: {signal_type!r}")
+        _validate_positive_int("epoch", epoch)
+        body: dict[str, Any] = {
+            "transfer_id": transfer_id,
+            "target_user_id": target_user_id,
+            "signal_type": signal_type,
+            "epoch": epoch,
+            "sender_device_id": sender_device_id,
+            "nonce": nonce,
+            "ciphertext": ciphertext,
+            "sender_sig": sender_sig,
+        }
+        if target_device_id is not None:
+            body["target_device_id"] = target_device_id
+        resp = await self._request(
+            "POST",
+            f"/api/v1/dms/{dm_id}/p2p-signal",
+            json_body=body,
+        )
+        return dict(resp.json())
+
+    async def send_p2p_signal_encrypted(
+        self,
+        dm_id: str,
+        *,
+        transfer_id: str,
+        target_user_id: str,
+        signal_type: str,
+        epoch: int,
+        payload: bytes | Mapping[str, Any],
+        target_device_id: str | None = None,
+        cek: bytes | None = None,
+        sender_device_id: str | None = None,
+        sender_user_id: str | None = None,
+        sender_ik_sig_priv: bytes | None = None,
+        nonce: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Encrypt, Hybrid PQ-sign, and relay a ``campfire-p2p-file-v1`` signal."""
+        if signal_type not in crypto.P2P_VALID_SIGNAL_TYPES:
+            raise ValueError(f"Invalid P2P signal_type: {signal_type!r}")
+        _validate_positive_int("epoch", epoch)
+        resolved_cek = cek if cek is not None else self.get_channel_cek(dm_id, epoch)
+        if resolved_cek is None:
+            raise MissingChannelKeyError(f"No CEK cached for DM {dm_id} epoch {epoch}")
+        resolved_sender_uid = sender_user_id or self.user_id
+        if not resolved_sender_uid:
+            raise CampfireClientError("sender_user_id or client.user_id is required")
+        resolved_priv = sender_ik_sig_priv or (
+            self.sig_keypair.private_key if self.sig_keypair is not None else None
+        )
+        if resolved_priv is None:
+            raise CampfireClientError("sender_ik_sig_priv or client.sig_keypair is required")
+        raw_pt = (
+            bytes(payload)
+            if isinstance(payload, (bytes, bytearray))
+            else json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+        enc = crypto.encrypt_p2p_signal(
+            cek=resolved_cek,
+            dm_id=dm_id,
+            transfer_id=transfer_id,
+            sender_user_id=resolved_sender_uid,
+            epoch=epoch,
+            plaintext=raw_pt,
+            sender_ik_sig_priv=resolved_priv,
+            nonce=nonce,
+        )
+        return await self.send_p2p_signal(
+            dm_id,
+            transfer_id=transfer_id,
+            target_user_id=target_user_id,
+            target_device_id=target_device_id,
+            signal_type=signal_type,
+            epoch=epoch,
+            sender_device_id=sender_device_id or self.device_id,
+            nonce=crypto.b64_encode(enc.nonce),
+            ciphertext=crypto.b64_encode(enc.ciphertext),
+            sender_sig=crypto.b64_encode(enc.sender_sig),
+        )
+
+    async def decrypt_p2p_signal_event(
+        self,
+        event_payload: Mapping[str, Any],
+        *,
+        cek: bytes | None = None,
+        sender_ik_sig_pub: bytes | None = None,
+        verify_tofu: bool = True,
+    ) -> bytes:
+        """Fail-closed verify PQ ``sender_sig`` BEFORE decrypting a ``dm_p2p_signal`` WS event."""
+        dm_id = str(event_payload["dm_id"])
+        transfer_id = str(event_payload["transfer_id"])
+        sender_user_id = str(event_payload["sender_user_id"])
+        sender_device_id = str(event_payload["sender_device_id"])
+        signal_type = str(event_payload.get("signal_type", ""))
+        epoch = _validate_positive_int("epoch", int(event_payload["epoch"]))
+        if signal_type not in crypto.P2P_VALID_SIGNAL_TYPES:
+            raise crypto.DecryptionError(f"Invalid P2P signal_type: {signal_type!r}")
+
+        resolved_pub = sender_ik_sig_pub
+        if resolved_pub is None:
+            dk = self._get_cached_device_key(sender_device_id)
+            if dk is None:
+                keys = await self.get_dm_keys(dm_id, verify_tofu=verify_tofu)
+                dk = next(
+                    (k for k in keys if k.device_id.lower() == sender_device_id.lower()),
+                    None,
+                )
+            if dk is None:
+                raise crypto.DecryptionError(
+                    f"Unknown sender device {sender_device_id} for P2P signal"
+                )
+            resolved_pub = dk.ik_sig_pub
+
+        nonce = crypto.b64_decode(str(event_payload["nonce"]))
+        ciphertext = crypto.b64_decode(str(event_payload["ciphertext"]))
+        sender_sig = crypto.b64_decode(str(event_payload["sender_sig"]))
+        resolved_cek = cek if cek is not None else self.get_channel_cek(dm_id, epoch)
+        if resolved_cek is None:
+            raise MissingChannelKeyError(f"No CEK cached for DM {dm_id} epoch {epoch}")
+        return crypto.decrypt_p2p_signal(
+            cek=resolved_cek,
+            dm_id=dm_id,
+            transfer_id=transfer_id,
+            sender_user_id=sender_user_id,
+            epoch=epoch,
+            nonce=nonce,
+            ciphertext=ciphertext,
+            sender_sig=sender_sig,
+            sender_ik_sig_pub=resolved_pub,
+        )
 
     # ------------------------------------------------------------------
     # Realtime WebSocket (First-Frame Auth Only — NEVER Query-String!)

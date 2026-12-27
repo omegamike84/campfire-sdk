@@ -1030,7 +1030,70 @@ Phase 9.1 enforces these defaults in both Python and TypeScript:
 
 ---
 
-## 17. Troubleshooting
+## 17. DM Calling, Federated Attachments & P2P File Transfers (Phase 9.8)
+
+Both Python and TypeScript SDKs provide 1:1 APIs for custom desktop, mobile, and KDE Plasma/Qt6 apps implementing `PROTOCOL.md` v0.12 (`dm_calling_v1`, `federated_dm_attachments_v1`, `p2p_file_transfer_v1`):
+
+### E2EE 1:1, Group, and Federated DM Voice/Video Calling
+
+```python
+call = await client.ring_dm_call(dm_id, call_type="video")
+accepted = await client.accept_dm_call(dm_id, call.call_id)
+join = await client.join_dm_call(dm_id, federated_join=accepted.federated_join)
+# join.livekit_url, join.token, join.mek (256-bit SFrame key derived from DM CEK)
+await client.start_stream(dm_id, preset="720p30")
+await client.stop_stream(dm_id)
+await client.end_dm_call(dm_id, call_id=call.call_id)
+```
+
+For federated calls, `join_dm_call` / `joinDmCall` exchanges `federated_join.passport` against a fresh isolated host client so your home server bearer token is never sent cross-origin.
+
+### Local & Federated Encrypted Attachments
+
+```python
+enc = crypto.encrypt_attachment_blob(plaintext=raw_bytes, channel_id=dm_id, attachment_id=att_id)
+await client.upload_attachment(dm_id, enc.ciphertext, attachment_id=att_id)
+blob = await client.download_attachment(att_id)  # transparently proxies federated DM blobs
+pt = crypto.decrypt_attachment_blob(
+    ciphertext=blob,
+    channel_id=dm_id,
+    attachment_id=att_id,
+    file_key=enc.file_key,
+    nonce=enc.nonce,
+    expected_sha384=enc.sha384,
+)
+```
+
+### Direct P2P Large-File Transfers (`campfire-p2p-file-v1`)
+
+```python
+ice = await client.get_ice_servers()
+await client.send_p2p_signal_encrypted(
+    dm_id,
+    transfer_id=tx_id,
+    target_user_id=peer_user_id,
+    signal_type="offer",
+    epoch=epoch,
+    payload=offer.to_dict(),
+)
+# On WS `dm_p2p_signal`: verifies Hybrid Ed25519+ML-DSA-65 sender_sig BEFORE AES-256-GCM decrypt
+plaintext_signal = await client.decrypt_p2p_signal_event(event["payload"])
+
+# Stream 64 KiB CFP2 binary DataChannel frames with monotonic index + SHA-384 + key zeroing
+sender = crypto.P2pFileTransferSender(transfer_id=tx_id, file_key=file_key, size_bytes=len(data))
+frames = sender.encrypt_all_chunks(data)
+receiver = crypto.P2pFileTransferReceiver(
+    transfer_id=tx_id, file_key=file_key, size_bytes=len(data), expected_sha384=sender.sha384_hex
+)
+for frame in frames:
+    chunk_bytes, is_final = receiver.receive_chunk(frame)
+```
+
+TypeScript (`@campfire/sdk`) provides exact 1:1 camelCase equivalents (`ringDmCall`, `acceptDmCall`, `joinDmCall`, `uploadAttachment`, `downloadAttachment`, `getIceServers`, `sendP2pSignalEncrypted`, `decryptP2pSignalEvent`, `crypto.encryptAttachmentBlob`, `crypto.decryptAttachmentBlob`, `crypto.P2pFileTransferSender`, `crypto.P2pFileTransferReceiver`, `crypto.verifyP2pFileVectors`).
+
+---
+
+## 18. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |

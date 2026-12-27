@@ -108,6 +108,30 @@ export const GUEST_PASSPORT_SIG_DOMAIN = Buffer.from("campfire-guest-passport-v1
 export const SERVER_CARD_SIG_DOMAIN = Buffer.from("campfire-server-card-v1|", "utf8");
 export const FEDERATED_DM_NAMESPACE_UUID = "6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f";
 
+// Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+export const FILE_AAD_PREFIX = Buffer.from("campfire-file-v1|", "utf8");
+export const PREVIEW_AAD_PREFIX = Buffer.from("campfire-file-preview-v1|", "utf8");
+export const P2P_SIG_DOMAIN = Buffer.from("campfire-p2p-sig-v1|", "utf8");
+export const P2P_SIGNAL_INFO_PREFIX = Buffer.from("campfire-p2p-signal-v1|", "utf8");
+export const P2P_SIGNAL_AAD_PREFIX = Buffer.from("campfire-p2p-signal-v1|", "utf8");
+export const P2P_CHUNK_MAGIC = Buffer.from("CFP2", "ascii");
+export const P2P_CHUNK_AAD_PREFIX = Buffer.from("campfire-p2p-chunk-v1|", "utf8");
+export const P2P_FLAG_DATA = 0;
+export const P2P_FLAG_FINAL = 1;
+export const P2P_CHUNK_HEADER_LEN = 13; // 4B magic + 1B flags + 8B big-endian uint64
+export const P2P_DEFAULT_CHUNK_SIZE = 65536;
+export const P2P_MIN_CIPHERTEXT_LEN = AES256GCM_TAG_LEN;
+export const P2P_MAX_CIPHERTEXT_LEN = 32 * 1024;
+export const P2P_VALID_SIGNAL_TYPES = new Set([
+  "offer",
+  "accept",
+  "decline",
+  "cancel",
+  "sdp_offer",
+  "sdp_answer",
+  "ice_candidate",
+]);
+
 export const S2S_MAX_CLOCK_SKEW_SECONDS = 300;
 export const PASSPORT_PREFIX = "cfp1";
 export const PASSPORT_MAX_TTL_SECONDS = 300;
@@ -1857,4 +1881,650 @@ export function verifyServerCardEnvelope(
     raw_card: { ...cardObj },
     signature_verified: true,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 9. Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+// ---------------------------------------------------------------------------
+
+function zeroBuffer(buf: Uint8Array): void {
+  buf.fill(0);
+}
+
+export interface EncryptedAttachment {
+  ciphertext: Buffer;
+  fileKey: Buffer;
+  nonce: Buffer;
+  sha384: string;
+  aad: Buffer;
+}
+
+export interface EncryptedP2pSignal {
+  nonce: Buffer;
+  ciphertext: Buffer;
+  senderSig: Buffer;
+  aad: Buffer;
+}
+
+export function buildAttachmentAad(
+  channelId: string | Uint8Array,
+  attachmentId: string | Uint8Array,
+  isPreview = false,
+): Buffer {
+  const cid = Buffer.from(toUtf8NoPipe(channelId, "channel_id").toString("utf8").toLowerCase(), "utf8");
+  const aid = Buffer.from(toUtf8NoPipe(attachmentId, "attachment_id").toString("utf8").toLowerCase(), "utf8");
+  if (cid.length === 0 || aid.length === 0) {
+    throw new Error("channel_id and attachment_id must be non-empty");
+  }
+  const prefix = isPreview ? PREVIEW_AAD_PREFIX : FILE_AAD_PREFIX;
+  return Buffer.concat([prefix, cid, Buffer.from("|", "ascii"), aid]);
+}
+
+export function encryptAttachmentBlob(params: {
+  plaintext: Uint8Array;
+  channelId: string | Uint8Array;
+  attachmentId: string | Uint8Array;
+  fileKey?: Uint8Array;
+  nonce?: Uint8Array;
+  isPreview?: boolean;
+}): EncryptedAttachment {
+  const key = params.fileKey
+    ? Buffer.from(params.fileKey)
+    : nodeCrypto.randomBytes(AES256GCM_KEY_LEN);
+  const nonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (key.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${key.length}`);
+  }
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
+  }
+  const aad = buildAttachmentAad(params.channelId, params.attachmentId, params.isPreview ?? false);
+  const ciphertext = aeadEncrypt(key, nonce, params.plaintext, aad);
+  const sha384 = nodeCrypto.createHash("sha384").update(params.plaintext).digest("hex");
+  return { ciphertext, fileKey: key, nonce, sha384, aad };
+}
+
+export function decryptAttachmentBlob(params: {
+  ciphertext: Uint8Array;
+  channelId: string | Uint8Array;
+  attachmentId: string | Uint8Array;
+  fileKey: Uint8Array;
+  nonce: Uint8Array;
+  expectedSha384?: string | null;
+  isPreview?: boolean;
+}): Buffer {
+  if (params.ciphertext.length < AES256GCM_TAG_LEN) {
+    throw new DecryptionError("Encrypted attachment shorter than 16-byte GCM tag");
+  }
+  if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`fileKey must be ${AES256GCM_KEY_LEN} bytes`);
+  }
+  if (params.nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new DecryptionError(`nonce must be ${AES256GCM_NONCE_LEN} bytes`);
+  }
+  const aad = buildAttachmentAad(params.channelId, params.attachmentId, params.isPreview ?? false);
+  const plaintext = aeadDecrypt(params.fileKey, params.nonce, params.ciphertext, aad);
+  if (params.expectedSha384 !== undefined && params.expectedSha384 !== null) {
+    const exp = params.expectedSha384.trim().toLowerCase();
+    if (!HEX_SHA384_LOWER_RE.test(exp)) {
+      throw new DecryptionError("expectedSha384 must be 96 hex chars");
+    }
+    const actual = nodeCrypto.createHash("sha384").update(plaintext).digest("hex");
+    if (!timingSafeHexEqual(actual, exp)) {
+      throw new DecryptionError("Attachment SHA-384 integrity check failed");
+    }
+  }
+  return plaintext;
+}
+
+export function deriveP2pSignalKey(
+  cek: Uint8Array,
+  dmId: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (cek.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`CEK must be ${AES256GCM_KEY_LEN} bytes, got ${cek.length}`);
+  }
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be >= 1, got ${epoch}`);
+  }
+  const dm = toUtf8NoPipe(dmId, "dm_id").toString("utf8").toLowerCase();
+  if (!dm) throw new Error("dm_id must be non-empty");
+  return hkdfSha384(
+    cek,
+    Buffer.alloc(0),
+    Buffer.concat([P2P_SIGNAL_INFO_PREFIX, Buffer.from(`${dm}|${epoch}`, "utf8")]),
+    AES256GCM_KEY_LEN,
+  );
+}
+
+export function buildP2pSignalAad(
+  dmId: string | Uint8Array,
+  transferId: string | Uint8Array,
+  senderUserId: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be >= 1, got ${epoch}`);
+  }
+  const dm = toUtf8NoPipe(dmId, "dm_id").toString("utf8").toLowerCase();
+  const tx = toUtf8NoPipe(transferId, "transfer_id").toString("utf8").toLowerCase();
+  const sender = toUtf8NoPipe(senderUserId, "sender_user_id").toString("utf8").toLowerCase();
+  if (!dm || !tx || !sender) {
+    throw new Error("dm_id, transfer_id, and sender_user_id must be non-empty");
+  }
+  return Buffer.concat([
+    P2P_SIGNAL_AAD_PREFIX,
+    Buffer.from(`${dm}|${tx}|${sender}|${epoch}`, "utf8"),
+  ]);
+}
+
+export function encryptP2pSignal(params: {
+  cek: Uint8Array;
+  dmId: string | Uint8Array;
+  transferId: string | Uint8Array;
+  senderUserId: string | Uint8Array;
+  epoch: number;
+  plaintext: Uint8Array;
+  senderIkSigPriv: Uint8Array;
+  nonce?: Uint8Array;
+}): EncryptedP2pSignal {
+  const nonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
+  }
+  const maxPtLen = P2P_MAX_CIPHERTEXT_LEN - AES256GCM_TAG_LEN;
+  if (params.plaintext.length > maxPtLen) {
+    throw new Error(
+      `P2P signal plaintext exceeds maximum ${maxPtLen} bytes, got ${params.plaintext.length}`,
+    );
+  }
+  const sigKey = deriveP2pSignalKey(params.cek, params.dmId, params.epoch);
+  const aad = buildP2pSignalAad(params.dmId, params.transferId, params.senderUserId, params.epoch);
+  const ciphertext = aeadEncrypt(sigKey, nonce, params.plaintext, aad);
+  const signedPayload = Buffer.concat([aad, Buffer.from("|", "ascii"), nonce, ciphertext]);
+  const senderSig = sigSign(params.senderIkSigPriv, signedPayload, P2P_SIG_DOMAIN);
+  return { nonce, ciphertext, senderSig, aad };
+}
+
+export function decryptP2pSignal(params: {
+  cek: Uint8Array;
+  dmId: string | Uint8Array;
+  transferId: string | Uint8Array;
+  senderUserId: string | Uint8Array;
+  epoch: number;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
+  senderSig: Uint8Array;
+  senderIkSigPub: Uint8Array;
+}): Buffer {
+  if (params.nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new DecryptionError(`P2P signal nonce must be ${AES256GCM_NONCE_LEN} bytes`);
+  }
+  if (
+    params.ciphertext.length < P2P_MIN_CIPHERTEXT_LEN ||
+    params.ciphertext.length > P2P_MAX_CIPHERTEXT_LEN
+  ) {
+    throw new DecryptionError("P2P signal ciphertext length out of bounds");
+  }
+  if (params.senderSig.length !== HYBRID_SIG_LEN) {
+    throw new DecryptionError(`P2P signal senderSig must be ${HYBRID_SIG_LEN} bytes`);
+  }
+  let aad: Buffer;
+  try {
+    aad = buildP2pSignalAad(params.dmId, params.transferId, params.senderUserId, params.epoch);
+  } catch (err) {
+    throw new DecryptionError(err instanceof Error ? err.message : String(err));
+  }
+  const signedPayload = Buffer.concat([
+    aad,
+    Buffer.from("|", "ascii"),
+    params.nonce,
+    params.ciphertext,
+  ]);
+  if (!sigVerify(params.senderIkSigPub, signedPayload, params.senderSig, P2P_SIG_DOMAIN)) {
+    throw new DecryptionError("Invalid hybrid sender_sig over P2P signal");
+  }
+  const sigKey = deriveP2pSignalKey(params.cek, params.dmId, params.epoch);
+  return aeadDecrypt(sigKey, params.nonce, params.ciphertext, aad);
+}
+
+export function buildP2pChunkAad(
+  transferId: string | Uint8Array,
+  flags: number,
+  chunkIndex: number | bigint,
+): Buffer {
+  if (flags !== P2P_FLAG_DATA && flags !== P2P_FLAG_FINAL) {
+    throw new Error(`Invalid P2P chunk flags: ${flags}`);
+  }
+  const idx = typeof chunkIndex === "bigint" ? chunkIndex : BigInt(chunkIndex);
+  if (typeof chunkIndex === "number" && (!Number.isInteger(chunkIndex) || chunkIndex < 0)) {
+    throw new Error(`Invalid P2P chunk_index: ${chunkIndex}`);
+  }
+  if (idx < 0n || idx > 0xffffffffffffffffn) {
+    throw new Error(`Invalid P2P chunk_index: ${idx.toString()}`);
+  }
+  const tx = toUtf8NoPipe(transferId, "transfer_id").toString("utf8").toLowerCase();
+  if (!tx) throw new Error("transfer_id must be non-empty");
+  return Buffer.concat([
+    P2P_CHUNK_AAD_PREFIX,
+    Buffer.from(`${tx}|${flags}|${idx.toString()}`, "utf8"),
+  ]);
+}
+
+export function encryptP2pChunk(params: {
+  fileKey: Uint8Array;
+  transferId: string | Uint8Array;
+  chunkIndex: number | bigint;
+  plaintextChunk: Uint8Array;
+  isFinal?: boolean;
+  nonce?: Uint8Array;
+}): Buffer {
+  if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${params.fileKey.length}`);
+  }
+  const nonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
+  }
+  const flags = params.isFinal ? P2P_FLAG_FINAL : P2P_FLAG_DATA;
+  const idx = typeof params.chunkIndex === "bigint" ? params.chunkIndex : BigInt(params.chunkIndex);
+  const aad = buildP2pChunkAad(params.transferId, flags, idx);
+  const header = Buffer.alloc(P2P_CHUNK_HEADER_LEN);
+  P2P_CHUNK_MAGIC.copy(header, 0);
+  header.writeUInt8(flags, 4);
+  header.writeBigUInt64BE(idx, 5);
+  const ct = aeadEncrypt(params.fileKey, nonce, params.plaintextChunk, aad);
+  return Buffer.concat([header, nonce, ct]);
+}
+
+export function decryptP2pChunk(params: {
+  fileKey: Uint8Array;
+  transferId: string | Uint8Array;
+  frame: Uint8Array;
+  expectedIndex?: number | bigint;
+}): { flags: number; chunkIndex: bigint; plaintext: Buffer } {
+  if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`fileKey must be ${AES256GCM_KEY_LEN} bytes`);
+  }
+  const minLen = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN;
+  if (params.frame.length < minLen) {
+    throw new DecryptionError("CFP2 chunk frame truncated");
+  }
+  const buf = Buffer.from(params.frame.buffer, params.frame.byteOffset, params.frame.byteLength);
+  if (!buf.subarray(0, 4).equals(P2P_CHUNK_MAGIC)) {
+    throw new DecryptionError("Invalid CFP2 chunk magic");
+  }
+  const flags = buf.readUInt8(4);
+  if (flags !== P2P_FLAG_DATA && flags !== P2P_FLAG_FINAL) {
+    throw new DecryptionError(`Invalid CFP2 chunk flags: ${flags}`);
+  }
+  const chunkIndex = buf.readBigUInt64BE(5);
+  if (params.expectedIndex !== undefined) {
+    const exp = BigInt(params.expectedIndex);
+    if (chunkIndex !== exp) {
+      throw new DecryptionError(
+        `Out-of-order CFP2 chunk_index: expected ${exp.toString()}, got ${chunkIndex.toString()}`,
+      );
+    }
+  }
+  const ivEnd = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN;
+  const nonce = buf.subarray(P2P_CHUNK_HEADER_LEN, ivEnd);
+  const ciphertext = buf.subarray(ivEnd);
+  let aad: Buffer;
+  try {
+    aad = buildP2pChunkAad(params.transferId, flags, chunkIndex);
+  } catch (err) {
+    throw new DecryptionError(err instanceof Error ? err.message : String(err));
+  }
+  const plaintext = aeadDecrypt(params.fileKey, nonce, ciphertext, aad);
+  return { flags, chunkIndex, plaintext };
+}
+
+export class P2pFileTransferSender {
+  readonly transferId: string;
+  readonly sizeBytes: number;
+  readonly chunkSize: number;
+  private key: Buffer;
+  nextIndex = 0n;
+  bytesSent = 0;
+  private hasher: nodeCrypto.Hash;
+  private done = false;
+  private digestHex: string | null = null;
+
+  constructor(params: {
+    transferId: string;
+    fileKey: Uint8Array;
+    sizeBytes: number;
+    chunkSize?: number;
+  }) {
+    if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+      throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${params.fileKey.length}`);
+    }
+    if (!Number.isInteger(params.sizeBytes) || params.sizeBytes < 0) {
+      throw new Error(`sizeBytes must be >= 0, got ${params.sizeBytes}`);
+    }
+    const chunkSize = params.chunkSize ?? P2P_DEFAULT_CHUNK_SIZE;
+    if (!Number.isInteger(chunkSize) || chunkSize < 1) {
+      throw new Error(`chunkSize must be >= 1, got ${chunkSize}`);
+    }
+    toUtf8NoPipe(params.transferId, "transfer_id");
+    this.transferId = params.transferId.toLowerCase();
+    this.sizeBytes = params.sizeBytes;
+    this.chunkSize = chunkSize;
+    this.key = Buffer.from(params.fileKey);
+    this.hasher = nodeCrypto.createHash("sha384");
+  }
+
+  get isDone(): boolean {
+    return this.done;
+  }
+
+  get sha384Hex(): string | null {
+    return this.digestHex;
+  }
+
+  encryptNextChunk(
+    plaintextChunk: Uint8Array,
+    options: { isFinal?: boolean; nonce?: Uint8Array } = {},
+  ): Buffer {
+    if (this.done) {
+      throw new CampfireCryptoError("P2P file transfer sender is already finalized or cancelled");
+    }
+    const newTotal = this.bytesSent + plaintextChunk.length;
+    if (newTotal > this.sizeBytes) {
+      this.cancel();
+      throw new CampfireCryptoError("P2P chunk exceeds declared sizeBytes");
+    }
+    const isFinal = options.isFinal ?? newTotal === this.sizeBytes;
+    if (isFinal && newTotal !== this.sizeBytes) {
+      this.cancel();
+      throw new CampfireCryptoError("Final P2P chunk does not reach declared sizeBytes");
+    }
+    let frame: Buffer;
+    try {
+      frame = encryptP2pChunk({
+        fileKey: this.key,
+        transferId: this.transferId,
+        chunkIndex: this.nextIndex,
+        plaintextChunk,
+        isFinal,
+        nonce: options.nonce,
+      });
+    } catch (err) {
+      this.cancel();
+      throw err;
+    }
+    this.hasher.update(plaintextChunk);
+    this.bytesSent = newTotal;
+    this.nextIndex += 1n;
+    if (isFinal) {
+      this.digestHex = this.hasher.digest("hex");
+      this.done = true;
+      zeroBuffer(this.key);
+    }
+    return frame;
+  }
+
+  encryptAllChunks(data: Uint8Array): Buffer[] {
+    if (data.length !== this.sizeBytes) {
+      this.cancel();
+      throw new CampfireCryptoError(
+        `Data length (${data.length}) does not match sizeBytes (${this.sizeBytes})`,
+      );
+    }
+    if (this.sizeBytes === 0) {
+      return [this.encryptNextChunk(Buffer.alloc(0), { isFinal: true })];
+    }
+    const frames: Buffer[] = [];
+    let offset = 0;
+    while (offset < data.length) {
+      const end = Math.min(offset + this.chunkSize, data.length);
+      const chunk = data.subarray(offset, end);
+      offset = end;
+      frames.push(this.encryptNextChunk(chunk, { isFinal: offset === data.length }));
+    }
+    return frames;
+  }
+
+  cancel(): void {
+    this.done = true;
+    zeroBuffer(this.key);
+  }
+}
+
+export class P2pFileTransferReceiver {
+  readonly transferId: string;
+  readonly sizeBytes: number;
+  readonly expectedSha384: string;
+  private key: Buffer;
+  expectedIndex = 0n;
+  bytesReceived = 0;
+  private hasher: nodeCrypto.Hash;
+  private done = false;
+  private failed = false;
+
+  constructor(params: {
+    transferId: string;
+    fileKey: Uint8Array;
+    sizeBytes: number;
+    expectedSha384: string;
+  }) {
+    if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+      throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${params.fileKey.length}`);
+    }
+    if (!Number.isInteger(params.sizeBytes) || params.sizeBytes < 0) {
+      throw new Error(`sizeBytes must be >= 0, got ${params.sizeBytes}`);
+    }
+    if (!HEX_SHA384_LOWER_RE.test(params.expectedSha384)) {
+      throw new Error("expectedSha384 must be 96 lowercase hex chars");
+    }
+    toUtf8NoPipe(params.transferId, "transfer_id");
+    this.transferId = params.transferId.toLowerCase();
+    this.sizeBytes = params.sizeBytes;
+    this.expectedSha384 = params.expectedSha384;
+    this.key = Buffer.from(params.fileKey);
+    this.hasher = nodeCrypto.createHash("sha384");
+  }
+
+  get isDone(): boolean {
+    return this.done;
+  }
+
+  get isFailed(): boolean {
+    return this.failed;
+  }
+
+  receiveChunk(frame: Uint8Array): { plaintext: Buffer; isFinal: boolean } {
+    if (this.done || this.failed) {
+      throw new DecryptionError("P2P file transfer receiver is closed");
+    }
+    try {
+      const { flags, plaintext } = decryptP2pChunk({
+        fileKey: this.key,
+        transferId: this.transferId,
+        frame,
+        expectedIndex: this.expectedIndex,
+      });
+      const newTotal = this.bytesReceived + plaintext.length;
+      if (newTotal > this.sizeBytes) {
+        throw new DecryptionError("Cumulative P2P decrypted bytes exceed declared sizeBytes");
+      }
+      this.hasher.update(plaintext);
+      this.bytesReceived = newTotal;
+      this.expectedIndex += 1n;
+      const isFinal = flags === P2P_FLAG_FINAL;
+      if (isFinal) {
+        if (this.bytesReceived !== this.sizeBytes) {
+          throw new DecryptionError("Final P2P chunk byte count does not match sizeBytes");
+        }
+        const actualSha = this.hasher.digest("hex");
+        if (!timingSafeHexEqual(actualSha, this.expectedSha384)) {
+          throw new DecryptionError("P2P file transfer SHA-384 verification failed");
+        }
+        this.done = true;
+        zeroBuffer(this.key);
+      }
+      return { plaintext, isFinal };
+    } catch (err) {
+      this.cancel();
+      throw err;
+    }
+  }
+
+  cancel(): void {
+    this.failed = true;
+    zeroBuffer(this.key);
+  }
+}
+
+export function verifyP2pFileVectors(
+  source: string | Record<string, any>,
+): Record<string, boolean> {
+  const vectors =
+    typeof source === "string"
+      ? (JSON.parse(readFileSync(source, "utf8")) as Record<string, any>)
+      : source;
+  if (vectors.protocol !== "campfire-p2p-file-v1") {
+    throw new CampfireCryptoError(`Unexpected P2P vector protocol: ${vectors.protocol}`);
+  }
+  const results: Record<string, boolean> = {};
+
+  const sigVec = vectors.signal;
+  const cek = Buffer.from(sigVec.cek_hex, "hex");
+  const expectedSigKey = Buffer.from(sigVec.signal_key_hex, "hex");
+  results.p2p_signal_key = deriveP2pSignalKey(cek, sigVec.dm_id, sigVec.epoch).equals(
+    expectedSigKey,
+  );
+
+  const expectedAad = Buffer.from(sigVec.aad_hex, "hex");
+  results.p2p_signal_aad = buildP2pSignalAad(
+    sigVec.dm_id,
+    sigVec.transfer_id,
+    sigVec.sender_user_id,
+    sigVec.epoch,
+  ).equals(expectedAad);
+
+  const ikPub = Buffer.from(sigVec.sender_ik_sig_pub_hex, "hex");
+  const ikPriv = Buffer.from(sigVec.sender_ik_sig_priv_hex, "hex");
+  const nonce = Buffer.from(sigVec.nonce_hex, "hex");
+  const pt = Buffer.from(sigVec.plaintext_hex, "hex");
+  const expectedCt = Buffer.from(sigVec.ciphertext_with_tag_hex, "hex");
+  const expectedSig = Buffer.from(sigVec.sender_sig_hex, "hex");
+
+  const enc = encryptP2pSignal({
+    cek,
+    dmId: sigVec.dm_id,
+    transferId: sigVec.transfer_id,
+    senderUserId: sigVec.sender_user_id,
+    epoch: sigVec.epoch,
+    plaintext: pt,
+    senderIkSigPriv: ikPriv,
+    nonce,
+  });
+  results.p2p_signal_encrypt =
+    enc.aad.equals(expectedAad) &&
+    enc.ciphertext.equals(expectedCt) &&
+    enc.senderSig.length === HYBRID_SIG_LEN;
+  results.p2p_signal_sig_verify = sigVerify(
+    ikPub,
+    Buffer.concat([expectedAad, Buffer.from("|", "ascii"), nonce, expectedCt]),
+    expectedSig,
+    P2P_SIG_DOMAIN,
+  );
+  results.p2p_signal_decrypt = decryptP2pSignal({
+    cek,
+    dmId: sigVec.dm_id,
+    transferId: sigVec.transfer_id,
+    senderUserId: sigVec.sender_user_id,
+    epoch: sigVec.epoch,
+    nonce,
+    ciphertext: expectedCt,
+    senderSig: expectedSig,
+    senderIkSigPub: ikPub,
+  }).equals(pt);
+
+  const xfer = vectors.chunk_transfer;
+  const fileKey = Buffer.from(xfer.file_key_hex, "hex");
+  const expectedSha = String(xfer.expected_sha384_hex);
+  const receiver = new P2pFileTransferReceiver({
+    transferId: xfer.transfer_id,
+    fileKey,
+    sizeBytes: Number(xfer.size_bytes),
+    expectedSha384: expectedSha,
+  });
+  const parts: Buffer[] = [];
+  let chunksOk = true;
+  for (const ch of xfer.chunks) {
+    const chNonce = Buffer.from(ch.nonce_hex, "hex");
+    const chPt = Buffer.from(ch.plaintext_hex, "hex");
+    const chAad = Buffer.from(ch.aad_hex, "hex");
+    const chFrame = Buffer.from(ch.frame_hex, "hex");
+    const isFinal = Number(ch.flags) === P2P_FLAG_FINAL;
+    const actualChAad = buildP2pChunkAad(xfer.transfer_id, Number(ch.flags), Number(ch.chunk_index));
+    const builtFrame = encryptP2pChunk({
+      fileKey,
+      transferId: xfer.transfer_id,
+      chunkIndex: Number(ch.chunk_index),
+      plaintextChunk: chPt,
+      isFinal,
+      nonce: chNonce,
+    });
+    if (!actualChAad.equals(chAad) || !builtFrame.equals(chFrame)) {
+      chunksOk = false;
+      break;
+    }
+    const dec = receiver.receiveChunk(chFrame);
+    if (!dec.plaintext.equals(chPt) || dec.isFinal !== isFinal) {
+      chunksOk = false;
+      break;
+    }
+    parts.push(dec.plaintext);
+  }
+  const reassembled = Buffer.concat(parts);
+  const actualSha = nodeCrypto.createHash("sha384").update(reassembled).digest("hex");
+  results.p2p_chunk_transfer =
+    chunksOk &&
+    receiver.isDone &&
+    reassembled.length === Number(xfer.size_bytes) &&
+    actualSha === expectedSha;
+
+  if (vectors.attachment) {
+    const att = vectors.attachment;
+    const attKey = Buffer.from(att.file_key_hex, "hex");
+    const attNonce = Buffer.from(att.nonce_hex, "hex");
+    const attPt = Buffer.from(att.plaintext_hex, "hex");
+    const attAad = Buffer.from(att.aad_hex, "hex");
+    const attCt = Buffer.from(att.ciphertext_with_tag_hex, "hex");
+    const attEnc = encryptAttachmentBlob({
+      plaintext: attPt,
+      channelId: att.channel_id,
+      attachmentId: att.attachment_id,
+      fileKey: attKey,
+      nonce: attNonce,
+      isPreview: Boolean(att.is_preview),
+    });
+    const attDec = decryptAttachmentBlob({
+      ciphertext: attCt,
+      channelId: att.channel_id,
+      attachmentId: att.attachment_id,
+      fileKey: attKey,
+      nonce: attNonce,
+      expectedSha384: att.expected_sha384_hex,
+      isPreview: Boolean(att.is_preview),
+    });
+    results.p2p_attachment_blob =
+      attEnc.aad.equals(attAad) &&
+      attEnc.ciphertext.equals(attCt) &&
+      attEnc.sha384 === att.expected_sha384_hex &&
+      attDec.equals(attPt);
+  }
+
+  return results;
 }

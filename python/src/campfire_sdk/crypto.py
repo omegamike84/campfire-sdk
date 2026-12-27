@@ -134,6 +134,32 @@ GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
 SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
+# Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+FILE_AAD_PREFIX: Final[bytes] = b"campfire-file-v1|"
+PREVIEW_AAD_PREFIX: Final[bytes] = b"campfire-file-preview-v1|"
+P2P_SIG_DOMAIN: Final[bytes] = b"campfire-p2p-sig-v1|"
+P2P_SIGNAL_INFO_PREFIX: Final[bytes] = b"campfire-p2p-signal-v1|"
+P2P_SIGNAL_AAD_PREFIX: Final[bytes] = b"campfire-p2p-signal-v1|"
+P2P_CHUNK_MAGIC: Final[bytes] = b"CFP2"
+P2P_CHUNK_AAD_PREFIX: Final[bytes] = b"campfire-p2p-chunk-v1|"
+P2P_FLAG_DATA: Final[int] = 0
+P2P_FLAG_FINAL: Final[int] = 1
+P2P_CHUNK_HEADER_LEN: Final[int] = 13  # 4B magic + 1B flags + 8B big-endian uint64
+P2P_DEFAULT_CHUNK_SIZE: Final[int] = 65536
+P2P_MIN_CIPHERTEXT_LEN: Final[int] = AES256GCM_TAG_LEN
+P2P_MAX_CIPHERTEXT_LEN: Final[int] = 32 * 1024
+P2P_VALID_SIGNAL_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "offer",
+        "accept",
+        "decline",
+        "cancel",
+        "sdp_offer",
+        "sdp_answer",
+        "ice_candidate",
+    }
+)
+
 S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
 PASSPORT_PREFIX: Final[str] = "cfp1"
 PASSPORT_MAX_TTL_SECONDS: Final[int] = 300
@@ -2199,3 +2225,614 @@ def verify_server_card_envelope(
         raw_card=dict(card),
         signature_verified=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# 9. Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+# ---------------------------------------------------------------------------
+
+
+def _zero_bytearray(buf: bytearray) -> None:
+    """Overwrite mutable sensitive key material in-place."""
+    for i in range(len(buf)):
+        buf[i] = 0
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedAttachment:
+    """AES-256-GCM encrypted attachment blob matching ``AttachmentCrypto``."""
+
+    ciphertext: bytes
+    file_key: bytes
+    nonce: bytes
+    sha384: str
+    aad: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedP2pSignal:
+    """AES-256-GCM encrypted and Hybrid PQ-signed P2P signaling payload."""
+
+    nonce: bytes  # 12 B
+    ciphertext: bytes  # 16..32768 B
+    sender_sig: bytes  # 3373 B
+    aad: bytes
+
+
+def build_attachment_aad(
+    channel_id: str | bytes,
+    attachment_id: str | bytes,
+    *,
+    is_preview: bool = False,
+) -> bytes:
+    """Build canonical attachment AES-256-GCM AAD matching ``AttachmentCrypto``."""
+    cid = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    aid = _to_utf8_no_pipe(attachment_id, "attachment_id").lower()
+    if not cid or not aid:
+        raise ValueError("channel_id and attachment_id must be non-empty")
+    prefix = PREVIEW_AAD_PREFIX if is_preview else FILE_AAD_PREFIX
+    return prefix + cid + b"|" + aid
+
+
+def encrypt_attachment_blob(
+    *,
+    plaintext: bytes,
+    channel_id: str | bytes,
+    attachment_id: str | bytes,
+    file_key: bytes | None = None,
+    nonce: bytes | None = None,
+    is_preview: bool = False,
+) -> EncryptedAttachment:
+    """Encrypt an attachment or preview blob with AES-256-GCM + SHA-384 digest."""
+    key = file_key if file_key is not None else os.urandom(AES256GCM_KEY_LEN)
+    iv = nonce if nonce is not None else os.urandom(AES256GCM_NONCE_LEN)
+    if len(key) != AES256GCM_KEY_LEN:
+        raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(key)}")
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    aad = build_attachment_aad(channel_id, attachment_id, is_preview=is_preview)
+    ct = aead_encrypt(key, iv, plaintext, aad)
+    digest_hex = hashlib.sha384(plaintext).hexdigest()
+    return EncryptedAttachment(
+        ciphertext=ct,
+        file_key=key,
+        nonce=iv,
+        sha384=digest_hex,
+        aad=aad,
+    )
+
+
+def decrypt_attachment_blob(
+    *,
+    ciphertext: bytes,
+    channel_id: str | bytes,
+    attachment_id: str | bytes,
+    file_key: bytes,
+    nonce: bytes,
+    expected_sha384: str | None = None,
+    is_preview: bool = False,
+) -> bytes:
+    """Decrypt an attachment blob and verify its constant-time SHA-384 digest."""
+    if len(ciphertext) < AES256GCM_TAG_LEN:
+        raise DecryptionError("Encrypted attachment shorter than 16-byte GCM tag")
+    if len(file_key) != AES256GCM_KEY_LEN:
+        raise DecryptionError(f"file_key must be {AES256GCM_KEY_LEN} bytes")
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise DecryptionError(f"nonce must be {AES256GCM_NONCE_LEN} bytes")
+    aad = build_attachment_aad(channel_id, attachment_id, is_preview=is_preview)
+    plaintext = aead_decrypt(file_key, nonce, ciphertext, aad)
+    if expected_sha384 is not None:
+        exp = expected_sha384.strip().lower()
+        if not _HEX_SHA384_LOWER_RE.fullmatch(exp):
+            raise DecryptionError("expected_sha384 must be 96 hex chars")
+        actual = hashlib.sha384(plaintext).hexdigest()
+        if not hmac.compare_digest(actual, exp):
+            raise DecryptionError("Attachment SHA-384 integrity check failed")
+    return plaintext
+
+
+def derive_p2p_signal_key(cek: bytes, dm_id: str | bytes, epoch: int) -> bytes:
+    """Derive 32-byte ``campfire-p2p-file-v1`` signaling key via HKDF-SHA384."""
+    if len(cek) != AES256GCM_KEY_LEN:
+        raise ValueError(f"CEK must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch!r}")
+    dm = _to_utf8_no_pipe(dm_id, "dm_id").lower()
+    if not dm:
+        raise ValueError("dm_id must be non-empty")
+    return hkdf_sha384(
+        ikm=cek,
+        salt=b"",
+        info=P2P_SIGNAL_INFO_PREFIX + dm + b"|" + str(epoch).encode("ascii"),
+        length=AES256GCM_KEY_LEN,
+    )
+
+
+def build_p2p_signal_aad(
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an ephemeral P2P signaling envelope."""
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch!r}")
+    dm = _to_utf8_no_pipe(dm_id, "dm_id").lower()
+    tx = _to_utf8_no_pipe(transfer_id, "transfer_id").lower()
+    sender = _to_utf8_no_pipe(sender_user_id, "sender_user_id").lower()
+    if not dm or not tx or not sender:
+        raise ValueError("dm_id, transfer_id, and sender_user_id must be non-empty")
+    return (
+        P2P_SIGNAL_AAD_PREFIX
+        + dm
+        + b"|"
+        + tx
+        + b"|"
+        + sender
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def encrypt_p2p_signal(
+    *,
+    cek: bytes,
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+    plaintext: bytes,
+    sender_ik_sig_priv: bytes,
+    nonce: bytes | None = None,
+) -> EncryptedP2pSignal:
+    """Encrypt and Hybrid PQ-sign a ``campfire-p2p-file-v1`` signaling frame."""
+    iv = nonce if nonce is not None else os.urandom(AES256GCM_NONCE_LEN)
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    max_pt_len = P2P_MAX_CIPHERTEXT_LEN - AES256GCM_TAG_LEN
+    if len(plaintext) > max_pt_len:
+        raise ValueError(
+            f"P2P signal plaintext exceeds maximum {max_pt_len} bytes, got {len(plaintext)}"
+        )
+    sig_key = derive_p2p_signal_key(cek, dm_id, epoch)
+    aad = build_p2p_signal_aad(dm_id, transfer_id, sender_user_id, epoch)
+    ct = aead_encrypt(sig_key, iv, plaintext, aad)
+    sender_sig = sig_sign(
+        sender_ik_sig_priv,
+        aad + b"|" + iv + ct,
+        domain_prefix=P2P_SIG_DOMAIN,
+    )
+    return EncryptedP2pSignal(nonce=iv, ciphertext=ct, sender_sig=sender_sig, aad=aad)
+
+
+def decrypt_p2p_signal(
+    *,
+    cek: bytes,
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+    nonce: bytes,
+    ciphertext: bytes,
+    sender_sig: bytes,
+    sender_ik_sig_pub: bytes,
+) -> bytes:
+    """Fail-closed verify Hybrid PQ ``sender_sig`` BEFORE decrypting P2P signal."""
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise DecryptionError(f"P2P signal nonce must be {AES256GCM_NONCE_LEN} bytes")
+    if not (P2P_MIN_CIPHERTEXT_LEN <= len(ciphertext) <= P2P_MAX_CIPHERTEXT_LEN):
+        raise DecryptionError("P2P signal ciphertext length out of bounds")
+    if len(sender_sig) != HYBRID_SIG_LEN:
+        raise DecryptionError(f"P2P signal sender_sig must be {HYBRID_SIG_LEN} bytes")
+    try:
+        aad = build_p2p_signal_aad(dm_id, transfer_id, sender_user_id, epoch)
+    except ValueError as exc:
+        raise DecryptionError(str(exc)) from exc
+    if not sig_verify(
+        sender_ik_sig_pub,
+        aad + b"|" + nonce + ciphertext,
+        sender_sig,
+        domain_prefix=P2P_SIG_DOMAIN,
+    ):
+        raise DecryptionError("Invalid hybrid sender_sig over P2P signal")
+    sig_key = derive_p2p_signal_key(cek, dm_id, epoch)
+    return aead_decrypt(sig_key, nonce, ciphertext, aad)
+
+
+def build_p2p_chunk_aad(
+    transfer_id: str | bytes,
+    flags: int,
+    chunk_index: int,
+) -> bytes:
+    """Build canonical AAD for a ``CFP2`` binary DataChannel chunk frame."""
+    if isinstance(flags, bool) or flags not in (P2P_FLAG_DATA, P2P_FLAG_FINAL):
+        raise ValueError(f"Invalid P2P chunk flags: {flags!r}")
+    if (
+        isinstance(chunk_index, bool)
+        or not isinstance(chunk_index, int)
+        or not (0 <= chunk_index <= 0xFFFFFFFFFFFFFFFF)
+    ):
+        raise ValueError(f"Invalid P2P chunk_index: {chunk_index!r}")
+    tx = _to_utf8_no_pipe(transfer_id, "transfer_id").lower()
+    if not tx:
+        raise ValueError("transfer_id must be non-empty")
+    return (
+        P2P_CHUNK_AAD_PREFIX
+        + tx
+        + b"|"
+        + str(flags).encode("ascii")
+        + b"|"
+        + str(chunk_index).encode("ascii")
+    )
+
+
+def encrypt_p2p_chunk(
+    *,
+    file_key: bytes,
+    transfer_id: str | bytes,
+    chunk_index: int,
+    plaintext_chunk: bytes,
+    is_final: bool = False,
+    nonce: bytes | None = None,
+) -> bytes:
+    """Encrypt a single ``CFP2`` binary DataChannel chunk frame."""
+    if len(file_key) != AES256GCM_KEY_LEN:
+        raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(file_key)}")
+    iv = nonce if nonce is not None else os.urandom(AES256GCM_NONCE_LEN)
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    flags = P2P_FLAG_FINAL if is_final else P2P_FLAG_DATA
+    aad = build_p2p_chunk_aad(transfer_id, flags, chunk_index)
+    header = P2P_CHUNK_MAGIC + struct.pack(">BQ", flags, chunk_index)
+    ct = aead_encrypt(file_key, iv, plaintext_chunk, aad)
+    return header + iv + ct
+
+
+def decrypt_p2p_chunk(
+    *,
+    file_key: bytes,
+    transfer_id: str | bytes,
+    frame: bytes,
+    expected_index: int | None = None,
+) -> tuple[int, int, bytes]:
+    """Parse and authenticate a single ``CFP2`` binary DataChannel chunk frame."""
+    if len(file_key) != AES256GCM_KEY_LEN:
+        raise DecryptionError(f"file_key must be {AES256GCM_KEY_LEN} bytes")
+    min_len = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN
+    if len(frame) < min_len:
+        raise DecryptionError("CFP2 chunk frame truncated")
+    if frame[:4] != P2P_CHUNK_MAGIC:
+        raise DecryptionError("Invalid CFP2 chunk magic")
+    flags, chunk_index = struct.unpack(">BQ", frame[4:P2P_CHUNK_HEADER_LEN])
+    if flags not in (P2P_FLAG_DATA, P2P_FLAG_FINAL):
+        raise DecryptionError(f"Invalid CFP2 chunk flags: {flags}")
+    if expected_index is not None and chunk_index != expected_index:
+        raise DecryptionError(
+            f"Out-of-order CFP2 chunk_index: expected {expected_index}, got {chunk_index}"
+        )
+    iv_end = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN
+    nonce = frame[P2P_CHUNK_HEADER_LEN:iv_end]
+    ciphertext = frame[iv_end:]
+    try:
+        aad = build_p2p_chunk_aad(transfer_id, flags, chunk_index)
+    except ValueError as exc:
+        raise DecryptionError(str(exc)) from exc
+    plaintext = aead_decrypt(file_key, nonce, ciphertext, aad)
+    return flags, chunk_index, plaintext
+
+
+class P2pFileTransferSender:
+    """Streaming ``CFP2`` chunk encryptor with SHA-384 digest and key zeroization."""
+
+    def __init__(
+        self,
+        *,
+        transfer_id: str,
+        file_key: bytes,
+        size_bytes: int,
+        chunk_size: int = P2P_DEFAULT_CHUNK_SIZE,
+    ) -> None:
+        if len(file_key) != AES256GCM_KEY_LEN:
+            raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(file_key)}")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise ValueError(f"size_bytes must be >= 0, got {size_bytes!r}")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size!r}")
+        _to_utf8_no_pipe(transfer_id, "transfer_id")
+        self.transfer_id = transfer_id.lower()
+        self.size_bytes = size_bytes
+        self.chunk_size = chunk_size
+        self._key = bytearray(file_key)
+        self.next_index = 0
+        self.bytes_sent = 0
+        self._hasher = hashlib.sha384()
+        self._done = False
+        self._sha384_hex: str | None = None
+
+    @property
+    def is_done(self) -> bool:
+        return self._done
+
+    @property
+    def sha384_hex(self) -> str | None:
+        return self._sha384_hex
+
+    def encrypt_next_chunk(
+        self,
+        plaintext_chunk: bytes,
+        *,
+        is_final: bool | None = None,
+        nonce: bytes | None = None,
+    ) -> bytes:
+        if self._done:
+            raise CampfireCryptoError("P2P file transfer sender is already finalized or cancelled")
+        new_total = self.bytes_sent + len(plaintext_chunk)
+        if new_total > self.size_bytes:
+            self.cancel()
+            raise CampfireCryptoError("P2P chunk exceeds declared size_bytes")
+        final = is_final if is_final is not None else (new_total == self.size_bytes)
+        if final and new_total != self.size_bytes:
+            self.cancel()
+            raise CampfireCryptoError("Final P2P chunk does not reach declared size_bytes")
+        try:
+            frame = encrypt_p2p_chunk(
+                file_key=bytes(self._key),
+                transfer_id=self.transfer_id,
+                chunk_index=self.next_index,
+                plaintext_chunk=plaintext_chunk,
+                is_final=final,
+                nonce=nonce,
+            )
+        except Exception:
+            self.cancel()
+            raise
+        self._hasher.update(plaintext_chunk)
+        self.bytes_sent = new_total
+        self.next_index += 1
+        if final:
+            self._sha384_hex = self._hasher.hexdigest()
+            self._done = True
+            _zero_bytearray(self._key)
+        return frame
+
+    def encrypt_all_chunks(self, data: bytes) -> list[bytes]:
+        if len(data) != self.size_bytes:
+            self.cancel()
+            raise CampfireCryptoError(
+                f"Data length ({len(data)}) does not match size_bytes ({self.size_bytes})"
+            )
+        if self.size_bytes == 0:
+            return [self.encrypt_next_chunk(b"", is_final=True)]
+        frames: list[bytes] = []
+        offset = 0
+        while offset < len(data):
+            chunk = data[offset : offset + self.chunk_size]
+            offset += len(chunk)
+            frames.append(self.encrypt_next_chunk(chunk, is_final=(offset == len(data))))
+        return frames
+
+    def cancel(self) -> None:
+        self._done = True
+        _zero_bytearray(self._key)
+
+
+class P2pFileTransferReceiver:
+    """Streaming ``CFP2`` chunk verifier with strict monotonic index, SHA-384, & key zeroing."""
+
+    def __init__(
+        self,
+        *,
+        transfer_id: str,
+        file_key: bytes,
+        size_bytes: int,
+        expected_sha384: str,
+    ) -> None:
+        if len(file_key) != AES256GCM_KEY_LEN:
+            raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(file_key)}")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise ValueError(f"size_bytes must be >= 0, got {size_bytes!r}")
+        if not isinstance(expected_sha384, str) or not _HEX_SHA384_LOWER_RE.fullmatch(
+            expected_sha384
+        ):
+            raise ValueError("expected_sha384 must be 96 lowercase hex chars")
+        _to_utf8_no_pipe(transfer_id, "transfer_id")
+        self.transfer_id = transfer_id.lower()
+        self.size_bytes = size_bytes
+        self.expected_sha384 = expected_sha384
+        self._key = bytearray(file_key)
+        self.expected_index = 0
+        self.bytes_received = 0
+        self._hasher = hashlib.sha384()
+        self._done = False
+        self._failed = False
+
+    @property
+    def is_done(self) -> bool:
+        return self._done
+
+    @property
+    def is_failed(self) -> bool:
+        return self._failed
+
+    def receive_chunk(self, frame: bytes) -> tuple[bytes, bool]:
+        if self._done or self._failed:
+            raise DecryptionError("P2P file transfer receiver is closed")
+        try:
+            flags, _chunk_index, plaintext = decrypt_p2p_chunk(
+                file_key=bytes(self._key),
+                transfer_id=self.transfer_id,
+                frame=frame,
+                expected_index=self.expected_index,
+            )
+            new_total = self.bytes_received + len(plaintext)
+            if new_total > self.size_bytes:
+                raise DecryptionError("Cumulative P2P decrypted bytes exceed declared size_bytes")
+            self._hasher.update(plaintext)
+            self.bytes_received = new_total
+            self.expected_index += 1
+            is_final = flags == P2P_FLAG_FINAL
+            if is_final:
+                if self.bytes_received != self.size_bytes:
+                    raise DecryptionError("Final P2P chunk byte count does not match size_bytes")
+                actual_sha = self._hasher.hexdigest()
+                if not hmac.compare_digest(actual_sha, self.expected_sha384):
+                    raise DecryptionError("P2P file transfer SHA-384 verification failed")
+                self._done = True
+                _zero_bytearray(self._key)
+            return plaintext, is_final
+        except Exception:
+            self.cancel()
+            raise
+
+    def cancel(self) -> None:
+        self._failed = True
+        _zero_bytearray(self._key)
+
+
+def verify_p2p_file_vectors(source: str | Path | dict[str, Any]) -> dict[str, bool]:
+    """Verify all ``campfire-p2p-file-v1`` cross-language test vectors."""
+    if isinstance(source, dict):
+        vectors = source
+    else:
+        vectors = json.loads(Path(source).read_text(encoding="utf-8"))
+
+    if vectors.get("protocol") != "campfire-p2p-file-v1":
+        raise CampfireCryptoError(f"Unexpected P2P vector protocol: {vectors.get('protocol')!r}")
+
+    results: dict[str, bool] = {}
+
+    # 1. Signal derivation, AAD, AES-256-GCM, and Hybrid PQ signature
+    sig_vec = vectors["signal"]
+    cek = bytes.fromhex(sig_vec["cek_hex"])
+    expected_sig_key = bytes.fromhex(sig_vec["signal_key_hex"])
+    actual_sig_key = derive_p2p_signal_key(cek, sig_vec["dm_id"], sig_vec["epoch"])
+    results["p2p_signal_key"] = actual_sig_key == expected_sig_key
+
+    expected_aad = bytes.fromhex(sig_vec["aad_hex"])
+    actual_aad = build_p2p_signal_aad(
+        sig_vec["dm_id"],
+        sig_vec["transfer_id"],
+        sig_vec["sender_user_id"],
+        sig_vec["epoch"],
+    )
+    results["p2p_signal_aad"] = actual_aad == expected_aad
+
+    ik_pub = bytes.fromhex(sig_vec["sender_ik_sig_pub_hex"])
+    ik_priv = bytes.fromhex(sig_vec["sender_ik_sig_priv_hex"])
+    nonce = bytes.fromhex(sig_vec["nonce_hex"])
+    pt = bytes.fromhex(sig_vec["plaintext_hex"])
+    expected_ct = bytes.fromhex(sig_vec["ciphertext_with_tag_hex"])
+    expected_sig = bytes.fromhex(sig_vec["sender_sig_hex"])
+
+    enc = encrypt_p2p_signal(
+        cek=cek,
+        dm_id=sig_vec["dm_id"],
+        transfer_id=sig_vec["transfer_id"],
+        sender_user_id=sig_vec["sender_user_id"],
+        epoch=sig_vec["epoch"],
+        plaintext=pt,
+        sender_ik_sig_priv=ik_priv,
+        nonce=nonce,
+    )
+    results["p2p_signal_encrypt"] = (
+        enc.aad == expected_aad
+        and enc.ciphertext == expected_ct
+        and len(enc.sender_sig) == HYBRID_SIG_LEN
+    )
+    results["p2p_signal_sig_verify"] = sig_verify(
+        ik_pub,
+        expected_aad + b"|" + nonce + expected_ct,
+        expected_sig,
+        domain_prefix=P2P_SIG_DOMAIN,
+    )
+    dec_pt = decrypt_p2p_signal(
+        cek=cek,
+        dm_id=sig_vec["dm_id"],
+        transfer_id=sig_vec["transfer_id"],
+        sender_user_id=sig_vec["sender_user_id"],
+        epoch=sig_vec["epoch"],
+        nonce=nonce,
+        ciphertext=expected_ct,
+        sender_sig=expected_sig,
+        sender_ik_sig_pub=ik_pub,
+    )
+    results["p2p_signal_decrypt"] = dec_pt == pt
+
+    # 2. Streaming CFP2 DATA + FINAL chunk transfer + SHA-384
+    xfer = vectors["chunk_transfer"]
+    file_key = bytes.fromhex(xfer["file_key_hex"])
+    expected_sha = str(xfer["expected_sha384_hex"])
+    receiver = P2pFileTransferReceiver(
+        transfer_id=xfer["transfer_id"],
+        file_key=file_key,
+        size_bytes=int(xfer["size_bytes"]),
+        expected_sha384=expected_sha,
+    )
+    reassembled = bytearray()
+    chunks_ok = True
+    for ch in xfer["chunks"]:
+        ch_nonce = bytes.fromhex(ch["nonce_hex"])
+        ch_pt = bytes.fromhex(ch["plaintext_hex"])
+        ch_aad = bytes.fromhex(ch["aad_hex"])
+        ch_frame = bytes.fromhex(ch["frame_hex"])
+        is_final = int(ch["flags"]) == P2P_FLAG_FINAL
+        actual_ch_aad = build_p2p_chunk_aad(
+            xfer["transfer_id"], int(ch["flags"]), int(ch["chunk_index"])
+        )
+        built_frame = encrypt_p2p_chunk(
+            file_key=file_key,
+            transfer_id=xfer["transfer_id"],
+            chunk_index=int(ch["chunk_index"]),
+            plaintext_chunk=ch_pt,
+            is_final=is_final,
+            nonce=ch_nonce,
+        )
+        if actual_ch_aad != ch_aad or built_frame != ch_frame:
+            chunks_ok = False
+            break
+        dec_chunk, got_final = receiver.receive_chunk(ch_frame)
+        if dec_chunk != ch_pt or got_final != is_final:
+            chunks_ok = False
+            break
+        reassembled.extend(dec_chunk)
+
+    results["p2p_chunk_transfer"] = (
+        chunks_ok
+        and receiver.is_done
+        and len(reassembled) == int(xfer["size_bytes"])
+        and hashlib.sha384(reassembled).hexdigest() == expected_sha
+    )
+
+    # 3. Attachment blob encryption/decryption (optional block for compatibility)
+    if "attachment" in vectors:
+        att = vectors["attachment"]
+        att_key = bytes.fromhex(att["file_key_hex"])
+        att_nonce = bytes.fromhex(att["nonce_hex"])
+        att_pt = bytes.fromhex(att["plaintext_hex"])
+        att_aad = bytes.fromhex(att["aad_hex"])
+        att_ct = bytes.fromhex(att["ciphertext_with_tag_hex"])
+        att_enc = encrypt_attachment_blob(
+            plaintext=att_pt,
+            channel_id=att["channel_id"],
+            attachment_id=att["attachment_id"],
+            file_key=att_key,
+            nonce=att_nonce,
+            is_preview=bool(att.get("is_preview", False)),
+        )
+        att_dec = decrypt_attachment_blob(
+            ciphertext=att_ct,
+            channel_id=att["channel_id"],
+            attachment_id=att["attachment_id"],
+            file_key=att_key,
+            nonce=att_nonce,
+            expected_sha384=att["expected_sha384_hex"],
+            is_preview=bool(att.get("is_preview", False)),
+        )
+        results["p2p_attachment_blob"] = (
+            att_enc.aad == att_aad
+            and att_enc.ciphertext == att_ct
+            and att_enc.sha384 == att["expected_sha384_hex"]
+            and att_dec == att_pt
+        )
+
+    return results

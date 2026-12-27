@@ -963,3 +963,124 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
     return { v: 1, kind: "text", body: text };
   }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 9.8: DM Calling, Federated DM Attachments & P2P File Transfer Models
+// ---------------------------------------------------------------------------
+
+export type DmCallType = "audio" | "video";
+export type DmCallStatus = "ringing" | "active" | "ended";
+export type P2pSignalType =
+  | "offer"
+  | "accept"
+  | "decline"
+  | "cancel"
+  | "sdp_offer"
+  | "sdp_answer"
+  | "ice_candidate";
+
+export interface AttachmentSummary {
+  attachment_id: string;
+  ciphertext_byte_size: number;
+  has_preview: boolean;
+  origin_domain: string | null;
+}
+
+export interface DmCallState {
+  call_id: string;
+  dm_id: string;
+  initiator_id: string;
+  initiator_handle: string;
+  call_type: DmCallType;
+  status: string;
+  host_domain: string;
+  host_api_base_url: string;
+  is_federated: boolean;
+  is_group: boolean;
+  ring_expires_in_seconds: number;
+  ringing_user_ids: string[];
+  accepted_user_ids: string[];
+  declined_user_ids: string[];
+  created_at: string;
+}
+
+export interface FederatedCallJoinInfo {
+  host_domain: string;
+  host_api_base_url: string;
+  passport: string;
+  dm_id: string;
+}
+
+export interface DmCallAcceptResult {
+  call: DmCallState;
+  federated_join: FederatedCallJoinInfo | null;
+}
+
+export interface DmCallActionResult {
+  call: DmCallState;
+  ended: boolean;
+  reason: string | null;
+}
+
+export interface DmCallJoinResult {
+  livekit_url: string;
+  token: string;
+  room_name: string;
+  expires_in_seconds: number;
+  reservation_expires_in_seconds: number;
+  current_key_epoch: number;
+  mek: Buffer | null;
+  is_federated: boolean;
+  host_domain: string | null;
+  room_snapshot: Record<string, unknown>;
+}
+
+export interface IceServerConfig {
+  urls: string[];
+  username: string | null;
+  credential: string | null;
+}
+
+export interface P2pSignalEnvelope {
+  dm_id: string;
+  transfer_id: string;
+  sender_user_id: string;
+  sender_device_id: string;
+  target_user_id: string;
+  target_device_id: string | null;
+  signal_type: P2pSignalType;
+  epoch: number;
+  nonce: string;
+  ciphertext: string;
+  sender_sig: string;
+}
+
+export interface P2pFileOffer {
+  transfer_id: string;
+  filename: string;
+  size_bytes: number;
+  sha384: string;
+  file_key_b64: string;
+  mime: string;
+  chunk_size: number;
+}
+
+const P2P_OFFER_HEX_SHA384_RE = /^[0-9a-f]{96}$/;
+
+export function validateP2pFileOffer(offer: P2pFileOffer): void {
+  if (!offer.transfer_id || offer.transfer_id.includes("|")) {
+    throw new Error("P2pFileOffer.transfer_id must be non-empty and contain no '|'");
+  }
+  if (!Number.isInteger(offer.size_bytes) || offer.size_bytes < 0) {
+    throw new RangeError(`P2pFileOffer.size_bytes must be an integer >= 0, got ${offer.size_bytes}`);
+  }
+  if (!Number.isInteger(offer.chunk_size) || offer.chunk_size < 1) {
+    throw new RangeError(`P2pFileOffer.chunk_size must be an integer >= 1, got ${offer.chunk_size}`);
+  }
+  if (!P2P_OFFER_HEX_SHA384_RE.test(offer.sha384)) {
+    throw new Error("P2pFileOffer.sha384 must be 96 lowercase hex chars");
+  }
+  if (!offer.file_key_b64) {
+    throw new Error("P2pFileOffer.file_key_b64 must be non-empty");
+  }
+}

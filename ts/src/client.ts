@@ -26,15 +26,22 @@ import {
   type DeviceKey,
   type DirectoryCardEntry,
   type DirectoryResponse,
+  type DmCallAcceptResult,
+  type DmCallActionResult,
+  type DmCallJoinResult,
+  type DmCallState,
+  type DmCallType,
   type DmParticipant,
   type DmThread,
   type Embed,
+  type FederatedCallJoinInfo,
   type FederationPeer,
   type FriendEntry,
   type GuestChannelEnterResponse,
   type GuestChannelLeaveResponse,
   type GuestExchangeResponse,
   type GuestPassportResponse,
+  type IceServerConfig,
   type MessageEnvelope,
   type NexusDirectoryResponse,
   type NexusEdge,
@@ -52,6 +59,8 @@ const LEGACY_SERVER_PIN_KEY = "server:identity";
 export const CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200;
 export const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB (2_097_152 bytes)
 export const MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB for large PQ key dirs
+export const MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024; // 60 MiB cap for encrypted attachments
+export const MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024; // 4 MiB cap for encrypted previews
 export const MAX_WS_FRAME_BYTES = 256 * 1024; // 256 KiB (262_144 bytes)
 export const MAX_RETRY_AFTER_SECONDS = 30;
 export const RETRY_BACKOFF_BASE_SECONDS = 0.5;
@@ -122,10 +131,10 @@ function normalizeServerPinKey(baseUrl?: string): string {
   return `server:${cleaned}`;
 }
 
-async function readResponseTextCapped(
+async function readResponseBytesCapped(
   resp: Response,
   maxBytes = MAX_HTTP_RESPONSE_BYTES,
-): Promise<string> {
+): Promise<Buffer> {
   const rawLen = resp.headers.get("content-length");
   if (rawLen !== null) {
     const declared = Number(rawLen.trim());
@@ -160,7 +169,7 @@ async function readResponseTextCapped(
     } finally {
       reader.releaseLock();
     }
-    return Buffer.concat(chunks, total).toString("utf8");
+    return Buffer.concat(chunks, total);
   }
   const buf = Buffer.from(await resp.arrayBuffer());
   if (buf.byteLength > maxBytes) {
@@ -168,7 +177,14 @@ async function readResponseTextCapped(
       `HTTP response exceeds maximum allowed size of ${maxBytes} bytes`,
     );
   }
-  return buf.toString("utf8");
+  return buf;
+}
+
+async function readResponseTextCapped(
+  resp: Response,
+  maxBytes = MAX_HTTP_RESPONSE_BYTES,
+): Promise<string> {
+  return (await readResponseBytesCapped(resp, maxBytes)).toString("utf8");
 }
 
 function normalizeHostname(host: string): string {
@@ -859,6 +875,59 @@ export class CampfireClient {
     return { devicesEvicted, ceksEvicted, cooldownsCleared };
   }
 
+  private async requestRaw(
+    method: string,
+    path: string,
+    options: {
+      rawBody?: Uint8Array;
+      extraHeaders?: Record<string, string>;
+      auth?: boolean;
+      retryOn429?: boolean;
+      maxRetries?: number;
+      maxResponseBytes?: number;
+    } = {},
+  ): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (options.auth !== false && this.accessToken) {
+      headers.authorization = `Bearer ${this.accessToken}`;
+    }
+    if (options.extraHeaders) {
+      for (const [k, v] of Object.entries(options.extraHeaders)) {
+        if (k.toLowerCase() === "authorization" && options.auth === false) continue;
+        headers[k] = v;
+      }
+    }
+    const maxRetries = options.maxRetries ?? UPLOAD_MAX_RETRIES;
+    let attempt = 0;
+    while (true) {
+      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: options.rawBody as unknown as BodyInit | undefined,
+      });
+      if (options.retryOn429 && resp.status === 429 && attempt < maxRetries) {
+        const delayMs = parseRetryAfterMs(resp.headers.get("retry-after"), attempt);
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        attempt += 1;
+        continue;
+      }
+      if (!resp.ok) {
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
+        const err = new CampfireClientError(
+          `HTTP ${resp.status} for ${method} ${path}`,
+        ) as CampfireClientError & { status?: number };
+        err.status = resp.status;
+        throw err;
+      }
+      return resp;
+    }
+  }
+
   private async request<T>(
     method: string,
     path: string,
@@ -1397,12 +1466,11 @@ export class CampfireClient {
     return this.parseDmThread(r);
   }
 
-  async getChannelKeys(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
-    const evictGen = this.cacheEvictionGen;
-    const rows = await this.request<any[]>("GET", `/api/v1/channels/${channelId}/keys`, {
-      maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES,
-    });
-    const cacheKeys = evictGen === this.cacheEvictionGen;
+  private parseAndVerifyDeviceKeys(
+    rows: any[],
+    verifyTofu: boolean,
+    cacheKeys: boolean,
+  ): DeviceKey[] {
     const keys: DeviceKey[] = [];
     this.tofu.runInBatch(() => {
       for (const r of rows) {
@@ -1425,6 +1493,22 @@ export class CampfireClient {
       }
     });
     return keys;
+  }
+
+  async getChannelKeys(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
+    const evictGen = this.cacheEvictionGen;
+    const rows = await this.request<any[]>("GET", `/api/v1/channels/${channelId}/keys`, {
+      maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+    });
+    return this.parseAndVerifyDeviceKeys(rows, verifyTofu, evictGen === this.cacheEvictionGen);
+  }
+
+  async getDmKeys(dmId: string, verifyTofu = true): Promise<DeviceKey[]> {
+    const evictGen = this.cacheEvictionGen;
+    const rows = await this.request<any[]>("GET", `/api/v1/dms/${encodeURIComponent(dmId)}/keys`, {
+      maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+    });
+    return this.parseAndVerifyDeviceKeys(rows, verifyTofu, evictGen === this.cacheEvictionGen);
   }
 
   private async fetchChannelKeysRateLimited(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
@@ -1813,6 +1897,469 @@ export class CampfireClient {
       created_at: row.created_at ? String(row.created_at) : null,
       edited_at: row.edited_at ? String(row.edited_at) : null,
     };
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 9.8: DM Calling, Attachments & P2P File Signaling
+  // ------------------------------------------------------------------
+
+  private static validateCrossOriginHostUrl(
+    hostApiBaseUrl: string,
+    hostDomain: string,
+    options: { allowLoopbackHttp?: boolean; allowlistHosts?: string[] } = {},
+  ): string {
+    const cleaned = hostApiBaseUrl.trim().replace(/\/+$/, "");
+    if (!cleaned || /[\u0000-\u0020\u007f]/.test(cleaned)) {
+      throw new CampfireClientError("Invalid host_api_base_url");
+    }
+    if (cleaned.includes("#")) {
+      throw new CampfireClientError("host_api_base_url must not contain fragments");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      throw new CampfireClientError("host_api_base_url is malformed");
+    }
+    if (parsed.username || parsed.password || parsed.host.includes("@")) {
+      throw new CampfireClientError("host_api_base_url must not contain userinfo credentials");
+    }
+    const host = normalizeHostname(parsed.hostname);
+    const expected = normalizeHostname(hostDomain);
+    if (!host || !expected || host !== expected) {
+      throw new CampfireClientError(
+        `host_api_base_url host '${host}' does not match host_domain '${expected}'`,
+      );
+    }
+    const allowSet = new Set(
+      (options.allowlistHosts ?? []).filter((h) => h && h.trim()).map((h) => normalizeHostname(h)),
+    );
+    if (parsed.protocol === "http:") {
+      const isLoopback = Boolean(options.allowLoopbackHttp && LOOPBACK_HOSTS.has(host));
+      if (!isLoopback && !allowSet.has(host)) {
+        throw new CampfireClientError(
+          `Insecure host_api_base_url scheme 'http:' for host '${host}'; https:// is required`,
+        );
+      }
+    } else if (parsed.protocol !== "https:") {
+      throw new CampfireClientError(
+        `Unsupported host_api_base_url scheme '${parsed.protocol}'; https:// is required`,
+      );
+    }
+    return cleaned;
+  }
+
+  private parseDmCallState(raw: any): DmCallState {
+    return {
+      call_id: String(raw.call_id),
+      dm_id: String(raw.dm_id),
+      initiator_id: String(raw.initiator_id),
+      initiator_handle: String(raw.initiator_handle),
+      call_type: String(raw.call_type) as DmCallType,
+      status: String(raw.status),
+      host_domain: String(raw.host_domain),
+      host_api_base_url: String(raw.host_api_base_url),
+      is_federated: Boolean(raw.is_federated ?? false),
+      is_group: Boolean(raw.is_group ?? false),
+      ring_expires_in_seconds: Number(raw.ring_expires_in_seconds ?? 0),
+      ringing_user_ids: Array.isArray(raw.ringing_user_ids)
+        ? raw.ringing_user_ids.map((u: unknown) => String(u))
+        : [],
+      accepted_user_ids: Array.isArray(raw.accepted_user_ids)
+        ? raw.accepted_user_ids.map((u: unknown) => String(u))
+        : [],
+      declined_user_ids: Array.isArray(raw.declined_user_ids)
+        ? raw.declined_user_ids.map((u: unknown) => String(u))
+        : [],
+      created_at: String(raw.created_at ?? ""),
+    };
+  }
+
+  async getDmCall(dmId: string): Promise<DmCallState | null> {
+    const raw = await this.request<any | null>(
+      "GET",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call`,
+    );
+    return raw ? this.parseDmCallState(raw) : null;
+  }
+
+  async ringDmCall(dmId: string, callType: DmCallType = "audio"): Promise<DmCallState> {
+    if (callType !== "audio" && callType !== "video") {
+      throw new Error(`callType must be 'audio' or 'video', got '${String(callType)}'`);
+    }
+    const raw = await this.request<any>("POST", `/api/v1/dms/${encodeURIComponent(dmId)}/call/ring`, {
+      body: { call_type: callType },
+    });
+    return this.parseDmCallState(raw);
+  }
+
+  async acceptDmCall(dmId: string, callId: string): Promise<DmCallAcceptResult> {
+    const raw = await this.request<any>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call/accept`,
+      { body: { call_id: callId } },
+    );
+    const fedRaw = raw.federated_join;
+    const federated_join: FederatedCallJoinInfo | null =
+      fedRaw && typeof fedRaw === "object"
+        ? {
+            host_domain: String(fedRaw.host_domain),
+            host_api_base_url: String(fedRaw.host_api_base_url),
+            passport: String(fedRaw.passport),
+            dm_id: String(fedRaw.dm_id),
+          }
+        : null;
+    return { call: this.parseDmCallState(raw.call), federated_join };
+  }
+
+  async declineDmCall(
+    dmId: string,
+    callId: string,
+    options: { reason?: string } = {},
+  ): Promise<DmCallActionResult> {
+    const body: Record<string, unknown> = { call_id: callId };
+    if (options.reason !== undefined) body.reason = options.reason;
+    const raw = await this.request<any>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call/decline`,
+      { body },
+    );
+    return {
+      call: this.parseDmCallState(raw.call),
+      ended: Boolean(raw.ended ?? false),
+      reason: raw.reason !== undefined && raw.reason !== null ? String(raw.reason) : null,
+    };
+  }
+
+  async endDmCall(
+    dmId: string,
+    options: { callId?: string } = {},
+  ): Promise<DmCallActionResult> {
+    const body: Record<string, unknown> = {};
+    if (options.callId !== undefined) body.call_id = options.callId;
+    const raw = await this.request<any>("POST", `/api/v1/dms/${encodeURIComponent(dmId)}/call/end`, {
+      body,
+    });
+    return {
+      call: this.parseDmCallState(raw.call),
+      ended: Boolean(raw.ended ?? false),
+      reason: raw.reason !== undefined && raw.reason !== null ? String(raw.reason) : null,
+    };
+  }
+
+  async joinDmCall(
+    dmId: string,
+    options: {
+      epoch?: number;
+      cek?: Uint8Array;
+      federatedJoin?: FederatedCallJoinInfo | null;
+      allowLoopbackHttp?: boolean;
+      allowlistHosts?: string[];
+      hostFetchImpl?: typeof fetch;
+    } = {},
+  ): Promise<DmCallJoinResult> {
+    let data: any;
+    let targetDmId: string;
+    let isFederated = false;
+    let hostDomain: string | null = null;
+
+    if (options.federatedJoin) {
+      const fj = options.federatedJoin;
+      if (fj.dm_id.trim().toLowerCase() !== dmId.trim().toLowerCase()) {
+        throw new CampfireClientError("federatedJoin.dm_id does not match requested dmId");
+      }
+      const hostBase = CampfireClient.validateCrossOriginHostUrl(
+        fj.host_api_base_url,
+        fj.host_domain,
+        {
+          allowLoopbackHttp: options.allowLoopbackHttp,
+          allowlistHosts: options.allowlistHosts,
+        },
+      );
+      // Strict cross-origin isolation: fresh client with zero home credentials.
+      const hostClient = new CampfireClient(hostBase, {
+        tofuStore: this.tofu,
+        fetchImpl: options.hostFetchImpl,
+      });
+      await hostClient.exchangeGuestPassport(fj.passport, { applyToken: true });
+      data = await hostClient.request<any>(
+        "POST",
+        `/api/v1/channels/${encodeURIComponent(fj.dm_id)}/join`,
+      );
+      targetDmId = fj.dm_id;
+      isFederated = true;
+      hostDomain = fj.host_domain.trim().toLowerCase();
+    } else {
+      data = await this.request<any>("POST", `/api/v1/channels/${encodeURIComponent(dmId)}/join`);
+      targetDmId = dmId;
+    }
+
+    const currentEpoch = Number(data.current_key_epoch);
+    const mekEpoch = options.epoch ?? currentEpoch;
+    validatePositiveInt("epoch", mekEpoch);
+    const resolvedCek = options.cek ?? this.getChannelCek(targetDmId, mekEpoch);
+    const mek = resolvedCek ? crypto.deriveMek(resolvedCek, targetDmId, mekEpoch) : null;
+
+    return {
+      livekit_url: String(data.livekit_url),
+      token: String(data.token),
+      room_name: String(data.room_name),
+      expires_in_seconds: Number(data.expires_in_seconds),
+      reservation_expires_in_seconds: Number(data.reservation_expires_in_seconds ?? 0),
+      current_key_epoch: currentEpoch,
+      mek,
+      is_federated: isFederated,
+      host_domain: hostDomain,
+      room_snapshot:
+        data.room_snapshot && typeof data.room_snapshot === "object"
+          ? (data.room_snapshot as Record<string, unknown>)
+          : {},
+    };
+  }
+
+  async startStream(
+    channelId: string,
+    options: {
+      streamType?: string;
+      preset?: string;
+      hasAudio?: boolean;
+      surfaceId?: string;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {
+      stream_type: options.streamType ?? "screen",
+      preset: options.preset ?? "720p30",
+      has_audio: options.hasAudio ?? false,
+    };
+    if (options.surfaceId !== undefined) body.surface_id = options.surfaceId;
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/streams/start`,
+      { body },
+    );
+  }
+
+  async stopStream(channelId: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/streams/stop`,
+    );
+  }
+
+  async uploadAttachment(
+    channelId: string,
+    encryptedBlob: Uint8Array,
+    options: { attachmentId?: string } = {},
+  ): Promise<Record<string, unknown>> {
+    const extraHeaders: Record<string, string> = {
+      "content-type": "application/octet-stream",
+    };
+    if (options.attachmentId && options.attachmentId.trim()) {
+      extraHeaders["x-attachment-id"] = options.attachmentId.trim();
+    }
+    const resp = await this.requestRaw(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/attachments`,
+      { rawBody: encryptedBlob, extraHeaders, retryOn429: true },
+    );
+    const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  async uploadAttachmentPreview(
+    attachmentId: string,
+    encryptedPreview: Uint8Array,
+  ): Promise<Record<string, unknown>> {
+    const resp = await this.requestRaw(
+      "POST",
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`,
+      {
+        rawBody: encryptedPreview,
+        extraHeaders: { "content-type": "application/octet-stream" },
+        retryOn429: true,
+      },
+    );
+    const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  async downloadAttachment(
+    attachmentId: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<Buffer> {
+    const resp = await this.requestRaw(
+      "GET",
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}`,
+    );
+    return readResponseBytesCapped(resp, options.maxBytes ?? MAX_ATTACHMENT_DOWNLOAD_BYTES);
+  }
+
+  async downloadAttachmentPreview(
+    attachmentId: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<Buffer> {
+    const resp = await this.requestRaw(
+      "GET",
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`,
+    );
+    return readResponseBytesCapped(resp, options.maxBytes ?? MAX_ATTACHMENT_PREVIEW_BYTES);
+  }
+
+  async getIceServers(): Promise<IceServerConfig[]> {
+    const raw = await this.request<{ ice_servers?: any[] }>("GET", "/api/v1/p2p/ice-servers");
+    return (raw.ice_servers ?? []).map((item) => ({
+      urls: Array.isArray(item.urls) ? item.urls.map((u: unknown) => String(u)) : [],
+      username: item.username !== undefined && item.username !== null ? String(item.username) : null,
+      credential:
+        item.credential !== undefined && item.credential !== null ? String(item.credential) : null,
+    }));
+  }
+
+  async sendP2pSignal(params: {
+    dmId: string;
+    transferId: string;
+    targetUserId: string;
+    signalType: string;
+    epoch: number;
+    senderDeviceId: string;
+    nonce: string;
+    ciphertext: string;
+    senderSig: string;
+    targetDeviceId?: string | null;
+  }): Promise<Record<string, unknown>> {
+    if (!crypto.P2P_VALID_SIGNAL_TYPES.has(params.signalType)) {
+      throw new Error(`Invalid P2P signalType: '${params.signalType}'`);
+    }
+    validatePositiveInt("epoch", params.epoch);
+    const body: Record<string, unknown> = {
+      transfer_id: params.transferId,
+      target_user_id: params.targetUserId,
+      signal_type: params.signalType,
+      epoch: params.epoch,
+      sender_device_id: params.senderDeviceId,
+      nonce: params.nonce,
+      ciphertext: params.ciphertext,
+      sender_sig: params.senderSig,
+    };
+    if (params.targetDeviceId !== undefined && params.targetDeviceId !== null) {
+      body.target_device_id = params.targetDeviceId;
+    }
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(params.dmId)}/p2p-signal`,
+      { body },
+    );
+  }
+
+  async sendP2pSignalEncrypted(params: {
+    dmId: string;
+    transferId: string;
+    targetUserId: string;
+    signalType: string;
+    epoch: number;
+    payload: Uint8Array | Record<string, unknown>;
+    targetDeviceId?: string | null;
+    cek?: Uint8Array;
+    senderDeviceId?: string;
+    senderUserId?: string;
+    senderIkSigPriv?: Uint8Array;
+    nonce?: Uint8Array;
+  }): Promise<Record<string, unknown>> {
+    if (!crypto.P2P_VALID_SIGNAL_TYPES.has(params.signalType)) {
+      throw new Error(`Invalid P2P signalType: '${params.signalType}'`);
+    }
+    validatePositiveInt("epoch", params.epoch);
+    const cek = params.cek ?? this.getChannelCek(params.dmId, params.epoch);
+    if (!cek) {
+      throw new MissingChannelKeyError(`No CEK cached for DM ${params.dmId} epoch ${params.epoch}`);
+    }
+    const senderUserId = params.senderUserId ?? this.userId;
+    if (!senderUserId) {
+      throw new CampfireClientError("senderUserId or client.userId is required");
+    }
+    const senderPriv = params.senderIkSigPriv ?? this.sigKeypair?.privateKey;
+    if (!senderPriv) {
+      throw new CampfireClientError("senderIkSigPriv or client.sigKeypair is required");
+    }
+    const rawPt =
+      params.payload instanceof Uint8Array
+        ? params.payload
+        : Buffer.from(JSON.stringify(params.payload), "utf8");
+    const enc = crypto.encryptP2pSignal({
+      cek,
+      dmId: params.dmId,
+      transferId: params.transferId,
+      senderUserId,
+      epoch: params.epoch,
+      plaintext: rawPt,
+      senderIkSigPriv: senderPriv,
+      nonce: params.nonce,
+    });
+    return this.sendP2pSignal({
+      dmId: params.dmId,
+      transferId: params.transferId,
+      targetUserId: params.targetUserId,
+      targetDeviceId: params.targetDeviceId,
+      signalType: params.signalType,
+      epoch: params.epoch,
+      senderDeviceId: params.senderDeviceId ?? this.deviceId,
+      nonce: crypto.b64Encode(enc.nonce),
+      ciphertext: crypto.b64Encode(enc.ciphertext),
+      senderSig: crypto.b64Encode(enc.senderSig),
+    });
+  }
+
+  async decryptP2pSignalEvent(
+    eventPayload: Record<string, any>,
+    options: {
+      cek?: Uint8Array;
+      senderIkSigPub?: Uint8Array;
+      verifyTofu?: boolean;
+    } = {},
+  ): Promise<Buffer> {
+    const dmId = String(eventPayload.dm_id);
+    const transferId = String(eventPayload.transfer_id);
+    const senderUserId = String(eventPayload.sender_user_id);
+    const senderDeviceId = String(eventPayload.sender_device_id);
+    const signalType = String(eventPayload.signal_type ?? "");
+    const epoch = validatePositiveInt("epoch", Number(eventPayload.epoch));
+    if (!crypto.P2P_VALID_SIGNAL_TYPES.has(signalType)) {
+      throw new crypto.DecryptionError(`Invalid P2P signal_type: '${signalType}'`);
+    }
+
+    let senderPub = options.senderIkSigPub;
+    if (!senderPub) {
+      let dk = this.getCachedDeviceKey(senderDeviceId);
+      if (!dk) {
+        const keys = await this.getDmKeys(dmId, options.verifyTofu ?? true);
+        dk = keys.find((k) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
+      }
+      if (!dk) {
+        throw new crypto.DecryptionError(
+          `Unknown sender device ${senderDeviceId} for P2P signal`,
+        );
+      }
+      senderPub = dk.ik_sig_pub;
+    }
+
+    const nonce = crypto.b64Decode(String(eventPayload.nonce));
+    const ciphertext = crypto.b64Decode(String(eventPayload.ciphertext));
+    const senderSig = crypto.b64Decode(String(eventPayload.sender_sig));
+    const cek = options.cek ?? this.getChannelCek(dmId, epoch);
+    if (!cek) {
+      throw new MissingChannelKeyError(`No CEK cached for DM ${dmId} epoch ${epoch}`);
+    }
+    return crypto.decryptP2pSignal({
+      cek,
+      dmId,
+      transferId,
+      senderUserId,
+      epoch,
+      nonce,
+      ciphertext,
+      senderSig,
+      senderIkSigPub: senderPub,
+    });
   }
 
   /** Connect to `WSS /api/v1/ws` using strict first-frame auth (never query-string). */

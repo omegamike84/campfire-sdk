@@ -1052,3 +1052,235 @@ class NexusDirectoryResponse:
     edges: tuple[NexusEdge, ...]
     total: int
     generated_at: str
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.8: DM Calling, Federated DM Attachments & P2P File Transfer Models
+# ---------------------------------------------------------------------------
+
+DmCallType = Literal["audio", "video"]
+DmCallStatus = Literal["ringing", "active", "ended"]
+P2pSignalType = Literal[
+    "offer",
+    "accept",
+    "decline",
+    "cancel",
+    "sdp_offer",
+    "sdp_answer",
+    "ice_candidate",
+]
+_HEX_SHA384_LOWER_RE = re.compile(r"^[0-9a-f]{96}$")
+
+
+@dataclass(frozen=True, slots=True)
+class AttachmentSummary:
+    """Opaque encrypted attachment summary hydrated on messages (zero filename/MIME)."""
+
+    attachment_id: str
+    ciphertext_byte_size: int
+    has_preview: bool
+    origin_domain: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AttachmentSummary:
+        return cls(
+            attachment_id=str(data["attachment_id"]),
+            ciphertext_byte_size=int(data["ciphertext_byte_size"]),
+            has_preview=bool(data.get("has_preview", False)),
+            origin_domain=(
+                str(data["origin_domain"]) if data.get("origin_domain") is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallState:
+    """Public state for an active or ringing 1:1, Group, or Federated DM call."""
+
+    call_id: str
+    dm_id: str
+    initiator_id: str
+    initiator_handle: str
+    call_type: DmCallType
+    status: str
+    host_domain: str
+    host_api_base_url: str
+    is_federated: bool
+    is_group: bool
+    ring_expires_in_seconds: float
+    ringing_user_ids: tuple[str, ...] = ()
+    accepted_user_ids: tuple[str, ...] = ()
+    declined_user_ids: tuple[str, ...] = ()
+    created_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DmCallState:
+        return cls(
+            call_id=str(data["call_id"]),
+            dm_id=str(data["dm_id"]),
+            initiator_id=str(data["initiator_id"]),
+            initiator_handle=str(data["initiator_handle"]),
+            call_type=str(data["call_type"]),  # type: ignore[arg-type]
+            status=str(data["status"]),
+            host_domain=str(data["host_domain"]),
+            host_api_base_url=str(data["host_api_base_url"]),
+            is_federated=bool(data.get("is_federated", False)),
+            is_group=bool(data.get("is_group", False)),
+            ring_expires_in_seconds=float(data.get("ring_expires_in_seconds", 0.0)),
+            ringing_user_ids=tuple(str(u) for u in data.get("ringing_user_ids", ())),
+            accepted_user_ids=tuple(str(u) for u in data.get("accepted_user_ids", ())),
+            declined_user_ids=tuple(str(u) for u in data.get("declined_user_ids", ())),
+            created_at=str(data.get("created_at", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FederatedCallJoinInfo:
+    """Remote host join parameters + scoped ``cfp1.`` Guest Passport for federated DM calls."""
+
+    host_domain: str
+    host_api_base_url: str
+    passport: str
+    dm_id: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FederatedCallJoinInfo:
+        return cls(
+            host_domain=str(data["host_domain"]),
+            host_api_base_url=str(data["host_api_base_url"]),
+            passport=str(data["passport"]),
+            dm_id=str(data["dm_id"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallAcceptResult:
+    call: DmCallState
+    federated_join: FederatedCallJoinInfo | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallActionResult:
+    call: DmCallState
+    ended: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallJoinResult:
+    livekit_url: str
+    token: str
+    room_name: str
+    expires_in_seconds: int
+    reservation_expires_in_seconds: int
+    current_key_epoch: int
+    mek: bytes | None = None
+    is_federated: bool = False
+    host_domain: str | None = None
+    room_snapshot: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class IceServerConfig:
+    """STUN/TURN ICE server entry returned by ``GET /api/v1/p2p/ice-servers``."""
+
+    urls: tuple[str, ...]
+    username: str | None = None
+    credential: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> IceServerConfig:
+        return cls(
+            urls=tuple(str(u) for u in data.get("urls", ())),
+            username=str(data["username"]) if data.get("username") is not None else None,
+            credential=str(data["credential"]) if data.get("credential") is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class P2pSignalEnvelope:
+    """Ephemeral Hybrid PQ-signed ``campfire-p2p-file-v1`` signaling envelope."""
+
+    dm_id: str
+    transfer_id: str
+    sender_user_id: str
+    sender_device_id: str
+    target_user_id: str
+    signal_type: P2pSignalType
+    epoch: int
+    nonce: str
+    ciphertext: str
+    sender_sig: str
+    target_device_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> P2pSignalEnvelope:
+        return cls(
+            dm_id=str(data["dm_id"]),
+            transfer_id=str(data["transfer_id"]),
+            sender_user_id=str(data["sender_user_id"]),
+            sender_device_id=str(data["sender_device_id"]),
+            target_user_id=str(data["target_user_id"]),
+            signal_type=str(data["signal_type"]),  # type: ignore[arg-type]
+            epoch=int(data["epoch"]),
+            nonce=str(data["nonce"]),
+            ciphertext=str(data["ciphertext"]),
+            sender_sig=str(data["sender_sig"]),
+            target_device_id=(
+                str(data["target_device_id"])
+                if data.get("target_device_id") is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class P2pFileOffer:
+    """E2EE file transfer offer payload carried inside a ``campfire-p2p-file-v1`` signal."""
+
+    transfer_id: str
+    filename: str
+    size_bytes: int
+    sha384: str
+    file_key_b64: str
+    mime: str = "application/octet-stream"
+    chunk_size: int = 65536
+
+    def __post_init__(self) -> None:
+        if not self.transfer_id or "|" in self.transfer_id:
+            raise ValueError("P2pFileOffer.transfer_id must be non-empty and contain no '|'")
+        if _is_strict_int(self.size_bytes) is False or self.size_bytes < 0:
+            raise ValueError(
+                f"P2pFileOffer.size_bytes must be an int >= 0, got {self.size_bytes!r}"
+            )
+        if _is_strict_int(self.chunk_size) is False or self.chunk_size < 1:
+            raise ValueError(
+                f"P2pFileOffer.chunk_size must be an int >= 1, got {self.chunk_size!r}"
+            )
+        if not _HEX_SHA384_LOWER_RE.fullmatch(self.sha384):
+            raise ValueError("P2pFileOffer.sha384 must be 96 lowercase hex chars")
+        if not self.file_key_b64:
+            raise ValueError("P2pFileOffer.file_key_b64 must be non-empty")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "transfer_id": self.transfer_id,
+            "filename": self.filename,
+            "size_bytes": self.size_bytes,
+            "sha384": self.sha384,
+            "file_key_b64": self.file_key_b64,
+            "mime": self.mime,
+            "chunk_size": self.chunk_size,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> P2pFileOffer:
+        return cls(
+            transfer_id=str(data["transfer_id"]),
+            filename=str(data.get("filename", "file.bin")),
+            size_bytes=int(data["size_bytes"]),
+            sha384=str(data["sha384"]),
+            file_key_b64=str(data["file_key_b64"]),
+            mime=str(data.get("mime", "application/octet-stream")),
+            chunk_size=int(data.get("chunk_size", 65536)),
+        )
