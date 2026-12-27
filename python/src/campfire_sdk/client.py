@@ -24,6 +24,7 @@ import websockets
 
 from campfire_sdk import crypto
 from campfire_sdk.models import (
+    TABLE_SEAT_ACTION_RE,
     VALID_ACTIVITY_VISIBILITIES,
     VALID_BARD_SOURCE_KINDS,
     VALID_BARD_TRANSPORT_ACTIONS,
@@ -89,6 +90,9 @@ from campfire_sdk.models import (
     ReadState,
     ServerCard,
     ServerInfo,
+    TablePrivateSlice,
+    TableSession,
+    TableStateEnvelope,
     ToyEvent,
     TraceKind,
     UndecryptableMessageEntry,
@@ -98,6 +102,10 @@ from campfire_sdk.models import (
     VerifiedServerCard,
     WellKnownServerInfo,
     _validate_activity_app_id,
+    _validate_table_id,
+    _validate_table_max_seats,
+    _validate_table_seat_index,
+    _validate_table_sha384,
     build_embed_envelope,
     build_text_envelope,
     build_toy_event_envelope,
@@ -4305,6 +4313,7 @@ class CampfireClient:
         raw_cowatch = data.get("cowatch") if isinstance(data, Mapping) else None
         return CoWatchState.from_dict(raw_cowatch if isinstance(raw_cowatch, Mapping) else data)
 
+
     async def cowatch_handoff(
         self,
         channel_id: str,
@@ -4331,3 +4340,222 @@ class CampfireClient:
         data = resp.json() if resp.content else {}
         raw_cowatch = data.get("cowatch") if isinstance(data, Mapping) else None
         return CoWatchState.from_dict(raw_cowatch if isinstance(raw_cowatch, Mapping) else data)
+
+    # ------------------------------------------------------------------
+    # Phase 13: Tabletop OS (.cfcart) Sessions, Envelopes & Private Slices
+    # ------------------------------------------------------------------
+
+    async def list_tables(self, channel_id: str) -> list[TableSession]:
+        """List tabletop cartridge sessions for a channel."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        resp = await self._request(
+            "GET",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/tables",
+        )
+        data = resp.json() if resp.content else []
+        rows = data.get("tables", []) if isinstance(data, Mapping) else data
+        return [
+            TableSession.from_dict(row, channel_id=norm_cid)
+            for row in rows
+            if isinstance(row, Mapping)
+        ]
+
+    async def open_table(
+        self,
+        channel_id: str,
+        table_id: str,
+        cartridge_id: str,
+        cartridge_sha384: str,
+        max_seats: int = 4,
+    ) -> TableSession:
+        """Open a tabletop cartridge session at ``table_id`` (preserving exact case)."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_tid = _validate_table_id(table_id, "table_id")
+        clean_cart = _validate_table_id(cartridge_id, "cartridge_id")
+        clean_sha = _validate_table_sha384(cartridge_sha384, "cartridge_sha384")
+        _validate_table_max_seats(max_seats)
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/tables/{quote(clean_tid, safe='')}/open",
+            json_body={
+                "cartridge_id": clean_cart,
+                "cartridge_sha384": clean_sha,
+                "max_seats": max_seats,
+            },
+        )
+        data = resp.json() if resp.content else {}
+        raw_session = data.get("session") if isinstance(data, Mapping) else None
+        return TableSession.from_dict(
+            raw_session if isinstance(raw_session, Mapping) else data,
+            channel_id=norm_cid,
+        )
+
+    async def seat_table(
+        self,
+        channel_id: str,
+        table_id: str,
+        action: str,
+        seat_index: int | None = None,
+    ) -> TableSession:
+        """Take or leave a seat at a tabletop session."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_tid = _validate_table_id(table_id, "table_id")
+        clean_action = action.strip() if isinstance(action, str) else ""
+        if not TABLE_SEAT_ACTION_RE.fullmatch(clean_action):
+            raise ValueError(f"Invalid table seat action {action!r}")
+        body: dict[str, Any] = {"action": clean_action}
+        if seat_index is not None:
+            body["seat_index"] = _validate_table_seat_index(seat_index)
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/tables/{quote(clean_tid, safe='')}/seat",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        raw_session = data.get("session") if isinstance(data, Mapping) else None
+        return TableSession.from_dict(
+            raw_session if isinstance(raw_session, Mapping) else data,
+            channel_id=norm_cid,
+        )
+
+    async def close_table(self, channel_id: str, table_id: str) -> dict[str, Any]:
+        """Close an active tabletop cartridge session."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_tid = _validate_table_id(table_id, "table_id")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/tables/{quote(clean_tid, safe='')}/close",
+        )
+        return (
+            dict(resp.json())
+            if resp.content
+            else {"channel_id": norm_cid, "table_id": clean_tid, "status": "closed"}
+        )
+
+    async def post_table_envelope(
+        self,
+        channel_id: str,
+        table_id: str,
+        *,
+        cartridge_id: str,
+        table_epoch: int,
+        seq: int,
+        sender_device_id: str,
+        nonce_b64: str,
+        ciphertext_b64: str,
+        sender_sig_b64: str,
+    ) -> TableStateEnvelope:
+        """Upload a PQ-signed, AES-256-GCM encrypted tabletop state delta envelope."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_tid = _validate_table_id(table_id, "table_id")
+        clean_cart = _validate_table_id(cartridge_id, "cartridge_id")
+        if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+            raise ValueError(f"table_epoch must be an integer >= 1, got {table_epoch!r}")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+            raise ValueError(f"seq must be an integer >= 0, got {seq!r}")
+        path = (
+            f"/api/v1/channels/{quote(norm_cid, safe='')}"
+            f"/tables/{quote(clean_tid, safe='')}/envelope"
+        )
+        resp = await self._request(
+            "POST",
+            path,
+            json_body={
+                "cartridge_id": clean_cart,
+                "table_epoch": table_epoch,
+                "seq": seq,
+                "sender_device_id": sender_device_id.strip().lower(),
+                "nonce_b64": nonce_b64,
+                "ciphertext_b64": ciphertext_b64,
+                "sender_sig_b64": sender_sig_b64,
+            },
+        )
+        data = resp.json() if resp.content else {}
+        raw_env = data.get("envelope") if isinstance(data, Mapping) else None
+        return TableStateEnvelope.from_dict(
+            raw_env if isinstance(raw_env, Mapping) else data,
+            channel_id=norm_cid,
+        )
+
+    async def post_table_slices(
+        self,
+        channel_id: str,
+        table_id: str,
+        *,
+        table_epoch: int,
+        sender_device_id: str,
+        slices: Sequence[TablePrivateSlice | Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Upload per-seat ML-KEM-768 wrapped private state slices."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_tid = _validate_table_id(table_id, "table_id")
+        if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+            raise ValueError(f"table_epoch must be an integer >= 1, got {table_epoch!r}")
+        encoded_slices: list[dict[str, Any]] = []
+        for item in slices:
+            if isinstance(item, TablePrivateSlice):
+                encoded_slices.append(item.to_dict())
+            elif isinstance(item, Mapping):
+                encoded_slices.append(dict(item))
+            else:
+                raise TypeError("Each slice must be a TablePrivateSlice or Mapping")
+        path = (
+            f"/api/v1/channels/{quote(norm_cid, safe='')}"
+            f"/tables/{quote(clean_tid, safe='')}/slices"
+        )
+        resp = await self._request(
+            "POST",
+            path,
+            json_body={
+                "table_epoch": table_epoch,
+                "sender_device_id": sender_device_id.strip().lower(),
+                "slices": encoded_slices,
+            },
+        )
+        return dict(resp.json()) if resp.content else {"accepted": len(encoded_slices)}
+
+    async def get_table_slices(
+        self,
+        channel_id: str,
+        table_id: str,
+        epoch: int,
+        device_id: str,
+    ) -> list[TablePrivateSlice]:
+        """Fetch per-seat private tabletop slices addressed to ``device_id`` for ``epoch``."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_tid = _validate_table_id(table_id, "table_id")
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+            raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
+        norm_did = device_id.strip().lower()
+        if not norm_did:
+            raise ValueError("device_id must be non-empty")
+        path = (
+            f"/api/v1/channels/{quote(norm_cid, safe='')}"
+            f"/tables/{quote(clean_tid, safe='')}/slices"
+        )
+        resp = await self._request(
+            "GET",
+            path,
+            params={"epoch": epoch, "device_id": norm_did},
+        )
+        data = resp.json() if resp.content else []
+        rows = data.get("slices", []) if isinstance(data, Mapping) else data
+        return [
+            TablePrivateSlice.from_dict(row, channel_id=norm_cid)
+            for row in rows
+            if isinstance(row, Mapping)
+        ]

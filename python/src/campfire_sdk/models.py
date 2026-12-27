@@ -2527,3 +2527,326 @@ def parse_media_activity_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | 
         "activity": activity,
         "visibility": visibility,
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 13: Tabletop OS (.cfcart) Session, State Envelope & Private Slice Models
+# ---------------------------------------------------------------------------
+
+TabletopWsEventType = Literal[
+    "table_session_updated",
+    "table_state_updated",
+    "table_private_slice",
+]
+TABLETOP_WS_EVENTS: frozenset[str] = frozenset(
+    {
+        "table_session_updated",
+        "table_state_updated",
+        "table_private_slice",
+    }
+)
+TABLE_SEAT_ACTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+VALID_TABLE_SEAT_ACTIONS: frozenset[str] = frozenset({"sit", "leave"})
+_TABLE_MODEL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _validate_table_id(value: str, field_name: str = "table_id") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if "|" in value or _TABLE_MODEL_CONTROL_RE.search(value):
+        raise ValueError(f"{field_name} must not contain '|' or control characters")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must be non-empty")
+    return cleaned
+
+
+def _validate_table_seat_index(seat_index: int) -> int:
+    if not _is_strict_int(seat_index) or not (0 <= seat_index <= 7):
+        raise ValueError(f"seat_index must be an integer in [0, 7], got {seat_index!r}")
+    return seat_index
+
+
+def _validate_table_max_seats(max_seats: int) -> int:
+    if not _is_strict_int(max_seats) or not (1 <= max_seats <= 8):
+        raise ValueError(f"max_seats must be an integer in [1, 8], got {max_seats!r}")
+    return max_seats
+
+
+def _validate_table_sha384(value: str, field_name: str = "cartridge_sha384") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a 96-char hex SHA-384 string")
+    cleaned = value.strip().lower()
+    if not _HEX_SHA384_LOWER_RE.fullmatch(cleaned):
+        raise ValueError(f"{field_name} must be exactly 96 hex characters")
+    return cleaned
+
+
+@dataclass(frozen=True, slots=True)
+class TableSeat:
+    """Occupant bound to a seat index (0..7) at a tabletop session."""
+
+    seat_index: int
+    user_id: str
+    device_id: str | None = None
+    joined_at: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_table_seat_index(self.seat_index)
+        if not isinstance(self.user_id, str) or not self.user_id.strip():
+            raise ValueError("TableSeat.user_id must be a non-empty string")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seat_index": self.seat_index,
+            "user_id": self.user_id,
+            "device_id": self.device_id,
+            "joined_at": self.joined_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TableSeat:
+        raw_device = data.get("device_id")
+        raw_joined = data.get("joined_at")
+        return cls(
+            seat_index=int(data["seat_index"]),
+            user_id=str(data["user_id"]),
+            device_id=str(raw_device) if raw_device is not None else None,
+            joined_at=str(raw_joined) if raw_joined is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TableSession:
+    """Active or closed tabletop cartridge session bound to a channel ``Table_<id>``."""
+
+    channel_id: str
+    table_id: str
+    cartridge_id: str
+    cartridge_sha384: str
+    table_epoch: int = 1
+    seq: int = 0
+    max_seats: int = 4
+    status: str = "open"
+    host_user_id: str | None = None
+    seats: tuple[TableSeat, ...] = ()
+    created_at: str | None = None
+    updated_at: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "table_id", _validate_table_id(self.table_id, "table_id"))
+        object.__setattr__(
+            self,
+            "cartridge_id",
+            _validate_table_id(self.cartridge_id, "cartridge_id"),
+        )
+        object.__setattr__(
+            self,
+            "cartridge_sha384",
+            _validate_table_sha384(self.cartridge_sha384, "cartridge_sha384"),
+        )
+        _validate_table_max_seats(self.max_seats)
+        if not _is_strict_int(self.table_epoch) or self.table_epoch < 1:
+            raise ValueError(f"table_epoch must be an integer >= 1, got {self.table_epoch!r}")
+        if not _is_strict_int(self.seq) or self.seq < 0:
+            raise ValueError(f"seq must be an integer >= 0, got {self.seq!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channel_id": self.channel_id,
+            "table_id": self.table_id,
+            "cartridge_id": self.cartridge_id,
+            "cartridge_sha384": self.cartridge_sha384,
+            "table_epoch": self.table_epoch,
+            "seq": self.seq,
+            "max_seats": self.max_seats,
+            "status": self.status,
+            "host_user_id": self.host_user_id,
+            "seats": [s.to_dict() for s in self.seats],
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, channel_id: str = "") -> TableSession:
+        raw_seats = data.get("seats") or ()
+        raw_host = data.get("host_user_id")
+        raw_created = data.get("created_at")
+        raw_updated = data.get("updated_at")
+        raw_epoch = data.get("table_epoch")
+        raw_seq = data.get("seq")
+        raw_max_seats = data.get("max_seats")
+        return cls(
+            channel_id=str(data.get("channel_id") or channel_id),
+            table_id=str(data["table_id"]),
+            cartridge_id=str(data["cartridge_id"]),
+            cartridge_sha384=str(data["cartridge_sha384"]),
+            table_epoch=int(raw_epoch) if raw_epoch is not None else 1,
+            seq=int(raw_seq) if raw_seq is not None else 0,
+            max_seats=int(raw_max_seats) if raw_max_seats is not None else 4,
+            status=str(data.get("status", "open")),
+            host_user_id=str(raw_host) if raw_host is not None else None,
+            seats=tuple(
+                TableSeat.from_dict(s) for s in raw_seats if isinstance(s, Mapping)
+            ),
+            created_at=str(raw_created) if raw_created is not None else None,
+            updated_at=str(raw_updated) if raw_updated is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TableStateEnvelope:
+    """PQ-signed, AES-256-GCM encrypted tabletop state delta envelope."""
+
+    channel_id: str
+    table_id: str
+    cartridge_id: str
+    table_epoch: int
+    seq: int
+    sender_device_id: str
+    nonce_b64: str
+    ciphertext_b64: str
+    sender_sig_b64: str
+    envelope_id: str | None = None
+    sender_user_id: str | None = None
+    created_at: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "table_id", _validate_table_id(self.table_id, "table_id"))
+        object.__setattr__(
+            self,
+            "cartridge_id",
+            _validate_table_id(self.cartridge_id, "cartridge_id"),
+        )
+        if not _is_strict_int(self.table_epoch) or self.table_epoch < 1:
+            raise ValueError(f"table_epoch must be an integer >= 1, got {self.table_epoch!r}")
+        if not _is_strict_int(self.seq) or self.seq < 0:
+            raise ValueError(f"seq must be an integer >= 0, got {self.seq!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channel_id": self.channel_id,
+            "table_id": self.table_id,
+            "cartridge_id": self.cartridge_id,
+            "table_epoch": self.table_epoch,
+            "seq": self.seq,
+            "sender_device_id": self.sender_device_id,
+            "nonce_b64": self.nonce_b64,
+            "ciphertext_b64": self.ciphertext_b64,
+            "sender_sig_b64": self.sender_sig_b64,
+            "envelope_id": self.envelope_id,
+            "sender_user_id": self.sender_user_id,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, channel_id: str = "") -> TableStateEnvelope:
+        raw_env_id = data.get("envelope_id", data.get("id"))
+        raw_sender_user = data.get("sender_user_id")
+        raw_created = data.get("created_at")
+        return cls(
+            channel_id=str(data.get("channel_id") or channel_id),
+            table_id=str(data["table_id"]),
+            cartridge_id=str(data["cartridge_id"]),
+            table_epoch=int(data["table_epoch"]),
+            seq=int(data["seq"]),
+            sender_device_id=str(data["sender_device_id"]),
+            nonce_b64=str(data["nonce_b64"]),
+            ciphertext_b64=str(data["ciphertext_b64"]),
+            sender_sig_b64=str(data["sender_sig_b64"]),
+            envelope_id=str(raw_env_id) if raw_env_id is not None else None,
+            sender_user_id=str(raw_sender_user) if raw_sender_user is not None else None,
+            created_at=str(raw_created) if raw_created is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TablePrivateSlice:
+    """Per-seat ML-KEM-768 wrapped, PQ-signed private tabletop state slice."""
+
+    channel_id: str
+    table_id: str
+    table_epoch: int
+    seat_index: int
+    sender_device_id: str
+    recipient_device_id: str
+    kem_ct_b64: str
+    nonce_b64: str
+    ciphertext_b64: str
+    sender_sig_b64: str
+    slice_id: str | None = None
+    created_at: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "table_id", _validate_table_id(self.table_id, "table_id"))
+        if not _is_strict_int(self.table_epoch) or self.table_epoch < 1:
+            raise ValueError(f"table_epoch must be an integer >= 1, got {self.table_epoch!r}")
+        _validate_table_seat_index(self.seat_index)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channel_id": self.channel_id,
+            "table_id": self.table_id,
+            "table_epoch": self.table_epoch,
+            "seat_index": self.seat_index,
+            "sender_device_id": self.sender_device_id,
+            "recipient_device_id": self.recipient_device_id,
+            "kem_ct_b64": self.kem_ct_b64,
+            "nonce_b64": self.nonce_b64,
+            "ciphertext_b64": self.ciphertext_b64,
+            "sender_sig_b64": self.sender_sig_b64,
+            "slice_id": self.slice_id,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, channel_id: str = "") -> TablePrivateSlice:
+        raw_slice_id = data.get("slice_id", data.get("id"))
+        raw_created = data.get("created_at")
+        return cls(
+            channel_id=str(data.get("channel_id") or channel_id),
+            table_id=str(data["table_id"]),
+            table_epoch=int(data["table_epoch"]),
+            seat_index=int(data["seat_index"]),
+            sender_device_id=str(data["sender_device_id"]),
+            recipient_device_id=str(data["recipient_device_id"]),
+            kem_ct_b64=str(data["kem_ct_b64"]),
+            nonce_b64=str(data["nonce_b64"]),
+            ciphertext_b64=str(data["ciphertext_b64"]),
+            sender_sig_b64=str(data["sender_sig_b64"]),
+            slice_id=str(raw_slice_id) if raw_slice_id is not None else None,
+            created_at=str(raw_created) if raw_created is not None else None,
+        )
+
+
+def parse_tabletop_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Parse Phase 13 tabletop WebSocket frames, or return ``None``."""
+    event_type = frame.get("type")
+    if not isinstance(event_type, str) or event_type not in TABLETOP_WS_EVENTS:
+        return None
+    raw_payload = frame.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else frame
+    channel_id = str(payload.get("channel_id") or frame.get("channel_id") or "")
+    if event_type == "table_session_updated":
+        raw_session = payload.get("session")
+        session_data = raw_session if isinstance(raw_session, Mapping) else payload
+        return {
+            "type": "table_session_updated",
+            "channel_id": channel_id,
+            "session": TableSession.from_dict(session_data, channel_id=channel_id),
+        }
+    if event_type == "table_state_updated":
+        raw_env = payload.get("envelope")
+        env_data = raw_env if isinstance(raw_env, Mapping) else payload
+        return {
+            "type": "table_state_updated",
+            "channel_id": channel_id,
+            "envelope": TableStateEnvelope.from_dict(env_data, channel_id=channel_id),
+        }
+    raw_slice = payload.get("slice")
+    slice_data = raw_slice if isinstance(raw_slice, Mapping) else payload
+    return {
+        "type": "table_private_slice",
+        "channel_id": channel_id,
+        "slice": TablePrivateSlice.from_dict(slice_data, channel_id=channel_id),
+    }

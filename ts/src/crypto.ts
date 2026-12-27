@@ -100,6 +100,19 @@ export const MEK_INFO_PREFIX = Buffer.from("campfire-livekit-e2ee-v1|", "utf8");
 export const BOOTH_KEY_AAD_PREFIX = Buffer.from("campfire-booth-key-v1|", "utf8");
 export const BOOTH_KEY_SIG_DOMAIN = Buffer.from("campfire-booth-key-sig-v1|", "utf8");
 export const BOOTH_MEK_INFO_PREFIX = Buffer.from("campfire-booth-mek-v1|", "utf8");
+export const CARTRIDGE_PACK_SIG_DOMAIN = Buffer.from("campfire-cartridge-pack-sig-v1|", "utf8");
+export const TABLE_STATE_AAD_PREFIX = Buffer.from("campfire-table-state-v1|", "utf8");
+export const TABLE_STATE_SIG_DOMAIN = Buffer.from("campfire-table-sig-v1|", "utf8");
+export const TABLE_SLICE_AAD_PREFIX = Buffer.from("campfire-table-slice-v1|", "utf8");
+export const TABLE_SLICE_SIG_DOMAIN = Buffer.from("campfire-table-slice-sig-v1|", "utf8");
+export const RNG_COMMIT_PREFIX = Buffer.from("campfire-table-rng-commit-v1|", "utf8");
+export const RNG_SEED_PREFIX = Buffer.from("campfire-table-rng-seed-v1|", "utf8");
+export const TABLE_MIN_SEAT_INDEX = 0;
+export const TABLE_MAX_SEAT_INDEX = 7;
+export const TABLE_RNG_SALT_LEN = 32;
+export const TABLE_RNG_SEED_LEN = 32;
+export const TABLE_RNG_COMMIT_LEN = 48;
+export const TABLE_RNG_ROUND_SEED_LEN = 48;
 export const AUTH_SECRET_INFO = Buffer.from("campfire-auth-v1", "utf8");
 export const VAULT_KEY_INFO = Buffer.from("campfire-vault-v1", "utf8");
 export const VAULT_AAD_PASSWORD = Buffer.from("campfire-vault-wrap-v1|password", "utf8");
@@ -3368,4 +3381,269 @@ export function verifyP2pFileVectors(
   }
 
   return results;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 13: Tabletop OS (.cfcart) PQ Domain Labels, AADs & Commit-Reveal RNG
+// ---------------------------------------------------------------------------
+
+const TABLE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
+const TABLE_HEX_SHA384_RE = /^[0-9a-fA-F]{96}$/;
+
+function normTableField(
+  value: string | Uint8Array,
+  fieldName: string,
+  lowercase = false,
+): string {
+  const raw = typeof value === "string" ? value : Buffer.from(value).toString("utf8");
+  if (raw.includes("|")) {
+    throw new Error(`${fieldName} must not contain '|'`);
+  }
+  if (TABLE_CONTROL_CHAR_RE.test(raw)) {
+    throw new Error(`${fieldName} must not contain control characters`);
+  }
+  const trimmed = raw.trim();
+  const norm = lowercase ? trimmed.toLowerCase() : trimmed;
+  if (!norm) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return norm;
+}
+
+function normTableSha384(value: string, fieldName: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${fieldName} must be a 96-character hex SHA-384 string`);
+  }
+  if (value.includes("|") || TABLE_CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`${fieldName} must not contain '|' or control characters`);
+  }
+  const norm = value.trim();
+  if (!TABLE_HEX_SHA384_RE.test(norm)) {
+    throw new Error(`${fieldName} must be exactly 96 hex characters`);
+  }
+  return norm.toLowerCase();
+}
+
+function validateSeatIndex(seatIndex: number): number {
+  if (
+    !Number.isInteger(seatIndex) ||
+    seatIndex < TABLE_MIN_SEAT_INDEX ||
+    seatIndex > TABLE_MAX_SEAT_INDEX
+  ) {
+    throw new RangeError(
+      `seatIndex must be an integer in [${TABLE_MIN_SEAT_INDEX}, ${TABLE_MAX_SEAT_INDEX}], got ${String(seatIndex)}`,
+    );
+  }
+  return seatIndex;
+}
+
+function normRoundId(roundId: number | string | Uint8Array): string {
+  if (typeof roundId === "number") {
+    if (!Number.isInteger(roundId) || roundId < 0) {
+      throw new RangeError(`roundId must be an integer >= 0, got ${String(roundId)}`);
+    }
+    return String(roundId);
+  }
+  return normTableField(roundId, "roundId");
+}
+
+/**
+ * Build canonical `.cfcart` package signature payload bytes.
+ *
+ * Format:
+ * `campfire-cartridge-pack-sig-v1|<cartridge_id>|<version>|<wasm_sha384>|<manifest_sha384>`
+ *
+ * Note: the returned buffer already includes `CARTRIDGE_PACK_SIG_DOMAIN`.
+ * Pass `new Uint8Array(0)` as `domainPrefix` when calling `sigSign` / `sigVerify`.
+ */
+export function buildCartridgePackSigPayload(
+  cartridgeId: string | Uint8Array,
+  version: string | Uint8Array,
+  wasmSha384: string,
+  manifestSha384: string,
+): Buffer {
+  const cid = normTableField(cartridgeId, "cartridgeId");
+  const ver = normTableField(version, "version");
+  const wSha = normTableSha384(wasmSha384, "wasmSha384");
+  const mSha = normTableSha384(manifestSha384, "manifestSha384");
+  return Buffer.concat([
+    CARTRIDGE_PACK_SIG_DOMAIN,
+    Buffer.from(`${cid}|${ver}|${wSha}|${mSha}`, "utf8"),
+  ]);
+}
+
+/**
+ * Build canonical AES-256-GCM AAD for a tabletop state delta envelope.
+ * Preserves exact `tableId` case and lowercases UUID fields.
+ */
+export function buildTableStateAad(
+  channelId: string | Uint8Array,
+  tableId: string | Uint8Array,
+  cartridgeId: string | Uint8Array,
+  tableEpoch: number,
+  seq: number,
+  senderDeviceId: string | Uint8Array,
+): Buffer {
+  if (!Number.isInteger(tableEpoch) || tableEpoch < 1) {
+    throw new RangeError(`tableEpoch must be an integer >= 1, got ${String(tableEpoch)}`);
+  }
+  if (!Number.isInteger(seq) || seq < 0) {
+    throw new RangeError(`seq must be an integer >= 0, got ${String(seq)}`);
+  }
+  const cid = normTableField(channelId, "channelId", true);
+  const tid = normTableField(tableId, "tableId", false);
+  const cartId = normTableField(cartridgeId, "cartridgeId", false);
+  const senderDev = normTableField(senderDeviceId, "senderDeviceId", true);
+  return Buffer.concat([
+    TABLE_STATE_AAD_PREFIX,
+    Buffer.from(`${cid}|${tid}|${cartId}|${tableEpoch}|${seq}|${senderDev}`, "utf8"),
+  ]);
+}
+
+/**
+ * Build canonical AES-256-GCM AAD for a per-seat private tabletop slice envelope.
+ * Preserves exact `tableId` case and lowercases UUID fields.
+ */
+export function buildTableSliceAad(
+  channelId: string | Uint8Array,
+  tableId: string | Uint8Array,
+  tableEpoch: number,
+  seatIndex: number,
+  senderDeviceId: string | Uint8Array,
+  recipientDeviceId: string | Uint8Array,
+): Buffer {
+  if (!Number.isInteger(tableEpoch) || tableEpoch < 1) {
+    throw new RangeError(`tableEpoch must be an integer >= 1, got ${String(tableEpoch)}`);
+  }
+  const seat = validateSeatIndex(seatIndex);
+  const cid = normTableField(channelId, "channelId", true);
+  const tid = normTableField(tableId, "tableId", false);
+  const senderDev = normTableField(senderDeviceId, "senderDeviceId", true);
+  const recipDev = normTableField(recipientDeviceId, "recipientDeviceId", true);
+  return Buffer.concat([
+    TABLE_SLICE_AAD_PREFIX,
+    Buffer.from(`${cid}|${tid}|${tableEpoch}|${seat}|${senderDev}|${recipDev}`, "utf8"),
+  ]);
+}
+
+/**
+ * Compute a 48-byte HMAC-SHA384 commit-reveal commitment for a seat's RNG seed.
+ */
+export function computeRngCommit(
+  channelId: string | Uint8Array,
+  tableId: string | Uint8Array,
+  roundId: number | string | Uint8Array,
+  seatIndex: number,
+  salt32b: Uint8Array,
+  seed32b: Uint8Array,
+): Buffer {
+  const cid = normTableField(channelId, "channelId", true);
+  const tid = normTableField(tableId, "tableId", false);
+  const rid = normRoundId(roundId);
+  const seat = validateSeatIndex(seatIndex);
+  if (salt32b.length !== TABLE_RNG_SALT_LEN) {
+    throw new Error(`salt32b must be ${TABLE_RNG_SALT_LEN} bytes, got ${salt32b.length}`);
+  }
+  if (seed32b.length !== TABLE_RNG_SEED_LEN) {
+    throw new Error(`seed32b must be ${TABLE_RNG_SEED_LEN} bytes, got ${seed32b.length}`);
+  }
+  const msg = Buffer.concat([
+    RNG_COMMIT_PREFIX,
+    Buffer.from(`${cid}|${tid}|${rid}|${seat}|`, "utf8"),
+    Buffer.from(seed32b),
+  ]);
+  return nodeCrypto.createHmac("sha384", salt32b).update(msg).digest();
+}
+
+/**
+ * Constant-time verification of a 48-byte HMAC-SHA384 RNG seed commitment.
+ */
+export function verifyRngCommit(
+  channelId: string | Uint8Array,
+  tableId: string | Uint8Array,
+  roundId: number | string | Uint8Array,
+  seatIndex: number,
+  salt32b: Uint8Array,
+  seed32b: Uint8Array,
+  expectedCommit: Uint8Array,
+): boolean {
+  if (expectedCommit.length !== TABLE_RNG_COMMIT_LEN) {
+    return false;
+  }
+  try {
+    const actual = computeRngCommit(channelId, tableId, roundId, seatIndex, salt32b, seed32b);
+    return nodeCrypto.timingSafeEqual(actual, expectedCommit);
+  } catch {
+    return false;
+  }
+}
+
+export type SeatSeedsInput =
+  | ReadonlyMap<number, Uint8Array>
+  | ReadonlyArray<readonly [number, Uint8Array]>
+  | Record<number, Uint8Array>;
+
+/**
+ * Derive a 48-byte round seed via HMAC-SHA384 over seats sorted ascending by `seatIndex`.
+ */
+export function deriveRngRoundSeed(
+  channelId: string | Uint8Array,
+  tableId: string | Uint8Array,
+  roundId: number | string | Uint8Array,
+  seatSeeds: SeatSeedsInput,
+): Buffer {
+  const cid = normTableField(channelId, "channelId", true);
+  const tid = normTableField(tableId, "tableId", false);
+  const rid = normRoundId(roundId);
+
+  let entries: Array<[number, Uint8Array]>;
+  if (seatSeeds instanceof Map) {
+    entries = Array.from(seatSeeds.entries());
+  } else if (Array.isArray(seatSeeds)) {
+    entries = seatSeeds.map(([s, b]) => [s, b]);
+  } else {
+    entries = Object.entries(seatSeeds).map(([k, v]) => {
+      if (!/^\d+$/.test(k)) {
+        throw new Error(`Invalid seat_index key: ${k}`);
+      }
+      return [Number(k), v];
+    });
+  }
+  if (entries.length === 0) {
+    throw new Error("seatSeeds must not be empty");
+  }
+  const seen = new Map<number, Buffer>();
+  for (const [seatIdx, seedBytes] of entries) {
+    const seat = validateSeatIndex(seatIdx);
+    if (seen.has(seat)) {
+      throw new Error(`Duplicate seatIndex in seatSeeds: ${seat}`);
+    }
+    if (seedBytes.length !== TABLE_RNG_SEED_LEN) {
+      throw new Error(`seed for seat ${seat} must be ${TABLE_RNG_SEED_LEN} bytes`);
+    }
+    seen.set(seat, Buffer.from(seedBytes));
+  }
+  const sortedSeats = Array.from(seen.keys()).sort((a, b) => a - b);
+  const key = Buffer.concat([RNG_SEED_PREFIX, Buffer.from(`${cid}|${tid}|${rid}`, "utf8")]);
+  const msg = Buffer.concat(
+    sortedSeats.map((s) => Buffer.concat([Buffer.from([s]), seen.get(s)!])),
+  );
+  return nodeCrypto.createHmac("sha384", key).update(msg).digest();
+}
+
+/**
+ * Derive an unsigned 32-bit integer from the first 4 big-endian bytes of
+ * `SHA-384(roundSeed || u32_be(index))`.
+ */
+export function deriveRngU32(roundSeed: Uint8Array, index: number): number {
+  if (roundSeed.length !== TABLE_RNG_ROUND_SEED_LEN) {
+    throw new Error(`roundSeed must be ${TABLE_RNG_ROUND_SEED_LEN} bytes, got ${roundSeed.length}`);
+  }
+  if (!Number.isInteger(index) || index < 0 || index > 0xffffffff) {
+    throw new RangeError(`index must be an integer in [0, 2^32-1], got ${String(index)}`);
+  }
+  const idxBuf = Buffer.allocUnsafe(4);
+  idxBuf.writeUInt32BE(index, 0);
+  const digest = nodeCrypto.createHash("sha384").update(roundSeed).update(idxBuf).digest();
+  return digest.readUInt32BE(0);
 }

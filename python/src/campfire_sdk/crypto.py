@@ -26,6 +26,7 @@ import re
 import struct
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -129,6 +130,19 @@ MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 BOOTH_KEY_AAD_PREFIX: Final[bytes] = b"campfire-booth-key-v1|"
 BOOTH_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-booth-key-sig-v1|"
 BOOTH_MEK_INFO_PREFIX: Final[bytes] = b"campfire-booth-mek-v1|"
+CARTRIDGE_PACK_SIG_DOMAIN: Final[bytes] = b"campfire-cartridge-pack-sig-v1|"
+TABLE_STATE_AAD_PREFIX: Final[bytes] = b"campfire-table-state-v1|"
+TABLE_STATE_SIG_DOMAIN: Final[bytes] = b"campfire-table-sig-v1|"
+TABLE_SLICE_AAD_PREFIX: Final[bytes] = b"campfire-table-slice-v1|"
+TABLE_SLICE_SIG_DOMAIN: Final[bytes] = b"campfire-table-slice-sig-v1|"
+RNG_COMMIT_PREFIX: Final[bytes] = b"campfire-table-rng-commit-v1|"
+RNG_SEED_PREFIX: Final[bytes] = b"campfire-table-rng-seed-v1|"
+TABLE_MIN_SEAT_INDEX: Final[int] = 0
+TABLE_MAX_SEAT_INDEX: Final[int] = 7
+TABLE_RNG_SALT_LEN: Final[int] = 32
+TABLE_RNG_SEED_LEN: Final[int] = 32
+TABLE_RNG_COMMIT_LEN: Final[int] = 48
+TABLE_RNG_ROUND_SEED_LEN: Final[int] = 48
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
 VAULT_AAD_PASSWORD: Final[bytes] = b"campfire-vault-wrap-v1|password"
@@ -3660,3 +3674,238 @@ def verify_p2p_file_vectors(source: str | Path | dict[str, Any]) -> dict[str, bo
         )
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# Phase 13: Tabletop OS (.cfcart) PQ Domain Labels, AADs & Commit-Reveal RNG
+# ---------------------------------------------------------------------------
+
+_TABLE_CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _norm_table_field(
+    value: str | bytes,
+    field_name: str,
+    *,
+    lowercase: bool = False,
+) -> str:
+    raw = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
+    if "|" in raw:
+        raise ValueError(f"{field_name} must not contain '|'")
+    if _TABLE_CONTROL_CHAR_RE.search(raw):
+        raise ValueError(f"{field_name} must not contain control characters")
+    norm = raw.strip()
+    if lowercase:
+        norm = norm.lower()
+    if not norm:
+        raise ValueError(f"{field_name} must be non-empty")
+    return norm
+
+
+def _norm_table_sha384(value: str, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a 96-character hex SHA-384 string")
+    if "|" in value or _TABLE_CONTROL_CHAR_RE.search(value):
+        raise ValueError(f"{field_name} must not contain '|' or control characters")
+    norm = value.strip().lower()
+    if not _HEX_SHA384_LOWER_RE.fullmatch(norm):
+        raise ValueError(f"{field_name} must be exactly 96 hex characters")
+    return norm
+
+
+def _validate_seat_index(seat_index: int) -> int:
+    if (
+        isinstance(seat_index, bool)
+        or not isinstance(seat_index, int)
+        or not (TABLE_MIN_SEAT_INDEX <= seat_index <= TABLE_MAX_SEAT_INDEX)
+    ):
+        raise ValueError(
+            f"seat_index must be an integer in "
+            f"[{TABLE_MIN_SEAT_INDEX}, {TABLE_MAX_SEAT_INDEX}], got {seat_index!r}"
+        )
+    return seat_index
+
+
+def _norm_round_id(round_id: int | str | bytes) -> str:
+    if isinstance(round_id, bool):
+        raise ValueError("round_id must not be a boolean")
+    if isinstance(round_id, int):
+        if round_id < 0:
+            raise ValueError(f"round_id must be >= 0, got {round_id!r}")
+        return str(round_id)
+    return _norm_table_field(round_id, "round_id")
+
+
+def build_cartridge_pack_sig_payload(
+    cartridge_id: str | bytes,
+    version: str | bytes,
+    wasm_sha384: str,
+    manifest_sha384: str,
+) -> bytes:
+    """Build canonical `.cfcart` package signature payload bytes.
+
+    Format:
+    ``campfire-cartridge-pack-sig-v1|<cartridge_id>|<version>|<wasm_sha384>|<manifest_sha384>``
+
+    Note: the returned bytes already include ``CARTRIDGE_PACK_SIG_DOMAIN``.
+    Pass ``domain_prefix=b""`` when calling ``sig_sign`` / ``sig_verify``.
+    """
+    cid = _norm_table_field(cartridge_id, "cartridge_id")
+    ver = _norm_table_field(version, "version")
+    w_sha = _norm_table_sha384(wasm_sha384, "wasm_sha384")
+    m_sha = _norm_table_sha384(manifest_sha384, "manifest_sha384")
+    return CARTRIDGE_PACK_SIG_DOMAIN + f"{cid}|{ver}|{w_sha}|{m_sha}".encode()
+
+
+def build_table_state_aad(
+    channel_id: str | bytes,
+    table_id: str | bytes,
+    cartridge_id: str | bytes,
+    table_epoch: int,
+    seq: int,
+    sender_device_id: str | bytes,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a tabletop state delta envelope.
+
+    Format:
+    ``campfire-table-state-v1|<channel_id>|<table_id>|<cartridge_id>|<table_epoch>|<seq>|<sender_device_id>``
+    Preserves exact ``table_id`` case and lowercases UUID fields.
+    """
+    if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+        raise ValueError(f"table_epoch must be an integer >= 1, got {table_epoch!r}")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise ValueError(f"seq must be an integer >= 0, got {seq!r}")
+    cid = _norm_table_field(channel_id, "channel_id", lowercase=True)
+    tid = _norm_table_field(table_id, "table_id", lowercase=False)
+    cart_id = _norm_table_field(cartridge_id, "cartridge_id", lowercase=False)
+    sender_dev = _norm_table_field(sender_device_id, "sender_device_id", lowercase=True)
+    return (
+        TABLE_STATE_AAD_PREFIX
+        + f"{cid}|{tid}|{cart_id}|{table_epoch}|{seq}|{sender_dev}".encode()
+    )
+
+
+def build_table_slice_aad(
+    channel_id: str | bytes,
+    table_id: str | bytes,
+    table_epoch: int,
+    seat_index: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a per-seat private tabletop slice envelope.
+
+    Format:
+    ``campfire-table-slice-v1|<channel_id>|<table_id>|<table_epoch>|<seat_index>|<sender_device_id>|<recipient_device_id>``
+    Preserves exact ``table_id`` case and lowercases UUID fields.
+    """
+    if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+        raise ValueError(f"table_epoch must be an integer >= 1, got {table_epoch!r}")
+    seat = _validate_seat_index(seat_index)
+    cid = _norm_table_field(channel_id, "channel_id", lowercase=True)
+    tid = _norm_table_field(table_id, "table_id", lowercase=False)
+    sender_dev = _norm_table_field(sender_device_id, "sender_device_id", lowercase=True)
+    recip_dev = _norm_table_field(recipient_device_id, "recipient_device_id", lowercase=True)
+    return (
+        TABLE_SLICE_AAD_PREFIX
+        + f"{cid}|{tid}|{table_epoch}|{seat}|{sender_dev}|{recip_dev}".encode()
+    )
+
+
+def compute_rng_commit(
+    channel_id: str | bytes,
+    table_id: str | bytes,
+    round_id: int | str | bytes,
+    seat_index: int,
+    salt_32b: bytes,
+    seed_32b: bytes,
+) -> bytes:
+    """Compute a 48-byte HMAC-SHA384 commit-reveal commitment for a seat's RNG seed.
+
+    ``HMAC-SHA384(key=salt_32b, msg=RNG_COMMIT_PREFIX || channel_id || "|" ||
+    table_id || "|" || round_id || "|" || seat_index || "|" || seed_32b)``
+    """
+    cid = _norm_table_field(channel_id, "channel_id", lowercase=True)
+    tid = _norm_table_field(table_id, "table_id", lowercase=False)
+    rid = _norm_round_id(round_id)
+    seat = _validate_seat_index(seat_index)
+    if not isinstance(salt_32b, (bytes, bytearray)) or len(salt_32b) != TABLE_RNG_SALT_LEN:
+        raise ValueError(f"salt_32b must be {TABLE_RNG_SALT_LEN} bytes")
+    if not isinstance(seed_32b, (bytes, bytearray)) or len(seed_32b) != TABLE_RNG_SEED_LEN:
+        raise ValueError(f"seed_32b must be {TABLE_RNG_SEED_LEN} bytes")
+    msg = RNG_COMMIT_PREFIX + f"{cid}|{tid}|{rid}|{seat}|".encode() + bytes(seed_32b)
+    return hmac.new(bytes(salt_32b), msg, hashlib.sha384).digest()
+
+
+def verify_rng_commit(
+    channel_id: str | bytes,
+    table_id: str | bytes,
+    round_id: int | str | bytes,
+    seat_index: int,
+    salt_32b: bytes,
+    seed_32b: bytes,
+    expected_commit: bytes,
+) -> bool:
+    """Constant-time verification of a 48-byte HMAC-SHA384 RNG seed commitment."""
+    if (
+        not isinstance(expected_commit, (bytes, bytearray))
+        or len(expected_commit) != TABLE_RNG_COMMIT_LEN
+    ):
+        return False
+    try:
+        actual = compute_rng_commit(
+            channel_id, table_id, round_id, seat_index, salt_32b, seed_32b
+        )
+    except ValueError:
+        return False
+    return hmac.compare_digest(actual, bytes(expected_commit))
+
+
+def derive_rng_round_seed(
+    channel_id: str | bytes,
+    table_id: str | bytes,
+    round_id: int | str | bytes,
+    seat_seeds: Mapping[int, bytes] | Sequence[tuple[int, bytes]],
+) -> bytes:
+    """Derive a 48-byte round seed via HMAC-SHA384 over seats sorted ascending by ``seat_index``.
+
+    ``HMAC-SHA384(key=RNG_SEED_PREFIX || channel_id || "|" || table_id || "|" || round_id,
+    msg=concat(u8(seat_index) || seed_32b for seat_index in sorted asc))``
+    """
+    cid = _norm_table_field(channel_id, "channel_id", lowercase=True)
+    tid = _norm_table_field(table_id, "table_id", lowercase=False)
+    rid = _norm_round_id(round_id)
+    raw_items = (
+        list(seat_seeds.items()) if isinstance(seat_seeds, Mapping) else list(seat_seeds)
+    )
+    if not raw_items:
+        raise ValueError("seat_seeds must not be empty")
+    seen: dict[int, bytes] = {}
+    for seat_idx, seed_bytes in raw_items:
+        validated_seat = _validate_seat_index(seat_idx)
+        if validated_seat in seen:
+            raise ValueError(f"Duplicate seat_index in seat_seeds: {validated_seat}")
+        if (
+            not isinstance(seed_bytes, (bytes, bytearray))
+            or len(seed_bytes) != TABLE_RNG_SEED_LEN
+        ):
+            raise ValueError(
+                f"seed for seat {validated_seat} must be {TABLE_RNG_SEED_LEN} bytes"
+            )
+        seen[validated_seat] = bytes(seed_bytes)
+    key = RNG_SEED_PREFIX + f"{cid}|{tid}|{rid}".encode()
+    msg = b"".join(bytes([seat_idx]) + seen[seat_idx] for seat_idx in sorted(seen))
+    return hmac.new(key, msg, hashlib.sha384).digest()
+
+
+def derive_rng_u32(round_seed: bytes, index: int) -> int:
+    """Derive an unsigned 32-bit integer from ``SHA-384(round_seed || u32_be(index))[:4]``."""
+    if (
+        not isinstance(round_seed, (bytes, bytearray))
+        or len(round_seed) != TABLE_RNG_ROUND_SEED_LEN
+    ):
+        raise ValueError(f"round_seed must be {TABLE_RNG_ROUND_SEED_LEN} bytes")
+    if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index <= 0xFFFFFFFF):
+        raise ValueError(f"index must be an integer in [0, 2^32-1], got {index!r}")
+    digest = hashlib.sha384(bytes(round_seed) + struct.pack(">I", index)).digest()
+    return int(struct.unpack(">I", digest[:4])[0])

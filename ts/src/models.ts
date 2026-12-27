@@ -2232,3 +2232,293 @@ export function parseMediaActivityWsEvent(
     ...(hasValidVis ? { visibility: rawVis as ActivityVisibility } : {}),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 13: Tabletop OS (.cfcart) Session, State Envelope & Private Slice Models
+// ---------------------------------------------------------------------------
+
+export type TabletopWsEventType =
+  | "table_session_updated"
+  | "table_state_updated"
+  | "table_private_slice";
+
+export const TABLETOP_WS_EVENTS: ReadonlySet<string> = new Set([
+  "table_session_updated",
+  "table_state_updated",
+  "table_private_slice",
+]);
+
+export const VALID_TABLE_SEAT_ACTIONS: ReadonlySet<string> = new Set(["sit", "leave"]);
+
+const TABLE_MODEL_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/;
+const TABLE_HEX_SHA384_MODEL_RE = /^[0-9a-fA-F]{96}$/;
+export const TABLE_SEAT_ACTION_RE = /^[a-z][a-z0-9_]{0,31}$/;
+
+function validateTableIdModel(value: unknown, fieldName = "table_id"): string {
+  if (typeof value !== "string") {
+    throw new Error(`${fieldName} must be a string`);
+  }
+  if (value.includes("|") || TABLE_MODEL_CONTROL_RE.test(value)) {
+    throw new Error(`${fieldName} must not contain '|' or control characters`);
+  }
+  const cleaned = value.trim();
+  if (!cleaned) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return cleaned;
+}
+
+function validateTableSha384Model(value: unknown, fieldName = "cartridge_sha384"): string {
+  if (typeof value !== "string") {
+    throw new Error(`${fieldName} must be a 96-char hex SHA-384 string`);
+  }
+  const cleaned = value.trim();
+  if (!TABLE_HEX_SHA384_MODEL_RE.test(cleaned)) {
+    throw new Error(`${fieldName} must be exactly 96 hex characters`);
+  }
+  return cleaned.toLowerCase();
+}
+
+export interface TableSeat {
+  seat_index: number;
+  user_id: string;
+  device_id: string | null;
+  joined_at: string | null;
+}
+
+export interface TableSession {
+  channel_id: string;
+  table_id: string;
+  cartridge_id: string;
+  cartridge_sha384: string;
+  table_epoch: number;
+  seq: number;
+  max_seats: number;
+  status: string;
+  host_user_id: string | null;
+  seats: TableSeat[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface TableStateEnvelope {
+  channel_id: string;
+  table_id: string;
+  cartridge_id: string;
+  table_epoch: number;
+  seq: number;
+  sender_device_id: string;
+  nonce_b64: string;
+  ciphertext_b64: string;
+  sender_sig_b64: string;
+  envelope_id: string | null;
+  sender_user_id: string | null;
+  created_at: string | null;
+}
+
+export interface TablePrivateSlice {
+  channel_id: string;
+  table_id: string;
+  table_epoch: number;
+  seat_index: number;
+  sender_device_id: string;
+  recipient_device_id: string;
+  kem_ct_b64: string;
+  nonce_b64: string;
+  ciphertext_b64: string;
+  sender_sig_b64: string;
+  slice_id: string | null;
+  created_at: string | null;
+}
+
+export type ParsedTabletopWsEvent =
+  | {
+      type: "table_session_updated";
+      channel_id: string;
+      session: TableSession;
+    }
+  | {
+      type: "table_state_updated";
+      channel_id: string;
+      envelope: TableStateEnvelope;
+    }
+  | {
+      type: "table_private_slice";
+      channel_id: string;
+      slice: TablePrivateSlice;
+    };
+
+export function parseTableSeat(raw: Record<string, any>): TableSeat {
+  const seatIndex = Number(raw.seat_index);
+  if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex > 7) {
+    throw new RangeError(`seat_index must be an integer in [0, 7], got ${String(raw.seat_index)}`);
+  }
+  const userId = String(raw.user_id ?? "");
+  if (!userId.trim()) {
+    throw new Error("TableSeat.user_id must be a non-empty string");
+  }
+  return {
+    seat_index: seatIndex,
+    user_id: userId,
+    device_id:
+      raw.device_id !== null && raw.device_id !== undefined ? String(raw.device_id) : null,
+    joined_at:
+      raw.joined_at !== null && raw.joined_at !== undefined ? String(raw.joined_at) : null,
+  };
+}
+
+export function parseTableSession(
+  raw: Record<string, any>,
+  fallbackChannelId = "",
+): TableSession {
+  const tableId = validateTableIdModel(raw.table_id, "table_id");
+  const cartridgeId = validateTableIdModel(raw.cartridge_id, "cartridge_id");
+  const cartridgeSha384 = validateTableSha384Model(raw.cartridge_sha384, "cartridge_sha384");
+  const tableEpoch =
+    raw.table_epoch !== null && raw.table_epoch !== undefined ? Number(raw.table_epoch) : 1;
+  const seq = raw.seq !== null && raw.seq !== undefined ? Number(raw.seq) : 0;
+  const maxSeats =
+    raw.max_seats !== null && raw.max_seats !== undefined ? Number(raw.max_seats) : 4;
+  if (!Number.isInteger(tableEpoch) || tableEpoch < 1) {
+    throw new RangeError(`table_epoch must be an integer >= 1, got ${String(raw.table_epoch)}`);
+  }
+  if (!Number.isInteger(seq) || seq < 0) {
+    throw new RangeError(`seq must be an integer >= 0, got ${String(raw.seq)}`);
+  }
+  if (!Number.isInteger(maxSeats) || maxSeats < 1 || maxSeats > 8) {
+    throw new RangeError(`max_seats must be an integer in [1, 8], got ${String(raw.max_seats)}`);
+  }
+  const rawSeats = Array.isArray(raw.seats) ? raw.seats : [];
+  return {
+    channel_id: String(raw.channel_id ?? fallbackChannelId),
+    table_id: tableId,
+    cartridge_id: cartridgeId,
+    cartridge_sha384: cartridgeSha384,
+    table_epoch: tableEpoch,
+    seq,
+    max_seats: maxSeats,
+    status: String(raw.status ?? "open"),
+    host_user_id:
+      raw.host_user_id !== null && raw.host_user_id !== undefined
+        ? String(raw.host_user_id)
+        : null,
+    seats: rawSeats
+      .filter((s): s is Record<string, any> => Boolean(s && typeof s === "object"))
+      .map(parseTableSeat),
+    created_at:
+      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+    updated_at:
+      raw.updated_at !== null && raw.updated_at !== undefined ? String(raw.updated_at) : null,
+  };
+}
+
+export function parseTableStateEnvelope(
+  raw: Record<string, any>,
+  fallbackChannelId = "",
+): TableStateEnvelope {
+  const tableId = validateTableIdModel(raw.table_id, "table_id");
+  const cartridgeId = validateTableIdModel(raw.cartridge_id, "cartridge_id");
+  const tableEpoch = Number(raw.table_epoch);
+  const seq = Number(raw.seq);
+  if (!Number.isInteger(tableEpoch) || tableEpoch < 1) {
+    throw new RangeError(`table_epoch must be an integer >= 1, got ${String(raw.table_epoch)}`);
+  }
+  if (!Number.isInteger(seq) || seq < 0) {
+    throw new RangeError(`seq must be an integer >= 0, got ${String(raw.seq)}`);
+  }
+  const envId = raw.envelope_id ?? raw.id;
+  return {
+    channel_id: String(raw.channel_id ?? fallbackChannelId),
+    table_id: tableId,
+    cartridge_id: cartridgeId,
+    table_epoch: tableEpoch,
+    seq,
+    sender_device_id: String(raw.sender_device_id ?? ""),
+    nonce_b64: String(raw.nonce_b64 ?? ""),
+    ciphertext_b64: String(raw.ciphertext_b64 ?? ""),
+    sender_sig_b64: String(raw.sender_sig_b64 ?? ""),
+    envelope_id: envId !== null && envId !== undefined ? String(envId) : null,
+    sender_user_id:
+      raw.sender_user_id !== null && raw.sender_user_id !== undefined
+        ? String(raw.sender_user_id)
+        : null,
+    created_at:
+      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+  };
+}
+
+export function parseTablePrivateSlice(
+  raw: Record<string, any>,
+  fallbackChannelId = "",
+): TablePrivateSlice {
+  const tableId = validateTableIdModel(raw.table_id, "table_id");
+  const tableEpoch = Number(raw.table_epoch);
+  const seatIndex = Number(raw.seat_index);
+  if (!Number.isInteger(tableEpoch) || tableEpoch < 1) {
+    throw new RangeError(`table_epoch must be an integer >= 1, got ${String(raw.table_epoch)}`);
+  }
+  if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex > 7) {
+    throw new RangeError(`seat_index must be an integer in [0, 7], got ${String(raw.seat_index)}`);
+  }
+  const sliceId = raw.slice_id ?? raw.id;
+  return {
+    channel_id: String(raw.channel_id ?? fallbackChannelId),
+    table_id: tableId,
+    table_epoch: tableEpoch,
+    seat_index: seatIndex,
+    sender_device_id: String(raw.sender_device_id ?? ""),
+    recipient_device_id: String(raw.recipient_device_id ?? ""),
+    kem_ct_b64: String(raw.kem_ct_b64 ?? ""),
+    nonce_b64: String(raw.nonce_b64 ?? ""),
+    ciphertext_b64: String(raw.ciphertext_b64 ?? ""),
+    sender_sig_b64: String(raw.sender_sig_b64 ?? ""),
+    slice_id: sliceId !== null && sliceId !== undefined ? String(sliceId) : null,
+    created_at:
+      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+  };
+}
+
+export function parseTabletopWsEvent(
+  frame: Record<string, any>,
+): ParsedTabletopWsEvent | null {
+  const eventType = frame?.type;
+  if (typeof eventType !== "string" || !TABLETOP_WS_EVENTS.has(eventType)) {
+    return null;
+  }
+  const payload =
+    frame.payload && typeof frame.payload === "object"
+      ? (frame.payload as Record<string, any>)
+      : frame;
+  const channelId = String(payload.channel_id ?? frame.channel_id ?? "");
+  if (eventType === "table_session_updated") {
+    const sessionData =
+      payload.session && typeof payload.session === "object"
+        ? (payload.session as Record<string, any>)
+        : payload;
+    return {
+      type: "table_session_updated",
+      channel_id: channelId,
+      session: parseTableSession(sessionData, channelId),
+    };
+  }
+  if (eventType === "table_state_updated") {
+    const envData =
+      payload.envelope && typeof payload.envelope === "object"
+        ? (payload.envelope as Record<string, any>)
+        : payload;
+    return {
+      type: "table_state_updated",
+      channel_id: channelId,
+      envelope: parseTableStateEnvelope(envData, channelId),
+    };
+  }
+  const sliceData =
+    payload.slice && typeof payload.slice === "object"
+      ? (payload.slice as Record<string, any>)
+      : payload;
+  return {
+    type: "table_private_slice",
+    channel_id: channelId,
+    slice: parseTablePrivateSlice(sliceData, channelId),
+  };
+}

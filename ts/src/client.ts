@@ -34,9 +34,13 @@ import {
   parseBridgeBadge,
   parseNotificationPreferences,
   parsePushSubscription,
+  parseTablePrivateSlice,
+  parseTableSession,
+  parseTableStateEnvelope,
   resolveArchivedOrigin,
   resolveBridgedAuthor,
   validateBridgedAuthor,
+  TABLE_SEAT_ACTION_RE,
   VALID_ACTIVITY_VISIBILITIES,
   VALID_BARD_SOURCE_KINDS,
   VALID_BARD_TRANSPORT_ACTIONS,
@@ -106,6 +110,9 @@ import {
   type ReadState,
   type ServerCard,
   type ServerInfo,
+  type TablePrivateSlice,
+  type TableSession,
+  type TableStateEnvelope,
   type ToyEvent,
   type TraceKind,
   type UndecryptableMessageEntry,
@@ -4392,5 +4399,223 @@ export class CampfireClient {
         ? (data.cowatch as Record<string, any>)
         : data;
     return parseCoWatchState(cowatchRaw);
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 13: Tabletop OS (.cfcart) Sessions, Envelopes & Private Slices
+  // ------------------------------------------------------------------
+
+  async listTables(channelId: string): Promise<TableSession[]> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables`,
+    );
+    const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.tables) ? raw.tables : [];
+    return rows
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parseTableSession(r, normCid));
+  }
+
+  async openTable(
+    channelId: string,
+    tableId: string,
+    cartridgeId: string,
+    cartridgeSha384: string,
+    maxSeats = 4,
+  ): Promise<TableSession> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanTid = tableId.trim();
+    if (!cleanTid || cleanTid.includes("|")) {
+      throw new Error("tableId must be non-empty and contain no '|'");
+    }
+    const cleanCart = cartridgeId.trim();
+    if (!cleanCart || cleanCart.includes("|")) {
+      throw new Error("cartridgeId must be non-empty and contain no '|'");
+    }
+    const cleanSha = cartridgeSha384.trim().toLowerCase();
+    if (!/^[0-9a-f]{96}$/.test(cleanSha)) {
+      throw new Error("cartridgeSha384 must be exactly 96 hex characters");
+    }
+    if (!Number.isInteger(maxSeats) || maxSeats < 1 || maxSeats > 8) {
+      throw new RangeError(`maxSeats must be an integer in [1, 8], got ${String(maxSeats)}`);
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/open`,
+      {
+        body: {
+          cartridge_id: cleanCart,
+          cartridge_sha384: cleanSha,
+          max_seats: maxSeats,
+        },
+      },
+    );
+    const data = raw ?? {};
+    const sessionRaw =
+      data.session && typeof data.session === "object"
+        ? (data.session as Record<string, any>)
+        : data;
+    return parseTableSession(sessionRaw, normCid);
+  }
+
+  async seatTable(
+    channelId: string,
+    tableId: string,
+    action: string,
+    seatIndex?: number | null,
+  ): Promise<TableSession> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanTid = tableId.trim();
+    if (!cleanTid || cleanTid.includes("|")) {
+      throw new Error("tableId must be non-empty and contain no '|'");
+    }
+    const cleanAction = action.trim();
+    if (!TABLE_SEAT_ACTION_RE.test(cleanAction)) {
+      throw new Error(`Invalid table seat action '${action}'`);
+    }
+    const body: Record<string, unknown> = { action: cleanAction };
+    if (seatIndex !== undefined && seatIndex !== null) {
+      if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex > 7) {
+        throw new RangeError(`seatIndex must be an integer in [0, 7], got ${String(seatIndex)}`);
+      }
+      body.seat_index = seatIndex;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/seat`,
+      { body },
+    );
+    const data = raw ?? {};
+    const sessionRaw =
+      data.session && typeof data.session === "object"
+        ? (data.session as Record<string, any>)
+        : data;
+    return parseTableSession(sessionRaw, normCid);
+  }
+
+  async closeTable(channelId: string, tableId: string): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanTid = tableId.trim();
+    if (!cleanTid || cleanTid.includes("|")) {
+      throw new Error("tableId must be non-empty and contain no '|'");
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/close`,
+    );
+    return raw ?? { channel_id: normCid, table_id: cleanTid, status: "closed" };
+  }
+
+  async postTableEnvelope(
+    channelId: string,
+    tableId: string,
+    params: {
+      cartridgeId: string;
+      tableEpoch: number;
+      seq: number;
+      senderDeviceId: string;
+      nonceB64: string;
+      ciphertextB64: string;
+      senderSigB64: string;
+    },
+  ): Promise<TableStateEnvelope> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanTid = tableId.trim();
+    if (!cleanTid || cleanTid.includes("|")) {
+      throw new Error("tableId must be non-empty and contain no '|'");
+    }
+    if (!Number.isInteger(params.tableEpoch) || params.tableEpoch < 1) {
+      throw new RangeError(`tableEpoch must be an integer >= 1, got ${String(params.tableEpoch)}`);
+    }
+    if (!Number.isInteger(params.seq) || params.seq < 0) {
+      throw new RangeError(`seq must be an integer >= 0, got ${String(params.seq)}`);
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/envelope`,
+      {
+        body: {
+          cartridge_id: params.cartridgeId.trim(),
+          table_epoch: params.tableEpoch,
+          seq: params.seq,
+          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
+          nonce_b64: params.nonceB64,
+          ciphertext_b64: params.ciphertextB64,
+          sender_sig_b64: params.senderSigB64,
+        },
+      },
+    );
+    const data = raw ?? {};
+    const envRaw =
+      data.envelope && typeof data.envelope === "object"
+        ? (data.envelope as Record<string, any>)
+        : data;
+    return parseTableStateEnvelope(envRaw, normCid);
+  }
+
+  async postTableSlices(
+    channelId: string,
+    tableId: string,
+    params: {
+      tableEpoch: number;
+      senderDeviceId: string;
+      slices: TablePrivateSlice[];
+    },
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanTid = tableId.trim();
+    if (!cleanTid || cleanTid.includes("|")) {
+      throw new Error("tableId must be non-empty and contain no '|'");
+    }
+    if (!Number.isInteger(params.tableEpoch) || params.tableEpoch < 1) {
+      throw new RangeError(`tableEpoch must be an integer >= 1, got ${String(params.tableEpoch)}`);
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/slices`,
+      {
+        body: {
+          table_epoch: params.tableEpoch,
+          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
+          slices: params.slices,
+        },
+      },
+    );
+    return raw ?? { accepted: params.slices.length };
+  }
+
+  async getTableSlices(
+    channelId: string,
+    tableId: string,
+    epoch: number,
+    deviceId: string,
+  ): Promise<TablePrivateSlice[]> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanTid = tableId.trim();
+    if (!cleanTid || cleanTid.includes("|")) {
+      throw new Error("tableId must be non-empty and contain no '|'");
+    }
+    if (!Number.isInteger(epoch) || epoch < 1) {
+      throw new RangeError(`epoch must be an integer >= 1, got ${String(epoch)}`);
+    }
+    const normDid = deviceId.trim().toLowerCase();
+    if (!normDid) throw new Error("deviceId must be non-empty");
+    const q = new URLSearchParams({ epoch: String(epoch), device_id: normDid });
+    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/slices?${q.toString()}`,
+    );
+    const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.slices) ? raw.slices : [];
+    return rows
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parseTablePrivateSlice(r, normCid));
   }
 }
