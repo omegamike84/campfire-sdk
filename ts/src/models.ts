@@ -5,6 +5,12 @@
  */
 
 export type MessageKind = "text" | "embed" | "command" | "interactive" | "toy_event";
+export type PresenceStatus = "online" | "idle" | "dnd";
+export const VALID_PRESENCE_STATES: ReadonlySet<string> = new Set([
+  "online",
+  "idle",
+  "dnd",
+]);
 export type CanonicalButtonStyle = "accent" | "default" | "danger";
 export type ButtonStyle = CanonicalButtonStyle | "primary" | "secondary" | "success";
 export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "channel";
@@ -551,6 +557,14 @@ export interface GuestChannelLeaveResponse {
   channel_id: string;
   left: boolean;
   cek_rotation_required: boolean;
+}
+
+export interface ReadState {
+  channel_id: string;
+  last_read_message_id: string | null;
+  unread_count: number;
+  muted: boolean;
+  updated_at: string;
 }
 
 export interface FriendEntry {

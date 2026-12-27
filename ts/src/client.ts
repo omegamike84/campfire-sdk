@@ -20,6 +20,7 @@ import {
   buildToyEventEnvelope,
   encodeEnvelope,
   parseMessageEnvelope,
+  VALID_PRESENCE_STATES,
   type Channel,
   type CommandSpec,
   type DecryptedMessage,
@@ -45,6 +46,8 @@ import {
   type MessageEnvelope,
   type NexusDirectoryResponse,
   type NexusEdge,
+  type PresenceStatus,
+  type ReadState,
   type ServerCard,
   type ServerInfo,
   type ToyEvent,
@@ -556,6 +559,7 @@ export class CampfireClient {
   private readonly channelKeyFetchTs = new Map<string, number>();
   private readonly channelKeyFetchInflight = new Map<string, Promise<DeviceKey[]>>();
   private cacheEvictionGen = 0;
+  private activeWs: WebSocket | null = null;
 
   deviceId: string;
   userId: string | undefined;
@@ -1413,6 +1417,76 @@ export class CampfireClient {
     );
   }
 
+  /** Remove an accepted friendship or decline/cancel a pending friend request. */
+  async removeFriend(peerUserId: string): Promise<void> {
+    await this.request<void>("DELETE", `/api/v1/friends/${encodeURIComponent(peerUserId)}`);
+  }
+
+  /** Block a user (replaces caller's friendship row with `blocked`). */
+  async blockUser(peerUserId: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(
+      "POST",
+      `/api/v1/friends/${encodeURIComponent(peerUserId)}/block`,
+    );
+  }
+
+  /** Remove the caller's block entry for `peerUserId`. */
+  async unblockUser(peerUserId: string): Promise<void> {
+    await this.request<void>("DELETE", `/api/v1/friends/${encodeURIComponent(peerUserId)}/block`);
+  }
+
+  private parseReadState(r: any): ReadState {
+    return {
+      channel_id: String(r.channel_id),
+      last_read_message_id:
+        r.last_read_message_id !== null && r.last_read_message_id !== undefined
+          ? String(r.last_read_message_id)
+          : null,
+      unread_count: Number(r.unread_count ?? 0),
+      muted: Boolean(r.muted ?? false),
+      updated_at: String(r.updated_at ?? ""),
+    };
+  }
+
+  /**
+   * Return read states for all visible non-DM channels.
+   * DM `unread_count` and `muted` values come from `listDms()`, while
+   * `markChannelRead` and `setChannelMute` work on both regular and DM channels.
+   */
+  async listReadStates(): Promise<ReadState[]> {
+    const rows = await this.request<any[]>("GET", "/api/v1/read-states");
+    return rows.map((r) => this.parseReadState(r));
+  }
+
+  /** Reset unread count and update `last_read_message_id` for a channel or DM. */
+  async markChannelRead(
+    channelId: string,
+    options: { lastReadMessageId?: string | null; muted?: boolean } = {},
+  ): Promise<ReadState> {
+    const body: Record<string, unknown> = {
+      last_read_message_id: options.lastReadMessageId ?? null,
+    };
+    if (options.muted !== undefined) {
+      body.muted = Boolean(options.muted);
+    }
+    const r = await this.request<any>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/read`,
+      { body },
+    );
+    return this.parseReadState(r);
+  }
+
+  /** Toggle mute state for a regular channel or DM channel. */
+  async setChannelMute(channelId: string, muted: boolean): Promise<ReadState> {
+    const r = await this.request<any>(
+      "PATCH",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/mute`,
+      { body: { muted: Boolean(muted) } },
+    );
+    return this.parseReadState(r);
+  }
+
   async createGroupDm(
     memberUserIds: string[],
     options: { nameCiphertextB64?: string | null; nameNonceB64?: string | null } = {},
@@ -1665,6 +1739,32 @@ export class CampfireClient {
         this.setChannelCek(envelopeChannelId, Number(r.epoch), cek);
       }
     });
+  }
+
+  async refreshSession(): Promise<Record<string, unknown>> {
+    if (!this.refreshToken) {
+      throw new CampfireClientError("No refreshToken available");
+    }
+    const data = await this.request<Record<string, unknown>>("POST", "/api/v1/auth/refresh", {
+      body: { refresh_token: this.refreshToken },
+      auth: false,
+    });
+    if (typeof data.access_token === "string") this.accessToken = data.access_token;
+    if (typeof data.refresh_token === "string") this.refreshToken = data.refresh_token;
+    if (typeof data.device_id === "string") this.deviceId = data.device_id;
+    const user = data.user;
+    if (user && typeof user === "object" && typeof (user as Record<string, unknown>).id === "string") {
+      this.userId = (user as Record<string, unknown>).id as string;
+    }
+    return data;
+  }
+
+  async logout(allDevices = false): Promise<void> {
+    await this.request<void>("POST", "/api/v1/auth/logout", {
+      body: { all_devices: allDevices },
+    });
+    this.accessToken = undefined;
+    this.refreshToken = undefined;
   }
 
   async getMe(): Promise<Record<string, unknown>> {
@@ -2372,6 +2472,7 @@ export class CampfireClient {
     }
     const target = validateWsUrl(options.wsUrl ?? httpToWsUrl(this.baseUrl));
     const ws = new WebSocket(target);
+    this.activeWs = ws;
     ws.addEventListener("open", () => {
       ws.send(JSON.stringify({ type: "auth", token: this.accessToken }));
     });
@@ -2400,9 +2501,46 @@ export class CampfireClient {
         // ignore malformed frame
       }
     });
-    if (options.onClose) {
-      ws.addEventListener("close", options.onClose);
-    }
+    ws.addEventListener("close", () => {
+      if (this.activeWs === ws) {
+        this.activeWs = null;
+      }
+      if (options.onClose) {
+        options.onClose();
+      }
+    });
     return ws;
+  }
+
+  private requireOpenWs(ws?: WebSocket): WebSocket {
+    const target = ws ?? this.activeWs;
+    if (!target || target.readyState !== WebSocket.OPEN) {
+      throw new CampfireClientError("No open WebSocket connection");
+    }
+    return target;
+  }
+
+  /** Send an outbound `presence` control frame on an open WebSocket. */
+  setPresence(status: PresenceStatus, ws?: WebSocket): void {
+    if (!VALID_PRESENCE_STATES.has(status)) {
+      throw new Error(
+        `Invalid presence status '${String(status)}'; expected one of ${[...VALID_PRESENCE_STATES].sort().join(", ")}`,
+      );
+    }
+    this.requireOpenWs(ws).send(JSON.stringify({ type: "presence", status }));
+  }
+
+  /** Send a `reauth` control frame on an open WebSocket with a fresh access JWT. */
+  reauthWs(accessToken?: string, ws?: WebSocket): void {
+    const token = accessToken !== undefined ? accessToken : this.accessToken;
+    if (typeof token !== "string" || !token.trim()) {
+      throw new CampfireClientError("No accessToken available for WebSocket re-authentication");
+    }
+    this.requireOpenWs(ws).send(JSON.stringify({ type: "reauth", token }));
+  }
+
+  /** Send a `ping` control frame on an open WebSocket. */
+  sendWsPing(ws?: WebSocket): void {
+    this.requireOpenWs(ws).send(JSON.stringify({ type: "ping" }));
   }
 }

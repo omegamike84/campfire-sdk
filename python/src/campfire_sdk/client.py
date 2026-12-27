@@ -23,6 +23,7 @@ import websockets
 
 from campfire_sdk import crypto
 from campfire_sdk.models import (
+    VALID_PRESENCE_STATES,
     AvatarPreset,
     CekEnvelope,
     Channel,
@@ -51,6 +52,8 @@ from campfire_sdk.models import (
     MessageEnvelope,
     NexusDirectoryResponse,
     NexusEdge,
+    PresenceStatus,
+    ReadState,
     ServerCard,
     ServerInfo,
     ToyEvent,
@@ -537,6 +540,7 @@ class CampfireClient:
         self._channel_key_fetch_ts: OrderedDict[str, float] = OrderedDict()
         self._channel_key_fetch_inflight: dict[str, asyncio.Task[list[DeviceKey]]] = {}
         self._cache_eviction_gen: int = 0
+        self._active_ws: Any | None = None
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout,
@@ -2230,8 +2234,75 @@ class CampfireClient:
 
     async def accept_friend_request(self, peer_user_id: str) -> dict[str, Any]:
         return dict(
-            (await self._request("POST", f"/api/v1/friends/{peer_user_id}/accept")).json()
+            (
+                await self._request(
+                    "POST", f"/api/v1/friends/{quote(peer_user_id, safe='')}/accept"
+                )
+            ).json()
         )
+
+    async def remove_friend(self, peer_user_id: str) -> None:
+        """Remove an accepted friendship or decline/cancel a pending friend request."""
+        await self._request("DELETE", f"/api/v1/friends/{quote(peer_user_id, safe='')}")
+
+    async def block_user(self, peer_user_id: str) -> dict[str, Any]:
+        """Block a user (replaces caller's friendship row with ``blocked``)."""
+        return dict(
+            (
+                await self._request(
+                    "POST", f"/api/v1/friends/{quote(peer_user_id, safe='')}/block"
+                )
+            ).json()
+        )
+
+    async def unblock_user(self, peer_user_id: str) -> None:
+        """Remove the caller's block entry for ``peer_user_id``."""
+        await self._request("DELETE", f"/api/v1/friends/{quote(peer_user_id, safe='')}/block")
+
+    # ------------------------------------------------------------------
+    # Read States & Mute Controls
+    # ------------------------------------------------------------------
+
+    async def list_read_states(self) -> list[ReadState]:
+        """Return read states for all visible non-DM channels.
+
+        DM ``unread_count`` and ``muted`` values are returned by ``list_dms()``,
+        while ``mark_channel_read`` and ``set_channel_mute`` work on both regular
+        channels and DM channels.
+        """
+        rows = (await self._request("GET", "/api/v1/read-states")).json()
+        return [ReadState.from_dict(r) for r in rows]
+
+    async def mark_channel_read(
+        self,
+        channel_id: str,
+        *,
+        last_read_message_id: str | None = None,
+        muted: bool | None = None,
+    ) -> ReadState:
+        """Reset unread count and update ``last_read_message_id`` for a channel or DM."""
+        body: dict[str, Any] = {"last_read_message_id": last_read_message_id}
+        if muted is not None:
+            body["muted"] = bool(muted)
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/channels/{quote(channel_id, safe='')}/read",
+                json_body=body,
+            )
+        ).json()
+        return ReadState.from_dict(data)
+
+    async def set_channel_mute(self, channel_id: str, muted: bool) -> ReadState:
+        """Toggle mute state for a regular channel or DM channel."""
+        data = (
+            await self._request(
+                "PATCH",
+                f"/api/v1/channels/{quote(channel_id, safe='')}/mute",
+                json_body={"muted": bool(muted)},
+            )
+        ).json()
+        return ReadState.from_dict(data)
 
     async def list_avatar_presets(self) -> list[AvatarPreset]:
         rows = (await self._request("GET", "/api/v1/avatars/presets")).json()
@@ -2759,24 +2830,58 @@ class CampfireClient:
                 self.user_id = auth_frame["user_id"]
             if isinstance(auth_frame.get("device_id"), str):
                 self.device_id = auth_frame["device_id"]
-            yield auth_frame
+            self._active_ws = ws
+            try:
+                yield auth_frame
 
-            while stop_event is None or not stop_event.is_set():
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
-                except TimeoutError:
-                    await ws.send(json.dumps({"type": "ping"}))
-                    continue
-                raw_len = (
-                    len(raw)
-                    if isinstance(raw, (bytes, bytearray))
-                    else len(raw.encode("utf-8"))
-                )
-                if raw_len > MAX_WS_FRAME_BYTES:
-                    raise CampfireClientError(
-                        f"WebSocket frame exceeds maximum size of {MAX_WS_FRAME_BYTES} bytes"
+                while stop_event is None or not stop_event.is_set():
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
+                    except TimeoutError:
+                        await ws.send(json.dumps({"type": "ping"}))
+                        continue
+                    raw_len = (
+                        len(raw)
+                        if isinstance(raw, (bytes, bytearray))
+                        else len(raw.encode("utf-8"))
                     )
-                frame = json.loads(raw)
-                if isinstance(frame, dict):
-                    self.handle_ws_cache_event(frame)
-                    yield frame
+                    if raw_len > MAX_WS_FRAME_BYTES:
+                        raise CampfireClientError(
+                            f"WebSocket frame exceeds maximum size of {MAX_WS_FRAME_BYTES} bytes"
+                        )
+                    frame = json.loads(raw)
+                    if isinstance(frame, dict):
+                        self.handle_ws_cache_event(frame)
+                        yield frame
+            finally:
+                if self._active_ws is ws:
+                    self._active_ws = None
+
+    async def set_presence(self, status: PresenceStatus) -> None:
+        """Send an outbound ``presence`` control frame on the active WebSocket."""
+        if status not in VALID_PRESENCE_STATES:
+            raise ValueError(
+                f"Invalid presence status {status!r}; expected one of "
+                f"{sorted(VALID_PRESENCE_STATES)}"
+            )
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(json.dumps({"type": "presence", "status": status}))
+
+    async def reauth_ws(self, access_token: str | None = None) -> None:
+        """Send a ``reauth`` control frame on the active WebSocket with a fresh JWT."""
+        token = access_token if access_token is not None else self._access_token
+        if not isinstance(token, str) or not token.strip():
+            raise CampfireClientError("No access_token available for WebSocket re-authentication")
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(json.dumps({"type": "reauth", "token": token}))
+
+    async def send_ws_ping(self) -> None:
+        """Send a ``ping`` control frame on the active WebSocket."""
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(json.dumps({"type": "ping"}))

@@ -16,6 +16,7 @@ from campfire_sdk import (
     ActionButton,
     CampfireBot,
     CampfireClient,
+    CampfireClientError,
     CommandOption,
     CommandSpec,
     DeviceKey,
@@ -1493,3 +1494,164 @@ async def test_personal_ai_agent_mock_provider_and_signature_gate() -> None:
     assert compat_key not in echo_parsed.embed.description
     assert compat_key_enc not in echo_parsed.embed.description
     assert "[REDACTED_SECRET]" in echo_parsed.embed.description
+
+
+async def test_pager_friend_actions_read_states_and_ws_controls(monkeypatch) -> None:
+    calls: list[tuple[str, str, dict | None]] = []
+    peer_id = "peer/with space"
+    chan_id = "chan/with space"
+    msg_id = str(uuid4())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append((request.method, request.url.raw_path.decode("ascii"), body))
+        path = request.url.path
+        if request.method == "DELETE" and path.startswith("/api/v1/friends/"):
+            return httpx.Response(204)
+        if request.method == "POST" and path.endswith("/block"):
+            return httpx.Response(200, json={"id": str(uuid4()), "status": "blocked"})
+        if request.method == "GET" and path == "/api/v1/read-states":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "channel_id": "ch-1",
+                        "last_read_message_id": msg_id,
+                        "unread_count": 3,
+                        "muted": True,
+                        "updated_at": "2026-12-27T10:00:00+00:00",
+                    }
+                ],
+            )
+        if request.method == "POST" and path.endswith("/read"):
+            return httpx.Response(
+                200,
+                json={
+                    "channel_id": chan_id,
+                    "last_read_message_id": body["last_read_message_id"] if body else None,
+                    "unread_count": 0,
+                    "muted": bool(body.get("muted", False)) if body else False,
+                    "updated_at": "2026-12-27T10:01:00+00:00",
+                },
+            )
+        if request.method == "PATCH" and path.endswith("/mute"):
+            return httpx.Response(
+                200,
+                json={
+                    "channel_id": chan_id,
+                    "last_read_message_id": None,
+                    "unread_count": 0,
+                    "muted": bool(body["muted"]) if body else False,
+                    "updated_at": "2026-12-27T10:02:00+00:00",
+                },
+            )
+        return httpx.Response(404)
+
+    class _FakeWs:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+            self._incoming = [
+                json.dumps(
+                    {"type": "auth_ok", "user_id": "u-1", "device_id": "d-1", "presence": "online"}
+                ),
+                json.dumps({"type": "pong", "ts": "2026-12-27T10:03:00+00:00"}),
+            ]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def send(self, payload: str) -> None:
+            self.sent.append(json.loads(payload))
+
+        async def recv(self) -> str:
+            return self._incoming.pop(0)
+
+    fake_ws = _FakeWs()
+    import campfire_sdk.client as client_mod
+
+    monkeypatch.setattr(client_mod.websockets, "connect", lambda *a, **kw: fake_ws)
+
+    async with CampfireClient(
+        "https://campfire.test",
+        access_token="jwt-initial",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        await client.remove_friend(peer_id)
+        blk = await client.block_user(peer_id)
+        assert blk["status"] == "blocked"
+        await client.unblock_user(peer_id)
+
+        states = await client.list_read_states()
+        assert len(states) == 1
+        assert states[0].channel_id == "ch-1"
+        assert states[0].last_read_message_id == msg_id
+        assert states[0].unread_count == 3
+        assert states[0].muted is True
+
+        marked = await client.mark_channel_read(chan_id, last_read_message_id=msg_id)
+        assert marked.unread_count == 0
+        assert marked.last_read_message_id == msg_id
+        marked_muted = await client.mark_channel_read(
+            chan_id, last_read_message_id=None, muted=True
+        )
+        assert marked_muted.muted is True
+
+        muted = await client.set_channel_mute(chan_id, False)
+        assert muted.muted is False
+
+        # Verify outbound WS helpers reject when no WS is active
+        with pytest.raises(CampfireClientError):
+            await client.set_presence("idle")
+        with pytest.raises(CampfireClientError):
+            await client.reauth_ws()
+        with pytest.raises(CampfireClientError):
+            await client.send_ws_ping()
+        with pytest.raises(ValueError):
+            await client.set_presence("invisible")  # type: ignore[arg-type]
+
+        # Verify outbound WS control frames during active listen_ws
+        seen_events: list[dict] = []
+        ws_iter = client.listen_ws()
+        try:
+            async for evt in ws_iter:
+                seen_events.append(evt)
+                if evt["type"] == "auth_ok":
+                    await client.set_presence("idle")
+                    await client.set_presence("dnd")
+                    await client.reauth_ws()
+                    await client.reauth_ws("jwt-refreshed")
+                    await client.send_ws_ping()
+                elif evt["type"] == "pong":
+                    break
+        finally:
+            await ws_iter.aclose()
+
+        assert [e["type"] for e in seen_events] == ["auth_ok", "pong"]
+        assert fake_ws.sent == [
+            {"type": "auth", "token": "jwt-initial"},
+            {"type": "presence", "status": "idle"},
+            {"type": "presence", "status": "dnd"},
+            {"type": "reauth", "token": "jwt-initial"},
+            {"type": "reauth", "token": "jwt-refreshed"},
+            {"type": "ping"},
+        ]
+        # Active WS handle cleared after exiting listen_ws
+        with pytest.raises(CampfireClientError):
+            await client.send_ws_ping()
+
+    assert calls == [
+        ("DELETE", "/api/v1/friends/peer%2Fwith%20space", None),
+        ("POST", "/api/v1/friends/peer%2Fwith%20space/block", None),
+        ("DELETE", "/api/v1/friends/peer%2Fwith%20space/block", None),
+        ("GET", "/api/v1/read-states", None),
+        ("POST", "/api/v1/channels/chan%2Fwith%20space/read", {"last_read_message_id": msg_id}),
+        (
+            "POST",
+            "/api/v1/channels/chan%2Fwith%20space/read",
+            {"last_read_message_id": None, "muted": True},
+        ),
+        ("PATCH", "/api/v1/channels/chan%2Fwith%20space/mute", {"muted": False}),
+    ]

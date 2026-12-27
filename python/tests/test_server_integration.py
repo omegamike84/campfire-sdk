@@ -586,3 +586,93 @@ async def test_group_dm_lifecycle_and_e2ee_toy_event_roundtrip(tmp_path: Path) -
             await carol.close()
     finally:
         sqlite_db.dispose()
+
+
+async def test_pager_friend_lifecycle_and_read_states_integration(tmp_path: Path) -> None:
+    sqlite_db = _SqliteTestDb()
+    settings = Settings(
+        _env_file=None,
+        secret_key="66" * 32,
+        dev_mode=False,
+        community_name="SDK Pager Integration Test",
+        home_domain="camp.local",
+        require_invite=True,
+        uploads_dir=tmp_path / "uploads",
+        livekit_api_key="campfire-sdk-pager-lk-key",
+        livekit_api_secret="campfire-sdk-pager-livekit-secret-not-placeholder-32ch",
+        livekit_public_url="wss://camp.local/livekit",
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=sqlite_db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+        ws_hub=AppWsHub(),
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        alice = await _register_human(
+            transport, sqlite_db, username="alice", display_name="Alice", role="owner"
+        )
+        bob = await _register_human(
+            transport, sqlite_db, username="bob", display_name="Bob"
+        )
+        try:
+            # Friend request -> accept -> create DM -> mark read & mute
+            req = await alice.send_friend_request("bob")
+            assert req["status"] == "pending_out"
+            acc = await bob.accept_friend_request(alice.user_id)
+            assert acc["status"] == "accepted"
+
+            dm = await alice.create_dm(peer_user_id=bob.user_id)
+            await alice.create_epoch(dm.channel_id, 1, rotation_reason="initial")
+            await alice.wrap_and_upload_cek(dm.channel_id, 1)
+            dm_msg = await alice.send_message(dm.channel_id, "hello pager", epoch=1)
+
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://campfire.local"
+            ) as admin_http:
+                ch_resp = await admin_http.post(
+                    "/api/v1/channels",
+                    json={
+                        "name": "general",
+                        "type": "text",
+                        "creator_device_id": alice.device_id,
+                    },
+                    headers=alice._auth_headers(),
+                )
+                assert ch_resp.status_code == 201, ch_resp.text
+                gen_ch_id = ch_resp.json()["id"]
+
+            states = await alice.list_read_states()
+            assert any(s.channel_id == gen_ch_id for s in states)
+
+            # Mark DM channel read & muted
+            dm_read = await bob.mark_channel_read(
+                dm.channel_id, last_read_message_id=dm_msg["id"]
+            )
+            assert dm_read.channel_id == dm.channel_id
+            assert dm_read.last_read_message_id == dm_msg["id"]
+            assert dm_read.unread_count == 0
+
+            dm_muted = await bob.set_channel_mute(dm.channel_id, True)
+            assert dm_muted.muted is True
+            bob_dms = await bob.list_dms()
+            assert bob_dms[0].muted is True
+
+            # Block -> unblock -> re-request -> remove friend
+            blk = await alice.block_user(bob.user_id)
+            assert blk["status"] == "blocked"
+            await alice.unblock_user(bob.user_id)
+            assert await alice.list_friends() == []
+
+            await alice.send_friend_request("bob")
+            await bob.accept_friend_request(alice.user_id)
+            await alice.remove_friend(bob.user_id)
+            assert await alice.list_friends() == []
+            assert await bob.list_friends() == []
+        finally:
+            await alice.close()
+            await bob.close()
+    finally:
+        sqlite_db.dispose()

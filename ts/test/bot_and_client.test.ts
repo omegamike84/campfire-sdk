@@ -9,6 +9,7 @@ import { join } from "node:path";
 import {
   CampfireBot,
   CampfireClient,
+  CampfireClientError,
   TofuKeyMismatchError,
   TofuPinStore,
   buildCommandEnvelope,
@@ -1411,4 +1412,211 @@ test("personal AI agent mock provider E2EE reply, signature gate, and Gemini hea
   assert.equal((echoParsed.embed?.description ?? "").includes(compatKey), false);
   assert.equal((echoParsed.embed?.description ?? "").includes(compatKeyEnc), false);
   assert.ok((echoParsed.embed?.description ?? "").includes("[REDACTED_SECRET]"));
+});
+
+test("pager friend actions, read states, session refresh/logout, and WS control frames", async () => {
+  const calls: Array<{ method: string; path: string; body: unknown; auth: string | null }> = [];
+  const peerId = "peer/with space";
+  const chanId = "chan/with space";
+  const msgId = randomUUID();
+
+  const client = new CampfireClient("https://campfire.test", {
+    accessToken: "jwt-old",
+    refreshToken: "rt-old",
+    fetchImpl: async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      const auth =
+        init?.headers && !Array.isArray(init.headers)
+          ? ((init.headers as Record<string, string>).authorization ?? null)
+          : null;
+      calls.push({ method, path: url.pathname, body, auth });
+
+      if (method === "DELETE" && url.pathname.startsWith("/api/v1/friends/")) {
+        return new Response(null, { status: 204 });
+      }
+      if (method === "POST" && url.pathname.endsWith("/block")) {
+        return new Response(JSON.stringify({ id: randomUUID(), status: "blocked" }), {
+          status: 200,
+        });
+      }
+      if (method === "GET" && url.pathname === "/api/v1/read-states") {
+        return new Response(
+          JSON.stringify([
+            {
+              channel_id: "ch-1",
+              last_read_message_id: msgId,
+              unread_count: 5,
+              muted: true,
+              updated_at: "2026-12-27T10:00:00+00:00",
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url.pathname.endsWith("/read")) {
+        return new Response(
+          JSON.stringify({
+            channel_id: chanId,
+            last_read_message_id: body?.last_read_message_id ?? null,
+            unread_count: 0,
+            muted: Boolean(body?.muted ?? false),
+            updated_at: "2026-12-27T10:01:00+00:00",
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "PATCH" && url.pathname.endsWith("/mute")) {
+        return new Response(
+          JSON.stringify({
+            channel_id: chanId,
+            last_read_message_id: null,
+            unread_count: 0,
+            muted: Boolean(body?.muted ?? false),
+            updated_at: "2026-12-27T10:02:00+00:00",
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url.pathname === "/api/v1/auth/refresh") {
+        return new Response(
+          JSON.stringify({
+            access_token: "jwt-new",
+            refresh_token: "rt-new",
+            device_id: "dev-9",
+            user: { id: "user-9" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (method === "POST" && url.pathname === "/api/v1/auth/logout") {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("nf", { status: 404 });
+    },
+  });
+
+  await client.removeFriend(peerId);
+  const blk = await client.blockUser(peerId);
+  assert.equal(blk.status, "blocked");
+  await client.unblockUser(peerId);
+
+  const states = await client.listReadStates();
+  assert.equal(states.length, 1);
+  assert.equal(states[0].channel_id, "ch-1");
+  assert.equal(states[0].last_read_message_id, msgId);
+  assert.equal(states[0].unread_count, 5);
+  assert.equal(states[0].muted, true);
+
+  const marked = await client.markChannelRead(chanId, { lastReadMessageId: msgId });
+  assert.equal(marked.unread_count, 0);
+  assert.equal(marked.last_read_message_id, msgId);
+  const markedMuted = await client.markChannelRead(chanId, {
+    lastReadMessageId: null,
+    muted: true,
+  });
+  assert.equal(markedMuted.muted, true);
+
+  const muted = await client.setChannelMute(chanId, false);
+  assert.equal(muted.muted, false);
+
+  const refreshed = await client.refreshSession();
+  assert.equal(refreshed.access_token, "jwt-new");
+  assert.equal(client.deviceId, "dev-9");
+  assert.equal(client.userId, "user-9");
+
+  // Outbound WS helpers validate open state and presence status
+  assert.throws(() => client.setPresence("idle"), CampfireClientError);
+  assert.throws(() => client.reauthWs(), CampfireClientError);
+  assert.throws(() => client.sendWsPing(), CampfireClientError);
+  assert.throws(() => client.setPresence("invisible" as any), /Invalid presence status/);
+
+  const sentFrames: unknown[] = [];
+  const fakeWs = {
+    readyState: WebSocket.OPEN,
+    send(data: string) {
+      sentFrames.push(JSON.parse(data));
+    },
+  } as unknown as WebSocket;
+
+  client.setPresence("idle", fakeWs);
+  client.setPresence("dnd", fakeWs);
+  client.reauthWs(undefined, fakeWs);
+  client.reauthWs("jwt-override", fakeWs);
+  client.sendWsPing(fakeWs);
+  assert.deepEqual(sentFrames, [
+    { type: "presence", status: "idle" },
+    { type: "presence", status: "dnd" },
+    { type: "reauth", token: "jwt-new" },
+    { type: "reauth", token: "jwt-override" },
+    { type: "ping" },
+  ]);
+
+  const closedWs = {
+    readyState: WebSocket.CLOSED,
+    send() {},
+  } as unknown as WebSocket;
+  assert.throws(() => client.sendWsPing(closedWs), CampfireClientError);
+
+  await client.logout(true);
+  await assert.rejects(() => client.refreshSession(), CampfireClientError);
+  assert.throws(() => client.reauthWs(undefined, fakeWs), CampfireClientError);
+
+  assert.deepEqual(calls, [
+    {
+      method: "DELETE",
+      path: "/api/v1/friends/peer%2Fwith%20space",
+      body: null,
+      auth: "Bearer jwt-old",
+    },
+    {
+      method: "POST",
+      path: "/api/v1/friends/peer%2Fwith%20space/block",
+      body: null,
+      auth: "Bearer jwt-old",
+    },
+    {
+      method: "DELETE",
+      path: "/api/v1/friends/peer%2Fwith%20space/block",
+      body: null,
+      auth: "Bearer jwt-old",
+    },
+    {
+      method: "GET",
+      path: "/api/v1/read-states",
+      body: null,
+      auth: "Bearer jwt-old",
+    },
+    {
+      method: "POST",
+      path: "/api/v1/channels/chan%2Fwith%20space/read",
+      body: { last_read_message_id: msgId },
+      auth: "Bearer jwt-old",
+    },
+    {
+      method: "POST",
+      path: "/api/v1/channels/chan%2Fwith%20space/read",
+      body: { last_read_message_id: null, muted: true },
+      auth: "Bearer jwt-old",
+    },
+    {
+      method: "PATCH",
+      path: "/api/v1/channels/chan%2Fwith%20space/mute",
+      body: { muted: false },
+      auth: "Bearer jwt-old",
+    },
+    {
+      method: "POST",
+      path: "/api/v1/auth/refresh",
+      body: { refresh_token: "rt-old" },
+      auth: null,
+    },
+    {
+      method: "POST",
+      path: "/api/v1/auth/logout",
+      body: { all_devices: true },
+      auth: "Bearer jwt-new",
+    },
+  ]);
 });

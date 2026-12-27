@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 MessageKind = Literal["text", "embed", "command", "interactive", "toy_event"]
+PresenceStatus = Literal["online", "idle", "dnd"]
+VALID_PRESENCE_STATES: frozenset[str] = frozenset({"online", "idle", "dnd"})
 ButtonStyle = Literal["accent", "default", "danger", "primary", "secondary", "success"]
 CanonicalButtonStyle = Literal["accent", "default", "danger"]
 CommandOptionType = Literal["string", "integer", "boolean", "user", "channel"]
@@ -896,6 +899,31 @@ class DmThread:
     name_ciphertext_b64: str | None = None
     name_nonce_b64: str | None = None
     participants: tuple[DmParticipant, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReadState:
+    """Per-channel read marker, unread counter, and mute preference."""
+
+    channel_id: str
+    last_read_message_id: str | None = None
+    unread_count: int = 0
+    muted: bool = False
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ReadState:
+        return cls(
+            channel_id=str(data["channel_id"]),
+            last_read_message_id=(
+                str(data["last_read_message_id"])
+                if data.get("last_read_message_id") is not None
+                else None
+            ),
+            unread_count=int(data.get("unread_count", 0)),
+            muted=bool(data.get("muted", False)),
+            updated_at=str(data.get("updated_at", "")),
+        )
 
 
 @dataclass(frozen=True, slots=True)

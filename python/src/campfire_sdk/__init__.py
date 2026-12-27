@@ -15,6 +15,7 @@ from campfire_sdk.client import (
 from campfire_sdk.models import (
     TOY_ACTIONS,
     TOY_IDS,
+    VALID_PRESENCE_STATES,
     ActionButton,
     AttachmentSummary,
     AvatarPreset,
@@ -56,6 +57,8 @@ from campfire_sdk.models import (
     P2pFileOffer,
     P2pSignalEnvelope,
     P2pSignalType,
+    PresenceStatus,
+    ReadState,
     ServerCard,
     ServerInfo,
     ToyEvent,
@@ -75,6 +78,7 @@ from campfire_sdk.models import (
 __all__ = [
     "TOY_ACTIONS",
     "TOY_IDS",
+    "VALID_PRESENCE_STATES",
     "ActionButton",
     "AttachmentSummary",
     "AvatarPreset",
@@ -122,6 +126,8 @@ __all__ = [
     "P2pFileOffer",
     "P2pSignalEnvelope",
     "P2pSignalType",
+    "PresenceStatus",
+    "ReadState",
     "ServerCard",
     "ServerInfo",
     "TofuKeyMismatchError",
