@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 MessageKind = Literal["text", "embed", "command", "interactive", "toy_event"]
+PresenceStatus = Literal["online", "idle", "dnd"]
+VALID_PRESENCE_STATES: frozenset[str] = frozenset({"online", "idle", "dnd"})
 ButtonStyle = Literal["accent", "default", "danger", "primary", "secondary", "success"]
 CanonicalButtonStyle = Literal["accent", "default", "danger"]
 CommandOptionType = Literal["string", "integer", "boolean", "user", "channel"]
@@ -34,6 +38,170 @@ MAX_EMBED_FIELDS = 25
 MAX_ACTION_BUTTONS = 5
 MAX_EMBED_TEXT_LEN = 4096
 MAX_BODY_LEN = 16384
+
+ToyId = Literal["dice_tray", "turn_tracker", "whiteboard", "timer"]
+TOY_IDS: frozenset[str] = frozenset({"dice_tray", "turn_tracker", "whiteboard", "timer"})
+TOY_ACTIONS: dict[str, frozenset[str]] = {
+    "dice_tray": frozenset({"roll", "clear"}),
+    "turn_tracker": frozenset(
+        {"add", "remove", "sort_desc", "next", "set", "start", "advance", "reset", "clear"}
+    ),
+    "whiteboard": frozenset({"stroke", "undo", "clear"}),
+    "timer": frozenset({"start", "pause", "reset"}),
+}
+WHITEBOARD_COLOR_SLOTS: frozenset[str] = frozenset(
+    {"accent", "text_primary", "success", "warning", "danger"}
+)
+MAX_TOY_ACTION_LEN = 32
+MAX_TOY_DATA_BYTES = 8192
+MAX_TOY_DATA_DEPTH = 4
+MAX_TOY_SUMMARY_LEN = 512
+MAX_TOY_DICE_RESULTS = 100
+MAX_TOY_DICE_MODIFIER = 999
+MAX_TOY_DICE_HISTORY = 50
+MAX_TOY_TRACKER_ORDER = 32
+MIN_TOY_TRACKER_SCORE = -99
+MAX_TOY_TRACKER_SCORE = 999
+MAX_TOY_WHITEBOARD_STROKES = 200
+MAX_TOY_WHITEBOARD_POINTS = 128
+MAX_TOY_WHITEBOARD_WIDTH = 10
+MIN_TOY_TIMER_MS = 10_000
+MAX_TOY_TIMER_MS = 10_800_000
+_TOY_ACTION_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def _json_container_depth(value: Any, _depth: int = 0) -> int:
+    if isinstance(value, dict):
+        next_depth = _depth + 1
+        if next_depth > MAX_TOY_DATA_DEPTH:
+            raise ValueError(f"ToyEvent.data nesting depth exceeds {MAX_TOY_DATA_DEPTH}")
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError("ToyEvent.data keys must be strings")
+            _json_container_depth(v, next_depth)
+        return next_depth
+    if isinstance(value, list):
+        next_depth = _depth + 1
+        if next_depth > MAX_TOY_DATA_DEPTH:
+            raise ValueError(f"ToyEvent.data nesting depth exceeds {MAX_TOY_DATA_DEPTH}")
+        for item in value:
+            _json_container_depth(item, next_depth)
+        return next_depth
+    return _depth
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _parse_iso_to_ms(value: str) -> int:
+    iso = value.strip()
+    if iso.endswith(("Z", "z")):
+        iso = iso[:-1] + "+00:00"
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(round(dt.timestamp() * 1000))
+
+
+def _normalize_tracker_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    for alias, canonical in (
+        ("entry_id", "id"),
+        ("name", "label"),
+        ("initiative", "score"),
+    ):
+        if alias in out:
+            val = out.pop(alias)
+            if canonical not in out:
+                out[canonical] = val
+    return out
+
+
+def _normalize_toy_data(toy_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    out = dict(data)
+    if toy_id == "turn_tracker":
+        if isinstance(out.get("order"), list):
+            out["order"] = [
+                _normalize_tracker_entry(item) if isinstance(item, dict) else item
+                for item in out["order"]
+            ]
+        out = _normalize_tracker_entry(out)
+    elif toy_id == "timer" and "ends_at_ms" not in out and "ends_at" in out:
+        raw_ends_at = out.pop("ends_at")
+        if raw_ends_at is None:
+            out["ends_at_ms"] = None
+        elif _is_strict_int(raw_ends_at):
+            out["ends_at_ms"] = raw_ends_at
+        elif isinstance(raw_ends_at, str):
+            out["ends_at_ms"] = _parse_iso_to_ms(raw_ends_at)
+        else:
+            raise ValueError("timer.ends_at must be an ISO-8601 string, integer ms, or null")
+    return out
+
+
+def _validate_tracker_entry(entry: dict[str, Any]) -> None:
+    for id_key in ("id", "entry_id"):
+        if id_key in entry and not isinstance(entry[id_key], str):
+            raise ValueError(f"turn_tracker.{id_key} must be a string")
+    for label_key in ("label", "name"):
+        if label_key in entry and not isinstance(entry[label_key], str):
+            raise ValueError(f"turn_tracker.{label_key} must be a string")
+    for score_key in ("score", "initiative"):
+        if score_key in entry:
+            score = entry[score_key]
+            if not _is_strict_int(score) or not (
+                MIN_TOY_TRACKER_SCORE <= score <= MAX_TOY_TRACKER_SCORE
+            ):
+                raise ValueError(
+                    f"turn_tracker.{score_key} must be an int in "
+                    f"{MIN_TOY_TRACKER_SCORE}..{MAX_TOY_TRACKER_SCORE}"
+                )
+
+
+def _validate_whiteboard_stroke(stroke: dict[str, Any]) -> None:
+    if "color_slot" in stroke:
+        slot = stroke["color_slot"]
+        if not isinstance(slot, str) or slot not in WHITEBOARD_COLOR_SLOTS:
+            raise ValueError(
+                f"whiteboard.color_slot must be one of {sorted(WHITEBOARD_COLOR_SLOTS)}, "
+                f"got {slot!r}"
+            )
+    if "color" in stroke and (
+        not isinstance(stroke["color"], str) or not _HEX_COLOR_RE.fullmatch(stroke["color"])
+    ):
+        raise ValueError(f"whiteboard.color must be #RRGGBB hex, got {stroke['color']!r}")
+    if "width" in stroke:
+        w = stroke["width"]
+        if not _is_finite_number(w) or not (1 <= float(w) <= MAX_TOY_WHITEBOARD_WIDTH):
+            raise ValueError(f"whiteboard.width must be 1..{MAX_TOY_WHITEBOARD_WIDTH}")
+    if "points" in stroke:
+        pts = stroke["points"]
+        if not isinstance(pts, list) or len(pts) > MAX_TOY_WHITEBOARD_POINTS:
+            raise ValueError(
+                f"whiteboard.points must be a list of <= {MAX_TOY_WHITEBOARD_POINTS} points"
+            )
+        for pt in pts:
+            if (
+                not isinstance(pt, list)
+                or len(pt) != 2
+                or not _is_finite_number(pt[0])
+                or not _is_finite_number(pt[1])
+            ):
+                raise ValueError(
+                    "whiteboard.points entries must be [x, y] finite number pairs"
+                )
+            x, y = float(pt[0]), float(pt[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError("whiteboard.points coordinates must be in [0.0..1.0]")
 
 
 def _validate_hex_color(color: str | None) -> str | None:
@@ -216,6 +384,166 @@ class CommandSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ToyEvent:
+    """Validated E2EE interactive room toy event (PROTOCOL.md v0.8)."""
+
+    toy_id: ToyId
+    action: str
+    data: dict[str, Any] = field(default_factory=dict)
+    summary_body: str = ""
+
+    def __post_init__(self) -> None:
+        if self.toy_id not in TOY_IDS:
+            raise ValueError(
+                f"Invalid ToyEvent.toy_id: {self.toy_id!r}; expected one of {sorted(TOY_IDS)}"
+            )
+        if not _TOY_ACTION_RE.fullmatch(self.action) or len(self.action) > MAX_TOY_ACTION_LEN:
+            raise ValueError(f"Invalid ToyEvent.action: {self.action!r}")
+        allowed_actions = TOY_ACTIONS[self.toy_id]
+        if self.action not in allowed_actions:
+            raise ValueError(
+                f"Invalid action {self.action!r} for toy {self.toy_id!r}; "
+                f"expected one of {sorted(allowed_actions)}"
+            )
+        if not isinstance(self.data, dict):
+            raise ValueError("ToyEvent.data must be a dict")
+        if len(self.summary_body) > MAX_TOY_SUMMARY_LEN:
+            raise ValueError(f"ToyEvent.summary_body must be <= {MAX_TOY_SUMMARY_LEN} chars")
+
+        _json_container_depth(self.data)
+        try:
+            encoded = json.dumps(
+                self.data,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"ToyEvent.data must be valid finite JSON: {exc}") from exc
+        if len(encoded) > MAX_TOY_DATA_BYTES:
+            raise ValueError(f"ToyEvent.data exceeds {MAX_TOY_DATA_BYTES} bytes")
+
+        self._validate_toy_fields()
+
+    def _validate_toy_fields(self) -> None:
+        d = self.data
+        if self.toy_id == "dice_tray":
+            if "results" in d:
+                results = d["results"]
+                if not isinstance(results, list) or len(results) > MAX_TOY_DICE_RESULTS:
+                    raise ValueError(
+                        f"dice_tray.results must be a list of <= {MAX_TOY_DICE_RESULTS} ints"
+                    )
+                if not all(_is_strict_int(r) for r in results):
+                    raise ValueError("dice_tray.results entries must be integers")
+            if "modifier" in d:
+                mod = d["modifier"]
+                if not _is_strict_int(mod) or not (
+                    -MAX_TOY_DICE_MODIFIER <= mod <= MAX_TOY_DICE_MODIFIER
+                ):
+                    raise ValueError(
+                        f"dice_tray.modifier must be an int in "
+                        f"-{MAX_TOY_DICE_MODIFIER}..{MAX_TOY_DICE_MODIFIER}"
+                    )
+            if "total" in d:
+                total = d["total"]
+                if not _is_strict_int(total):
+                    raise ValueError("dice_tray.total must be an integer")
+                if "results" in d:
+                    expected = sum(d["results"]) + d.get("modifier", 0)
+                    if total != expected:
+                        raise ValueError(
+                            f"dice_tray.total mismatch: expected {expected}, got {total}"
+                        )
+            if "history" in d:
+                history = d["history"]
+                if not isinstance(history, list) or len(history) > MAX_TOY_DICE_HISTORY:
+                    raise ValueError(
+                        f"dice_tray.history must be a list of <= {MAX_TOY_DICE_HISTORY} entries"
+                    )
+        elif self.toy_id == "turn_tracker":
+            if "order" in d:
+                order = d["order"]
+                if not isinstance(order, list) or len(order) > MAX_TOY_TRACKER_ORDER:
+                    raise ValueError(
+                        f"turn_tracker.order must be a list of <= {MAX_TOY_TRACKER_ORDER} entries"
+                    )
+                for item in order:
+                    if not isinstance(item, dict):
+                        raise ValueError("turn_tracker.order entries must be objects")
+                    _validate_tracker_entry(item)
+            _validate_tracker_entry(d)
+            if "active_index" in d and (
+                not _is_strict_int(d["active_index"]) or d["active_index"] < 0
+            ):
+                raise ValueError("turn_tracker.active_index must be a non-negative integer")
+            if "round" in d and (not _is_strict_int(d["round"]) or d["round"] < 1):
+                raise ValueError("turn_tracker.round must be an integer >= 1")
+        elif self.toy_id == "whiteboard":
+            _validate_whiteboard_stroke(d)
+            if "strokes" in d:
+                strokes = d["strokes"]
+                if not isinstance(strokes, list) or len(strokes) > MAX_TOY_WHITEBOARD_STROKES:
+                    raise ValueError(
+                        f"whiteboard.strokes must be a list of <= "
+                        f"{MAX_TOY_WHITEBOARD_STROKES} strokes"
+                    )
+                for stroke in strokes:
+                    if not isinstance(stroke, dict):
+                        raise ValueError("whiteboard.strokes entries must be objects")
+                    _validate_whiteboard_stroke(stroke)
+        elif self.toy_id == "timer":
+            if "duration_ms" in d:
+                dur = d["duration_ms"]
+                if not _is_strict_int(dur) or not (MIN_TOY_TIMER_MS <= dur <= MAX_TOY_TIMER_MS):
+                    raise ValueError(
+                        f"timer.duration_ms must be an int in "
+                        f"{MIN_TOY_TIMER_MS}..{MAX_TOY_TIMER_MS}"
+                    )
+            if "remaining_ms" in d:
+                rem = d["remaining_ms"]
+                if not _is_strict_int(rem) or not (0 <= rem <= MAX_TOY_TIMER_MS):
+                    raise ValueError(f"timer.remaining_ms must be an int in 0..{MAX_TOY_TIMER_MS}")
+            if "ends_at_ms" in d:
+                ends_at_ms = d["ends_at_ms"]
+                if ends_at_ms is not None and (not _is_strict_int(ends_at_ms) or ends_at_ms < 0):
+                    raise ValueError("timer.ends_at_ms must be a non-negative integer or null")
+            if "ends_at" in d:
+                ends_at = d["ends_at"]
+                if ends_at is not None:
+                    if isinstance(ends_at, str):
+                        _parse_iso_to_ms(ends_at)
+                    elif not _is_strict_int(ends_at) or ends_at < 0:
+                        raise ValueError(
+                            "timer.ends_at must be an ISO-8601 string, non-negative int, or null"
+                        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "toy_id": self.toy_id,
+            "action": self.action,
+            "data": dict(self.data),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], *, summary_body: str = "") -> ToyEvent:
+        toy_id = raw.get("toy_id")
+        action = raw.get("action")
+        data = raw.get("data", {})
+        if not isinstance(toy_id, str) or not isinstance(action, str):
+            raise ValueError("ToyEvent requires string 'toy_id' and 'action'")
+        if not isinstance(data, dict):
+            raise ValueError("ToyEvent.data must be a dict")
+        normalized = _normalize_toy_data(toy_id, data)
+        return cls(
+            toy_id=toy_id,  # type: ignore[arg-type]
+            action=action,
+            data=normalized,
+            summary_body=summary_body,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MessageEnvelope:
     """Versioned client-side JSON envelope decrypted from message ciphertext."""
 
@@ -227,6 +555,7 @@ class MessageEnvelope:
     command: str | None = None
     args: dict[str, Any] | str = field(default_factory=dict)
     interaction: dict[str, Any] | None = None
+    toy: ToyEvent | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     def to_bytes(self) -> bytes:
@@ -243,6 +572,8 @@ class MessageEnvelope:
             obj["args"] = self.args
         if self.interaction is not None:
             obj["interaction"] = self.interaction
+        if self.toy is not None:
+            obj["toy"] = self.toy.to_dict()
         return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
@@ -297,6 +628,16 @@ def build_interactive_envelope(
     )
 
 
+def build_toy_event_envelope(toy_event: ToyEvent) -> MessageEnvelope:
+    """Build an E2EE ``kind='toy_event'`` envelope for a validated ``ToyEvent``."""
+    return MessageEnvelope(
+        v=1,
+        kind="toy_event",
+        body=toy_event.summary_body,
+        toy=toy_event,
+    )
+
+
 def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
     """Parse a decrypted message JSON envelope with plain-``body`` fallback."""
     text = plaintext.decode("utf-8", errors="replace")
@@ -331,6 +672,30 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
     args: dict[str, Any] | str = raw_args if isinstance(raw_args, (str, dict)) else {}
     raw_interaction = data.get("interaction")
     interaction = raw_interaction if isinstance(raw_interaction, dict) else None
+    toy: ToyEvent | None = None
+    if kind == "toy_event":
+        raw_toy = data.get("toy")
+        if isinstance(raw_toy, dict):
+            try:
+                toy = ToyEvent.from_dict(raw_toy, summary_body=body)
+            except (KeyError, ValueError, TypeError):
+                toy = None
+        elif isinstance(raw_toy, str) and raw_toy in TOY_IDS:
+            default_action = "roll" if raw_toy == "dice_tray" else ""
+            raw_action = str(data.get("action") or default_action)
+            toy_data = {
+                k: v for k, v in data.items() if k not in {"v", "kind", "body", "toy", "action"}
+            }
+            try:
+                normalized = _normalize_toy_data(raw_toy, toy_data)
+                toy = ToyEvent(
+                    toy_id=raw_toy,  # type: ignore[arg-type]
+                    action=raw_action,
+                    data=normalized,
+                    summary_body=body,
+                )
+            except (KeyError, ValueError, TypeError):
+                toy = None
     return MessageEnvelope(
         v=v,
         kind=kind,
@@ -340,6 +705,7 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
         command=command,
         args=args,
         interaction=interaction,
+        toy=toy,
         raw=data,
     )
 
@@ -355,6 +721,94 @@ class ServerInfo:
     require_invite: bool = True
     capabilities: tuple[str, ...] = ()
     scene_ids: tuple[str, ...] = ()
+    home_domain: str = "campfire.local"
+    federation_enabled: bool = False
+    dm_federation_policy: str = "peered_only"
+
+
+@dataclass(frozen=True, slots=True)
+class WellKnownServerInfo:
+    domain: str
+    api_base_url: str
+    api_version: str
+    pqc_suite_version: str
+    server_sig_fingerprint_sha384: str
+    federation_enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FederationPeer:
+    domain: str
+    community_name: str
+    fingerprint_sha384: str
+    status: str
+    allow_campfires: bool
+    allow_text_channels: bool
+    allow_stream_broadcast: bool
+    max_concurrent_guests: int
+
+
+@dataclass(frozen=True, slots=True)
+class UserPublic:
+    id: str
+    username: str
+    display_name: str
+    home_domain: str
+    handle: str
+    role: str
+    is_bot: bool = False
+    is_remote: bool = False
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
+    mfa_enabled: bool = False
+    default_avatar_preset_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GuestPassportResponse:
+    passport: str
+    target_domain: str
+    expires_in_seconds: int
+    exp: int
+    jti: str
+
+
+@dataclass(frozen=True, slots=True)
+class GuestChannelSummary:
+    id: str
+    name: str
+    type: str
+    federation_access: str
+    current_key_epoch: int
+    max_occupants: int
+    scene_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GuestExchangeResponse:
+    access_token: str
+    expires_in_seconds: int
+    user: UserPublic
+    device_id: str
+    peer_domain: str
+    accessible_channels: tuple[GuestChannelSummary, ...] = ()
+    allow_stream_broadcast: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GuestChannelEnterResponse:
+    channel_id: str
+    min_epoch: int
+    current_key_epoch: int
+    cek_rotation_required: bool
+    expires_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class GuestChannelLeaveResponse:
+    channel_id: str
+    left: bool
+    cek_rotation_required: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +820,12 @@ class DeviceKey:
     dk_kem_pub: bytes
     device_self_sig: bytes
     fingerprint_sha384: str
+    is_bot: bool = False
+    home_domain: str | None = None
+    is_guest: bool = False
+
+
+ChannelDeviceKeyPublic = DeviceKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +840,7 @@ class Channel:
     occupant_count: int = 0
     scene_id: str | None = None
     theme_tag: str | None = None
+    is_listed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +872,17 @@ class DecryptedMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class DmParticipant:
+    id: str
+    username: str
+    handle: str
+    display_name: str
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
+    presence: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class DmThread:
     dm_id: str
     channel_id: str
@@ -422,6 +894,36 @@ class DmThread:
     unread_count: int = 0
     muted: bool = False
     last_message_at: str | None = None
+    is_group: bool = False
+    owner_id: str | None = None
+    name_ciphertext_b64: str | None = None
+    name_nonce_b64: str | None = None
+    participants: tuple[DmParticipant, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReadState:
+    """Per-channel read marker, unread counter, and mute preference."""
+
+    channel_id: str
+    last_read_message_id: str | None = None
+    unread_count: int = 0
+    muted: bool = False
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ReadState:
+        return cls(
+            channel_id=str(data["channel_id"]),
+            last_read_message_id=(
+                str(data["last_read_message_id"])
+                if data.get("last_read_message_id") is not None
+                else None
+            ),
+            unread_count=int(data.get("unread_count", 0)),
+            muted=bool(data.get("muted", False)),
+            updated_at=str(data.get("updated_at", "")),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -465,3 +967,348 @@ class BotInteraction:
     message_id: str | None = None
     epoch: int = 1
     data: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: "The Campsite" Discovery Graph & Nexus Models
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ListedRoomSummary:
+    channel_id: str
+    name: str
+    type: str
+    scene_id: str | None
+    theme_tag: str | None
+    federation_access: str
+    occupant_count: int
+    max_occupants: int
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ListedRoomSummary:
+        return cls(
+            channel_id=str(data["channel_id"]),
+            name=str(data["name"]),
+            type=str(data["type"]),
+            scene_id=str(data["scene_id"]) if data.get("scene_id") is not None else None,
+            theme_tag=str(data["theme_tag"]) if data.get("theme_tag") is not None else None,
+            federation_access=str(data["federation_access"]),
+            occupant_count=int(data["occupant_count"]),
+            max_occupants=int(data["max_occupants"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ServerCard:
+    schema_version: int
+    domain: str
+    api_base_url: str
+    community_name: str
+    description: str
+    tags: tuple[str, ...]
+    public_link: str | None
+    require_invite: bool
+    server_sig_public_key: str
+    server_sig_fingerprint_sha384: str
+    listed_rooms: tuple[ListedRoomSummary, ...]
+    linked_portals: tuple[str, ...]
+    issued_at: str
+    expires_at: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ServerCard:
+        return cls(
+            schema_version=int(data["schema_version"]),
+            domain=str(data["domain"]),
+            api_base_url=str(data["api_base_url"]),
+            community_name=str(data["community_name"]),
+            description=str(data["description"]),
+            tags=tuple(str(t) for t in data.get("tags", ())),
+            public_link=(
+                str(data["public_link"]) if data.get("public_link") is not None else None
+            ),
+            require_invite=bool(data["require_invite"]),
+            server_sig_public_key=str(data["server_sig_public_key"]),
+            server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
+            listed_rooms=tuple(
+                ListedRoomSummary.from_dict(r) for r in data.get("listed_rooms", ())
+            ),
+            linked_portals=tuple(str(p) for p in data.get("linked_portals", ())),
+            issued_at=str(data["issued_at"]),
+            expires_at=str(data["expires_at"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedServerCard:
+    """Server Card envelope container; check ``signature_verified`` when verify=False."""
+
+    domain: str
+    card: ServerCard
+    signature: str
+    fingerprint_sha384: str
+    issued_at: datetime
+    expires_at: datetime
+    raw_card: dict[str, Any] = field(default_factory=dict)
+    signature_verified: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryCardEntry:
+    hop_distance: int
+    card: ServerCard
+    signature: str
+    verified: VerifiedServerCard | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryResponse:
+    local_card: VerifiedServerCard | None
+    cards: tuple[DirectoryCardEntry, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class NexusEdge:
+    source: str
+    target: str
+
+
+@dataclass(frozen=True, slots=True)
+class NexusDirectoryResponse:
+    cards: tuple[VerifiedServerCard, ...]
+    edges: tuple[NexusEdge, ...]
+    total: int
+    generated_at: str
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.8: DM Calling, Federated DM Attachments & P2P File Transfer Models
+# ---------------------------------------------------------------------------
+
+DmCallType = Literal["audio", "video"]
+DmCallStatus = Literal["ringing", "active", "ended"]
+P2pSignalType = Literal[
+    "offer",
+    "accept",
+    "decline",
+    "cancel",
+    "sdp_offer",
+    "sdp_answer",
+    "ice_candidate",
+]
+_HEX_SHA384_LOWER_RE = re.compile(r"^[0-9a-f]{96}$")
+
+
+@dataclass(frozen=True, slots=True)
+class AttachmentSummary:
+    """Opaque encrypted attachment summary hydrated on messages (zero filename/MIME)."""
+
+    attachment_id: str
+    ciphertext_byte_size: int
+    has_preview: bool
+    origin_domain: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AttachmentSummary:
+        return cls(
+            attachment_id=str(data["attachment_id"]),
+            ciphertext_byte_size=int(data["ciphertext_byte_size"]),
+            has_preview=bool(data.get("has_preview", False)),
+            origin_domain=(
+                str(data["origin_domain"]) if data.get("origin_domain") is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallState:
+    """Public state for an active or ringing 1:1, Group, or Federated DM call."""
+
+    call_id: str
+    dm_id: str
+    initiator_id: str
+    initiator_handle: str
+    call_type: DmCallType
+    status: str
+    host_domain: str
+    host_api_base_url: str
+    is_federated: bool
+    is_group: bool
+    ring_expires_in_seconds: float
+    ringing_user_ids: tuple[str, ...] = ()
+    accepted_user_ids: tuple[str, ...] = ()
+    declined_user_ids: tuple[str, ...] = ()
+    created_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DmCallState:
+        return cls(
+            call_id=str(data["call_id"]),
+            dm_id=str(data["dm_id"]),
+            initiator_id=str(data["initiator_id"]),
+            initiator_handle=str(data["initiator_handle"]),
+            call_type=str(data["call_type"]),  # type: ignore[arg-type]
+            status=str(data["status"]),
+            host_domain=str(data["host_domain"]),
+            host_api_base_url=str(data["host_api_base_url"]),
+            is_federated=bool(data.get("is_federated", False)),
+            is_group=bool(data.get("is_group", False)),
+            ring_expires_in_seconds=float(data.get("ring_expires_in_seconds", 0.0)),
+            ringing_user_ids=tuple(str(u) for u in data.get("ringing_user_ids", ())),
+            accepted_user_ids=tuple(str(u) for u in data.get("accepted_user_ids", ())),
+            declined_user_ids=tuple(str(u) for u in data.get("declined_user_ids", ())),
+            created_at=str(data.get("created_at", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FederatedCallJoinInfo:
+    """Remote host join parameters + scoped ``cfp1.`` Guest Passport for federated DM calls."""
+
+    host_domain: str
+    host_api_base_url: str
+    passport: str
+    dm_id: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FederatedCallJoinInfo:
+        return cls(
+            host_domain=str(data["host_domain"]),
+            host_api_base_url=str(data["host_api_base_url"]),
+            passport=str(data["passport"]),
+            dm_id=str(data["dm_id"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallAcceptResult:
+    call: DmCallState
+    federated_join: FederatedCallJoinInfo | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallActionResult:
+    call: DmCallState
+    ended: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DmCallJoinResult:
+    livekit_url: str
+    token: str
+    room_name: str
+    expires_in_seconds: int
+    reservation_expires_in_seconds: int
+    current_key_epoch: int
+    mek: bytes | None = None
+    is_federated: bool = False
+    host_domain: str | None = None
+    room_snapshot: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class IceServerConfig:
+    """STUN/TURN ICE server entry returned by ``GET /api/v1/p2p/ice-servers``."""
+
+    urls: tuple[str, ...]
+    username: str | None = None
+    credential: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> IceServerConfig:
+        return cls(
+            urls=tuple(str(u) for u in data.get("urls", ())),
+            username=str(data["username"]) if data.get("username") is not None else None,
+            credential=str(data["credential"]) if data.get("credential") is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class P2pSignalEnvelope:
+    """Ephemeral Hybrid PQ-signed ``campfire-p2p-file-v1`` signaling envelope."""
+
+    dm_id: str
+    transfer_id: str
+    sender_user_id: str
+    sender_device_id: str
+    target_user_id: str
+    signal_type: P2pSignalType
+    epoch: int
+    nonce: str
+    ciphertext: str
+    sender_sig: str
+    target_device_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> P2pSignalEnvelope:
+        return cls(
+            dm_id=str(data["dm_id"]),
+            transfer_id=str(data["transfer_id"]),
+            sender_user_id=str(data["sender_user_id"]),
+            sender_device_id=str(data["sender_device_id"]),
+            target_user_id=str(data["target_user_id"]),
+            signal_type=str(data["signal_type"]),  # type: ignore[arg-type]
+            epoch=int(data["epoch"]),
+            nonce=str(data["nonce"]),
+            ciphertext=str(data["ciphertext"]),
+            sender_sig=str(data["sender_sig"]),
+            target_device_id=(
+                str(data["target_device_id"])
+                if data.get("target_device_id") is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class P2pFileOffer:
+    """E2EE file transfer offer payload carried inside a ``campfire-p2p-file-v1`` signal."""
+
+    transfer_id: str
+    filename: str
+    size_bytes: int
+    sha384: str
+    file_key_b64: str
+    mime: str = "application/octet-stream"
+    chunk_size: int = 65536
+
+    def __post_init__(self) -> None:
+        if not self.transfer_id or "|" in self.transfer_id:
+            raise ValueError("P2pFileOffer.transfer_id must be non-empty and contain no '|'")
+        if _is_strict_int(self.size_bytes) is False or self.size_bytes < 0:
+            raise ValueError(
+                f"P2pFileOffer.size_bytes must be an int >= 0, got {self.size_bytes!r}"
+            )
+        if _is_strict_int(self.chunk_size) is False or self.chunk_size < 1:
+            raise ValueError(
+                f"P2pFileOffer.chunk_size must be an int >= 1, got {self.chunk_size!r}"
+            )
+        if not _HEX_SHA384_LOWER_RE.fullmatch(self.sha384):
+            raise ValueError("P2pFileOffer.sha384 must be 96 lowercase hex chars")
+        if not self.file_key_b64:
+            raise ValueError("P2pFileOffer.file_key_b64 must be non-empty")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "transfer_id": self.transfer_id,
+            "filename": self.filename,
+            "size_bytes": self.size_bytes,
+            "sha384": self.sha384,
+            "file_key_b64": self.file_key_b64,
+            "mime": self.mime,
+            "chunk_size": self.chunk_size,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> P2pFileOffer:
+        return cls(
+            transfer_id=str(data["transfer_id"]),
+            filename=str(data.get("filename", "file.bin")),
+            size_bytes=int(data["size_bytes"]),
+            sha384=str(data["sha384"]),
+            file_key_b64=str(data["file_key_b64"]),
+            mime=str(data.get("mime", "application/octet-stream")),
+            chunk_size=int(data.get("chunk_size", 65536)),
+        )

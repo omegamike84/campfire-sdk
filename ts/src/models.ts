@@ -5,6 +5,12 @@
  */
 
 export type MessageKind = "text" | "embed" | "command" | "interactive" | "toy_event";
+export type PresenceStatus = "online" | "idle" | "dnd";
+export const VALID_PRESENCE_STATES: ReadonlySet<string> = new Set([
+  "online",
+  "idle",
+  "dnd",
+]);
 export type CanonicalButtonStyle = "accent" | "default" | "danger";
 export type ButtonStyle = CanonicalButtonStyle | "primary" | "secondary" | "success";
 export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "channel";
@@ -28,9 +34,365 @@ export const MAX_ACTION_BUTTONS = 5;
 export const MAX_EMBED_TEXT_LEN = 4096;
 export const MAX_BODY_LEN = 16384;
 
+export type ToyId = "dice_tray" | "turn_tracker" | "whiteboard" | "timer";
+export const TOY_IDS: ReadonlySet<string> = new Set<string>([
+  "dice_tray",
+  "turn_tracker",
+  "whiteboard",
+  "timer",
+]);
+export const TOY_ACTIONS: Readonly<Record<ToyId, ReadonlySet<string>>> = {
+  dice_tray: new Set(["roll", "clear"]),
+  turn_tracker: new Set([
+    "add",
+    "remove",
+    "sort_desc",
+    "next",
+    "set",
+    "start",
+    "advance",
+    "reset",
+    "clear",
+  ]),
+  whiteboard: new Set(["stroke", "undo", "clear"]),
+  timer: new Set(["start", "pause", "reset"]),
+};
+export const WHITEBOARD_COLOR_SLOTS: ReadonlySet<string> = new Set([
+  "accent",
+  "text_primary",
+  "success",
+  "warning",
+  "danger",
+]);
+export const MAX_TOY_ACTION_LEN = 32;
+export const MAX_TOY_DATA_BYTES = 8192;
+export const MAX_TOY_DATA_DEPTH = 4;
+export const MAX_TOY_SUMMARY_LEN = 512;
+export const MAX_TOY_DICE_RESULTS = 100;
+export const MAX_TOY_DICE_MODIFIER = 999;
+export const MAX_TOY_DICE_HISTORY = 50;
+export const MAX_TOY_TRACKER_ORDER = 32;
+export const MIN_TOY_TRACKER_SCORE = -99;
+export const MAX_TOY_TRACKER_SCORE = 999;
+export const MAX_TOY_WHITEBOARD_STROKES = 200;
+export const MAX_TOY_WHITEBOARD_POINTS = 128;
+export const MAX_TOY_WHITEBOARD_WIDTH = 10;
+export const MIN_TOY_TIMER_MS = 10_000;
+export const MAX_TOY_TIMER_MS = 10_800_000;
+
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const COMMAND_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 const CUSTOM_ID_RE = /^[a-zA-Z0-9_:.+-]{1,128}$/;
+const TOY_ACTION_RE = /^[a-z0-9_-]{1,32}$/;
+
+function checkJsonContainerDepth(value: unknown, depth = 0): number {
+  if (Array.isArray(value)) {
+    const nextDepth = depth + 1;
+    if (nextDepth > MAX_TOY_DATA_DEPTH) {
+      throw new Error(`ToyEvent.data nesting depth exceeds ${MAX_TOY_DATA_DEPTH}`);
+    }
+    for (const item of value) {
+      checkJsonContainerDepth(item, nextDepth);
+    }
+    return nextDepth;
+  }
+  if (value !== null && typeof value === "object") {
+    const nextDepth = depth + 1;
+    if (nextDepth > MAX_TOY_DATA_DEPTH) {
+      throw new Error(`ToyEvent.data nesting depth exceeds ${MAX_TOY_DATA_DEPTH}`);
+    }
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      checkJsonContainerDepth(v, nextDepth);
+    }
+    return nextDepth;
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new Error("ToyEvent.data must contain only finite JSON numbers");
+  }
+  return depth;
+}
+
+export interface ToyEvent {
+  toy_id: ToyId;
+  action: string;
+  data: Record<string, unknown>;
+  summary_body?: string;
+}
+
+export function validateToyId(toyId: string): asserts toyId is ToyId {
+  if (!TOY_IDS.has(toyId)) {
+    throw new Error(
+      `Invalid ToyEvent.toy_id: ${toyId}; expected one of ${[...TOY_IDS].sort().join(", ")}`,
+    );
+  }
+}
+
+function parseIsoToMs(value: string): number {
+  const parsed = Date.parse(value.trim());
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid ISO-8601 timestamp for timer.ends_at: ${value}`);
+  }
+  return Math.round(parsed);
+}
+
+function normalizeTrackerEntry(entry: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...entry };
+  const aliases: ReadonlyArray<[string, string]> = [
+    ["entry_id", "id"],
+    ["name", "label"],
+    ["initiative", "score"],
+  ];
+  for (const [alias, canonical] of aliases) {
+    if (alias in out) {
+      const val = out[alias];
+      delete out[alias];
+      if (!(canonical in out)) {
+        out[canonical] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeToyData(toyId: string, data: Record<string, unknown>): Record<string, unknown> {
+  let out: Record<string, unknown> = { ...data };
+  if (toyId === "turn_tracker") {
+    if (Array.isArray(out.order)) {
+      out.order = out.order.map((item) =>
+        item !== null && typeof item === "object" && !Array.isArray(item)
+          ? normalizeTrackerEntry(item as Record<string, unknown>)
+          : item,
+      );
+    }
+    out = normalizeTrackerEntry(out);
+  } else if (toyId === "timer" && !("ends_at_ms" in out) && "ends_at" in out) {
+    const rawEndsAt = out.ends_at;
+    delete out.ends_at;
+    if (rawEndsAt === null) {
+      out.ends_at_ms = null;
+    } else if (typeof rawEndsAt === "number" && Number.isInteger(rawEndsAt)) {
+      out.ends_at_ms = rawEndsAt;
+    } else if (typeof rawEndsAt === "string") {
+      out.ends_at_ms = parseIsoToMs(rawEndsAt);
+    } else {
+      throw new Error("timer.ends_at must be an ISO-8601 string, integer ms, or null");
+    }
+  }
+  return out;
+}
+
+function validateTrackerEntry(entry: Record<string, unknown>): void {
+  for (const idKey of ["id", "entry_id"]) {
+    if (idKey in entry && typeof entry[idKey] !== "string") {
+      throw new Error(`turn_tracker.${idKey} must be a string`);
+    }
+  }
+  for (const labelKey of ["label", "name"]) {
+    if (labelKey in entry && typeof entry[labelKey] !== "string") {
+      throw new Error(`turn_tracker.${labelKey} must be a string`);
+    }
+  }
+  for (const scoreKey of ["score", "initiative"]) {
+    if (scoreKey in entry) {
+      const score = entry[scoreKey];
+      if (
+        typeof score !== "number" ||
+        !Number.isInteger(score) ||
+        score < MIN_TOY_TRACKER_SCORE ||
+        score > MAX_TOY_TRACKER_SCORE
+      ) {
+        throw new Error(
+          `turn_tracker.${scoreKey} must be an int in ${MIN_TOY_TRACKER_SCORE}..${MAX_TOY_TRACKER_SCORE}`,
+        );
+      }
+    }
+  }
+}
+
+function validateWhiteboardStroke(stroke: Record<string, unknown>): void {
+  if ("color_slot" in stroke) {
+    const slot = stroke.color_slot;
+    if (typeof slot !== "string" || !WHITEBOARD_COLOR_SLOTS.has(slot)) {
+      throw new Error(
+        `whiteboard.color_slot must be one of ${[...WHITEBOARD_COLOR_SLOTS].sort().join(", ")}, got ${String(slot)}`,
+      );
+    }
+  }
+  if ("color" in stroke && (typeof stroke.color !== "string" || !HEX_COLOR_RE.test(stroke.color))) {
+    throw new Error(`whiteboard.color must be #RRGGBB hex, got ${String(stroke.color)}`);
+  }
+  if (
+    "width" in stroke &&
+    (typeof stroke.width !== "number" ||
+      !Number.isFinite(stroke.width) ||
+      stroke.width < 1 ||
+      stroke.width > MAX_TOY_WHITEBOARD_WIDTH)
+  ) {
+    throw new Error(`whiteboard.width must be 1..${MAX_TOY_WHITEBOARD_WIDTH}`);
+  }
+  if ("points" in stroke) {
+    if (!Array.isArray(stroke.points) || stroke.points.length > MAX_TOY_WHITEBOARD_POINTS) {
+      throw new Error(`whiteboard.points must be a list of <= ${MAX_TOY_WHITEBOARD_POINTS} points`);
+    }
+    for (const pt of stroke.points) {
+      if (
+        !Array.isArray(pt) ||
+        pt.length !== 2 ||
+        typeof pt[0] !== "number" ||
+        typeof pt[1] !== "number" ||
+        !Number.isFinite(pt[0]) ||
+        !Number.isFinite(pt[1])
+      ) {
+        throw new Error("whiteboard.points entries must be [x, y] finite number pairs");
+      }
+      if (pt[0] < 0 || pt[0] > 1 || pt[1] < 0 || pt[1] > 1) {
+        throw new Error("whiteboard.points coordinates must be in [0.0..1.0]");
+      }
+    }
+  }
+}
+
+export function validateToyEvent(toy: ToyEvent): void {
+  validateToyId(toy.toy_id);
+  if (!TOY_ACTION_RE.test(toy.action) || toy.action.length > MAX_TOY_ACTION_LEN) {
+    throw new Error(`Invalid ToyEvent.action: ${toy.action}`);
+  }
+  const allowedActions = TOY_ACTIONS[toy.toy_id];
+  if (!allowedActions.has(toy.action)) {
+    throw new Error(
+      `Invalid action ${toy.action} for toy ${toy.toy_id}; expected one of ${[...allowedActions].sort().join(", ")}`,
+    );
+  }
+  if (!toy.data || typeof toy.data !== "object" || Array.isArray(toy.data)) {
+    throw new Error("ToyEvent.data must be a plain object");
+  }
+  const summary = toy.summary_body ?? "";
+  if (summary.length > MAX_TOY_SUMMARY_LEN) {
+    throw new Error(`ToyEvent.summary_body must be <= ${MAX_TOY_SUMMARY_LEN} chars`);
+  }
+  checkJsonContainerDepth(toy.data);
+  const encoded = Buffer.from(JSON.stringify(toy.data), "utf8");
+  if (encoded.length > MAX_TOY_DATA_BYTES) {
+    throw new Error(`ToyEvent.data exceeds ${MAX_TOY_DATA_BYTES} bytes`);
+  }
+
+  const d = toy.data;
+  if (toy.toy_id === "dice_tray") {
+    if ("results" in d) {
+      if (!Array.isArray(d.results) || d.results.length > MAX_TOY_DICE_RESULTS) {
+        throw new Error(`dice_tray.results must be a list of <= ${MAX_TOY_DICE_RESULTS} ints`);
+      }
+      if (!d.results.every((r) => typeof r === "number" && Number.isInteger(r))) {
+        throw new Error("dice_tray.results entries must be integers");
+      }
+    }
+    if ("modifier" in d) {
+      if (
+        typeof d.modifier !== "number" ||
+        !Number.isInteger(d.modifier) ||
+        d.modifier < -MAX_TOY_DICE_MODIFIER ||
+        d.modifier > MAX_TOY_DICE_MODIFIER
+      ) {
+        throw new Error(
+          `dice_tray.modifier must be an int in -${MAX_TOY_DICE_MODIFIER}..${MAX_TOY_DICE_MODIFIER}`,
+        );
+      }
+    }
+    if ("total" in d) {
+      if (typeof d.total !== "number" || !Number.isInteger(d.total)) {
+        throw new Error("dice_tray.total must be an integer");
+      }
+      if ("results" in d && Array.isArray(d.results)) {
+        const mod = typeof d.modifier === "number" ? d.modifier : 0;
+        const expected = (d.results as number[]).reduce((acc, n) => acc + n, 0) + mod;
+        if (d.total !== expected) {
+          throw new Error(`dice_tray.total mismatch: expected ${expected}, got ${d.total}`);
+        }
+      }
+    }
+    if ("history" in d) {
+      if (!Array.isArray(d.history) || d.history.length > MAX_TOY_DICE_HISTORY) {
+        throw new Error(`dice_tray.history must be a list of <= ${MAX_TOY_DICE_HISTORY} entries`);
+      }
+    }
+  } else if (toy.toy_id === "turn_tracker") {
+    if ("order" in d) {
+      if (!Array.isArray(d.order) || d.order.length > MAX_TOY_TRACKER_ORDER) {
+        throw new Error(`turn_tracker.order must be a list of <= ${MAX_TOY_TRACKER_ORDER} entries`);
+      }
+      for (const item of d.order) {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) {
+          throw new Error("turn_tracker.order entries must be objects");
+        }
+        validateTrackerEntry(item as Record<string, unknown>);
+      }
+    }
+    validateTrackerEntry(d);
+    if (
+      "active_index" in d &&
+      (typeof d.active_index !== "number" || !Number.isInteger(d.active_index) || d.active_index < 0)
+    ) {
+      throw new Error("turn_tracker.active_index must be a non-negative integer");
+    }
+    if ("round" in d && (typeof d.round !== "number" || !Number.isInteger(d.round) || d.round < 1)) {
+      throw new Error("turn_tracker.round must be an integer >= 1");
+    }
+  } else if (toy.toy_id === "whiteboard") {
+    validateWhiteboardStroke(d);
+    if ("strokes" in d) {
+      if (!Array.isArray(d.strokes) || d.strokes.length > MAX_TOY_WHITEBOARD_STROKES) {
+        throw new Error(
+          `whiteboard.strokes must be a list of <= ${MAX_TOY_WHITEBOARD_STROKES} strokes`,
+        );
+      }
+      for (const stroke of d.strokes) {
+        if (stroke === null || typeof stroke !== "object" || Array.isArray(stroke)) {
+          throw new Error("whiteboard.strokes entries must be objects");
+        }
+        validateWhiteboardStroke(stroke as Record<string, unknown>);
+      }
+    }
+  } else if (toy.toy_id === "timer") {
+    if (
+      "duration_ms" in d &&
+      (typeof d.duration_ms !== "number" ||
+        !Number.isInteger(d.duration_ms) ||
+        d.duration_ms < MIN_TOY_TIMER_MS ||
+        d.duration_ms > MAX_TOY_TIMER_MS)
+    ) {
+      throw new Error(
+        `timer.duration_ms must be an int in ${MIN_TOY_TIMER_MS}..${MAX_TOY_TIMER_MS}`,
+      );
+    }
+    if (
+      "remaining_ms" in d &&
+      (typeof d.remaining_ms !== "number" ||
+        !Number.isInteger(d.remaining_ms) ||
+        d.remaining_ms < 0 ||
+        d.remaining_ms > MAX_TOY_TIMER_MS)
+    ) {
+      throw new Error(`timer.remaining_ms must be an int in 0..${MAX_TOY_TIMER_MS}`);
+    }
+    if (
+      "ends_at_ms" in d &&
+      d.ends_at_ms !== null &&
+      (typeof d.ends_at_ms !== "number" || !Number.isInteger(d.ends_at_ms) || d.ends_at_ms < 0)
+    ) {
+      throw new Error("timer.ends_at_ms must be a non-negative integer or null");
+    }
+    if ("ends_at" in d && d.ends_at !== null) {
+      if (typeof d.ends_at === "string") {
+        parseIsoToMs(d.ends_at);
+      } else if (
+        typeof d.ends_at !== "number" ||
+        !Number.isInteger(d.ends_at) ||
+        d.ends_at < 0
+      ) {
+        throw new Error("timer.ends_at must be an ISO-8601 string, non-negative int, or null");
+      }
+    }
+  }
+}
 
 export interface EmbedField {
   name: string;
@@ -101,6 +463,7 @@ export interface MessageEnvelope {
   command?: string;
   args?: Record<string, unknown> | string;
   interaction?: Record<string, unknown>;
+  toy?: ToyEvent;
   raw?: Record<string, unknown>;
 }
 
@@ -114,6 +477,104 @@ export interface ServerInfo {
   require_invite: boolean;
   capabilities: string[];
   scene_ids: string[];
+  home_domain?: string;
+  federation_enabled?: boolean;
+  dm_federation_policy?: string;
+}
+
+export interface WellKnownServerInfo {
+  domain: string;
+  api_base_url: string;
+  api_version: string;
+  pqc_suite_version: string;
+  server_sig_fingerprint_sha384: string;
+  federation_enabled: boolean;
+}
+
+export interface FederationPeer {
+  domain: string;
+  community_name: string;
+  fingerprint_sha384: string;
+  status: string;
+  allow_campfires: boolean;
+  allow_text_channels: boolean;
+  allow_stream_broadcast: boolean;
+  max_concurrent_guests: number;
+}
+
+export interface UserPublic {
+  id: string;
+  username: string;
+  display_name: string;
+  home_domain: string;
+  handle: string;
+  role: string;
+  is_bot: boolean;
+  is_remote: boolean;
+  has_avatar: boolean;
+  avatar_sha256: string | null;
+  mfa_enabled: boolean;
+  default_avatar_preset_id: string | null;
+}
+
+export interface GuestPassportResponse {
+  passport: string;
+  target_domain: string;
+  expires_in_seconds: number;
+  exp: number;
+  jti: string;
+}
+
+export interface GuestChannelSummary {
+  id: string;
+  name: string;
+  type: string;
+  federation_access: string;
+  current_key_epoch: number;
+  max_occupants: number;
+  scene_id: string | null;
+}
+
+export interface GuestExchangeResponse {
+  access_token: string;
+  expires_in_seconds: number;
+  user: UserPublic;
+  device_id: string;
+  peer_domain: string;
+  accessible_channels: GuestChannelSummary[];
+  allow_stream_broadcast?: boolean;
+}
+
+export interface GuestChannelEnterResponse {
+  channel_id: string;
+  min_epoch: number;
+  current_key_epoch: number;
+  cek_rotation_required: boolean;
+  expires_at: string;
+}
+
+export interface GuestChannelLeaveResponse {
+  channel_id: string;
+  left: boolean;
+  cek_rotation_required: boolean;
+}
+
+export interface ReadState {
+  channel_id: string;
+  last_read_message_id: string | null;
+  unread_count: number;
+  muted: boolean;
+  updated_at: string;
+}
+
+export interface FriendEntry {
+  id: string;
+  peer_user_id: string | null;
+  peer_handle: string;
+  peer_domain: string;
+  status: string;
+  display_name: string | null;
+  presence: string | null;
 }
 
 export interface DeviceKey {
@@ -124,7 +585,12 @@ export interface DeviceKey {
   dk_kem_pub: Buffer;
   device_self_sig: Buffer;
   fingerprint_sha384: string;
+  is_bot?: boolean;
+  home_domain?: string | null;
+  is_guest?: boolean;
 }
+
+export type ChannelDeviceKeyPublic = DeviceKey;
 
 export interface Channel {
   id: string;
@@ -137,6 +603,76 @@ export interface Channel {
   occupant_count: number;
   scene_id: string | null;
   theme_tag: string | null;
+  is_listed?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9: "The Campsite" Discovery Graph & Nexus Models
+// ---------------------------------------------------------------------------
+
+export interface ListedRoomSummary {
+  channel_id: string;
+  name: string;
+  type: string;
+  scene_id: string | null;
+  theme_tag: string | null;
+  federation_access: string;
+  occupant_count: number;
+  max_occupants: number;
+}
+
+export interface ServerCard {
+  schema_version: number;
+  domain: string;
+  api_base_url: string;
+  community_name: string;
+  description: string;
+  tags: string[];
+  public_link: string | null;
+  require_invite: boolean;
+  server_sig_public_key: string;
+  server_sig_fingerprint_sha384: string;
+  listed_rooms: ListedRoomSummary[];
+  linked_portals: string[];
+  issued_at: string;
+  expires_at: string;
+}
+
+export interface VerifiedServerCard {
+  domain: string;
+  card: ServerCard;
+  signature: string;
+  fingerprint_sha384: string;
+  issued_at: Date;
+  expires_at: Date;
+  raw_card: Record<string, unknown>;
+  /** True when PQ signature verification succeeded; false when fetched with verify=false. */
+  signature_verified?: boolean;
+}
+
+export interface DirectoryCardEntry {
+  hop_distance: number;
+  card: ServerCard;
+  signature: string;
+  verified?: VerifiedServerCard | null;
+}
+
+export interface DirectoryResponse {
+  local_card: VerifiedServerCard | null;
+  cards: DirectoryCardEntry[];
+}
+
+export interface NexusEdge {
+  source: string;
+  target: string;
+}
+
+export interface NexusDirectoryResponse {
+  cards: VerifiedServerCard[];
+  edges: NexusEdge[];
+  total: number;
+  /** ISO-8601 UTC timestamp string returned by campfire-nexus. */
+  generated_at: string;
 }
 
 export interface DecryptedMessage {
@@ -153,6 +689,16 @@ export interface DecryptedMessage {
   edited_at: string | null;
 }
 
+export interface DmParticipant {
+  id: string;
+  username: string;
+  handle: string;
+  display_name: string;
+  has_avatar: boolean;
+  avatar_sha256: string | null;
+  presence: string | null;
+}
+
 export interface DmThread {
   dm_id: string;
   channel_id: string;
@@ -164,6 +710,11 @@ export interface DmThread {
   unread_count: number;
   muted: boolean;
   last_message_at: string | null;
+  is_group: boolean;
+  owner_id: string | null;
+  name_ciphertext_b64: string | null;
+  name_nonce_b64: string | null;
+  participants: DmParticipant[];
 }
 
 export interface BotCommandInvocation {
@@ -268,6 +819,21 @@ export function buildInteractiveEnvelope(
   };
 }
 
+export function buildToyEventEnvelope(toyEvent: ToyEvent): MessageEnvelope {
+  validateToyEvent(toyEvent);
+  return {
+    v: 1,
+    kind: "toy_event",
+    body: toyEvent.summary_body ?? "",
+    toy: {
+      toy_id: toyEvent.toy_id,
+      action: toyEvent.action,
+      data: { ...toyEvent.data },
+      summary_body: toyEvent.summary_body ?? "",
+    },
+  };
+}
+
 export function encodeEnvelope(envelope: MessageEnvelope): Buffer {
   if (envelope.body.length > MAX_BODY_LEN) {
     throw new Error(`Envelope body exceeds ${MAX_BODY_LEN} chars`);
@@ -294,6 +860,14 @@ export function encodeEnvelope(envelope: MessageEnvelope): Buffer {
     }
   }
   if (envelope.interaction) out.interaction = envelope.interaction;
+  if (envelope.toy) {
+    validateToyEvent(envelope.toy);
+    out.toy = {
+      toy_id: envelope.toy.toy_id,
+      action: envelope.toy.action,
+      data: envelope.toy.data,
+    };
+  }
   return Buffer.from(JSON.stringify(out), "utf8");
 }
 
@@ -335,10 +909,60 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
         : obj.args && typeof obj.args === "object" && !Array.isArray(obj.args)
           ? (obj.args as Record<string, unknown>)
           : undefined;
+    const body = typeof obj.body === "string" ? obj.body : "";
+    let toy: ToyEvent | undefined;
+    if (obj.kind === "toy_event") {
+      if (obj.toy && typeof obj.toy === "object" && !Array.isArray(obj.toy)) {
+        const rawToy = obj.toy as Record<string, unknown>;
+        if (
+          typeof rawToy.toy_id === "string" &&
+          typeof rawToy.action === "string" &&
+          (rawToy.data === undefined ||
+            (rawToy.data !== null && typeof rawToy.data === "object" && !Array.isArray(rawToy.data)))
+        ) {
+          try {
+            const candidate: ToyEvent = {
+              toy_id: rawToy.toy_id as ToyId,
+              action: rawToy.action,
+              data: normalizeToyData(
+                rawToy.toy_id,
+                rawToy.data ? (rawToy.data as Record<string, unknown>) : {},
+              ),
+              summary_body: body,
+            };
+            validateToyEvent(candidate);
+            toy = candidate;
+          } catch {
+            toy = undefined;
+          }
+        }
+      } else if (typeof obj.toy === "string" && TOY_IDS.has(obj.toy)) {
+        const defaultAction = obj.toy === "dice_tray" ? "roll" : "";
+        const action = typeof obj.action === "string" && obj.action ? obj.action : defaultAction;
+        const toyData: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (k !== "v" && k !== "kind" && k !== "body" && k !== "toy" && k !== "action") {
+            toyData[k] = v;
+          }
+        }
+        try {
+          const candidate: ToyEvent = {
+            toy_id: obj.toy as ToyId,
+            action,
+            data: normalizeToyData(obj.toy, toyData),
+            summary_body: body,
+          };
+          validateToyEvent(candidate);
+          toy = candidate;
+        } catch {
+          toy = undefined;
+        }
+      }
+    }
     return {
       v: typeof obj.v === "number" ? obj.v : 1,
       kind: typeof obj.kind === "string" ? obj.kind : "text",
-      body: typeof obj.body === "string" ? obj.body : "",
+      body,
       ...(embed ? { embed } : {}),
       ...(buttons.length ? { buttons } : {}),
       ...(typeof obj.command === "string" ? { command: obj.command } : {}),
@@ -346,9 +970,131 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
       ...(obj.interaction && typeof obj.interaction === "object"
         ? { interaction: obj.interaction as Record<string, unknown> }
         : {}),
+      ...(toy ? { toy } : {}),
       raw: obj,
     };
   } catch {
     return { v: 1, kind: "text", body: text };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9.8: DM Calling, Federated DM Attachments & P2P File Transfer Models
+// ---------------------------------------------------------------------------
+
+export type DmCallType = "audio" | "video";
+export type DmCallStatus = "ringing" | "active" | "ended";
+export type P2pSignalType =
+  | "offer"
+  | "accept"
+  | "decline"
+  | "cancel"
+  | "sdp_offer"
+  | "sdp_answer"
+  | "ice_candidate";
+
+export interface AttachmentSummary {
+  attachment_id: string;
+  ciphertext_byte_size: number;
+  has_preview: boolean;
+  origin_domain: string | null;
+}
+
+export interface DmCallState {
+  call_id: string;
+  dm_id: string;
+  initiator_id: string;
+  initiator_handle: string;
+  call_type: DmCallType;
+  status: string;
+  host_domain: string;
+  host_api_base_url: string;
+  is_federated: boolean;
+  is_group: boolean;
+  ring_expires_in_seconds: number;
+  ringing_user_ids: string[];
+  accepted_user_ids: string[];
+  declined_user_ids: string[];
+  created_at: string;
+}
+
+export interface FederatedCallJoinInfo {
+  host_domain: string;
+  host_api_base_url: string;
+  passport: string;
+  dm_id: string;
+}
+
+export interface DmCallAcceptResult {
+  call: DmCallState;
+  federated_join: FederatedCallJoinInfo | null;
+}
+
+export interface DmCallActionResult {
+  call: DmCallState;
+  ended: boolean;
+  reason: string | null;
+}
+
+export interface DmCallJoinResult {
+  livekit_url: string;
+  token: string;
+  room_name: string;
+  expires_in_seconds: number;
+  reservation_expires_in_seconds: number;
+  current_key_epoch: number;
+  mek: Buffer | null;
+  is_federated: boolean;
+  host_domain: string | null;
+  room_snapshot: Record<string, unknown>;
+}
+
+export interface IceServerConfig {
+  urls: string[];
+  username: string | null;
+  credential: string | null;
+}
+
+export interface P2pSignalEnvelope {
+  dm_id: string;
+  transfer_id: string;
+  sender_user_id: string;
+  sender_device_id: string;
+  target_user_id: string;
+  target_device_id: string | null;
+  signal_type: P2pSignalType;
+  epoch: number;
+  nonce: string;
+  ciphertext: string;
+  sender_sig: string;
+}
+
+export interface P2pFileOffer {
+  transfer_id: string;
+  filename: string;
+  size_bytes: number;
+  sha384: string;
+  file_key_b64: string;
+  mime: string;
+  chunk_size: number;
+}
+
+const P2P_OFFER_HEX_SHA384_RE = /^[0-9a-f]{96}$/;
+
+export function validateP2pFileOffer(offer: P2pFileOffer): void {
+  if (!offer.transfer_id || offer.transfer_id.includes("|")) {
+    throw new Error("P2pFileOffer.transfer_id must be non-empty and contain no '|'");
+  }
+  if (!Number.isInteger(offer.size_bytes) || offer.size_bytes < 0) {
+    throw new RangeError(`P2pFileOffer.size_bytes must be an integer >= 0, got ${offer.size_bytes}`);
+  }
+  if (!Number.isInteger(offer.chunk_size) || offer.chunk_size < 1) {
+    throw new RangeError(`P2pFileOffer.chunk_size must be an integer >= 1, got ${offer.chunk_size}`);
+  }
+  if (!P2P_OFFER_HEX_SHA384_RE.test(offer.sha384)) {
+    throw new Error("P2pFileOffer.sha384 must be 96 lowercase hex chars");
+  }
+  if (!offer.file_key_b64) {
+    throw new Error("P2pFileOffer.file_key_b64 must be non-empty");
   }
 }

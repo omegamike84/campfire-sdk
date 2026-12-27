@@ -18,7 +18,7 @@ import pytest
 pytest.importorskip("campfire_server")
 
 from campfire_server.config import Settings  # noqa: E402
-from campfire_server.db import Base, Invite, Message  # noqa: E402
+from campfire_server.db import Base, Channel, Invite, Message  # noqa: E402
 from campfire_server.main import create_app  # noqa: E402
 from campfire_server.security.tokens import (  # noqa: E402
     DEFAULT_KDF_PARAMS,
@@ -33,6 +33,7 @@ from sqlalchemy.pool import StaticPool  # noqa: E402
 from campfire_sdk import (  # noqa: E402
     CampfireBot,
     CampfireClient,
+    ToyEvent,
     build_command_envelope,
     crypto,
     load_or_generate_bot_keys,
@@ -379,5 +380,299 @@ async def test_sdk_bot_full_e2ee_roundtrip_against_campfire_server(tmp_path: Pat
                                 assert marker not in blob
         finally:
             await owner.close()
+    finally:
+        sqlite_db.dispose()
+
+
+async def test_group_dm_lifecycle_and_e2ee_toy_event_roundtrip(tmp_path: Path) -> None:
+    sqlite_db = _SqliteTestDb()
+    settings = Settings(
+        _env_file=None,
+        secret_key="55" * 32,
+        dev_mode=False,
+        community_name="SDK Phase 6 Integration Test",
+        home_domain="camp.local",
+        require_invite=True,
+        uploads_dir=tmp_path / "uploads",
+        livekit_api_key="campfire-sdk-p6-lk-key",
+        livekit_api_secret="campfire-sdk-p6-livekit-secret-not-placeholder-32ch",
+        livekit_public_url="wss://camp.local/livekit",
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=sqlite_db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+        ws_hub=AppWsHub(),
+    )
+    transport = httpx.ASGITransport(app=app)
+    dice = _load_dice_example()
+
+    try:
+        owner = await _register_human(
+            transport, sqlite_db, username="owner", display_name="Owner", role="owner"
+        )
+        alice = await _register_human(
+            transport, sqlite_db, username="alice", display_name="Alice"
+        )
+        bob = await _register_human(
+            transport, sqlite_db, username="bob", display_name="Bob"
+        )
+        carol = await _register_human(
+            transport, sqlite_db, username="carol", display_name="Carol"
+        )
+        try:
+            # (a) Group DM create + add + rename + leave + CEK rotation pending
+            group_key = os.urandom(32)
+            name_nonce = os.urandom(12)
+            name_ct = crypto.aead_encrypt(group_key, name_nonce, b"Tabletop Crew")
+            gdm = await owner.create_group_dm(
+                [alice.user_id, bob.user_id],
+                name_ciphertext_b64=crypto.b64_encode(name_ct),
+                name_nonce_b64=crypto.b64_encode(name_nonce),
+            )
+            assert gdm.is_group is True
+            assert gdm.owner_id == owner.user_id
+            assert len(gdm.participants) == 3
+
+            # Add Carol -> sets cek_rotation_pending = True
+            updated = await owner.add_group_dm_member(gdm.dm_id, carol.user_id)
+            assert len(updated.participants) == 4
+            with sqlite_db.sync_session() as db:
+                ch_row = db.get(Channel, UUID(gdm.channel_id))
+                assert ch_row is not None
+                assert ch_row.cek_rotation_pending is True
+                ch_row.cek_rotation_pending = False
+                db.commit()
+
+            # Rename group DM (encrypted name bytes only)
+            new_nonce = os.urandom(12)
+            new_ct = crypto.aead_encrypt(group_key, new_nonce, b"Friday Campaign")
+            renamed = await owner.update_group_dm_name(
+                gdm.dm_id,
+                crypto.b64_encode(new_ct),
+                crypto.b64_encode(new_nonce),
+            )
+            assert renamed.name_ciphertext_b64 == crypto.b64_encode(new_ct)
+
+            # Carol leaves -> sets cek_rotation_pending = True again
+            await carol.remove_group_dm_member(gdm.dm_id, carol.user_id)
+            with sqlite_db.sync_session() as db:
+                ch_row = db.get(Channel, UUID(gdm.channel_id))
+                assert ch_row is not None
+                assert ch_row.cek_rotation_pending is True
+
+            # (b) Channel-granted bot sending & receiving verified E2EE toy_event (dice_tray)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://campfire.local"
+            ) as admin_http:
+                owner_headers = owner._auth_headers()
+                ch_resp = await admin_http.post(
+                    "/api/v1/channels",
+                    json={
+                        "name": "tabletop",
+                        "type": "text",
+                        "creator_device_id": owner.device_id,
+                    },
+                    headers=owner_headers,
+                )
+                assert ch_resp.status_code == 201, ch_resp.text
+                channel_id = ch_resp.json()["id"]
+
+                bot_resp = await admin_http.post(
+                    "/api/v1/admin/bots",
+                    json={
+                        "username": "tray-bot",
+                        "display_name": "Tray Bot",
+                        "token_label": "it-p6",
+                        "expires_in_days": 30,
+                    },
+                    headers=owner_headers,
+                )
+                assert bot_resp.status_code == 201, bot_resp.text
+                bot_info = bot_resp.json()
+                bot_id = bot_info["bot"]["id"]
+                bot_device_id = bot_info["device_id"]
+                bot_token = bot_info["token"]
+
+                keys = load_or_generate_bot_keys(
+                    tmp_path / "tray_bot_keys.json", device_id=bot_device_id
+                )
+                async with CampfireClient(
+                    "http://campfire.local",
+                    bot_token=bot_token,
+                    device_id=keys.device_id,
+                    sig_keypair=keys.sig_keypair,
+                    kem_keypair=keys.kem_keypair,
+                    transport=transport,
+                ) as bot_client:
+                    await bot_client.get_me()
+                    await bot_client.ensure_bot_device_registered(device_id=bot_device_id)
+                    grant = await admin_http.post(
+                        f"/api/v1/admin/bots/{bot_id}/channels/{channel_id}",
+                        headers=owner_headers,
+                    )
+                    assert grant.status_code == 201, grant.text
+
+                    await owner.wrap_and_upload_cek(channel_id, 1)
+
+                    bot = CampfireBot(bot_client)
+                    dice.register(bot, emit_tray=True)
+                    bot_seen_toys: list[ToyEvent] = []
+
+                    @bot.on_toy_event("dice_tray")
+                    async def on_tray(ctx, msg, ev: ToyEvent) -> None:
+                        bot_seen_toys.append(ev)
+
+                    # Owner sends a verified dice_tray toy_event -> bot receives it
+                    owner_toy = ToyEvent(
+                        toy_id="dice_tray",
+                        action="roll",
+                        data={
+                            "roll_id": str(uuid4()),
+                            "notation": "1d20+5",
+                            "results": [14],
+                            "modifier": 5,
+                            "total": 19,
+                        },
+                        summary_body="Rolled 1d20+5 = 19",
+                    )
+                    sent_owner_toy = await owner.send_toy_event(channel_id, owner_toy, epoch=1)
+                    await bot.handle_event({"type": "message_created", "payload": sent_owner_toy})
+                    assert len(bot_seen_toys) == 1
+                    assert bot_seen_toys[0].toy_id == "dice_tray"
+                    assert bot_seen_toys[0].data["total"] == 19
+
+                    # Owner sends /roll 2d6+3 -> bot replies with embed AND dice_tray toy_event
+                    sent_cmd = await owner.send_message(
+                        channel_id,
+                        build_command_envelope("roll", "2d6+3", body="/roll 2d6+3"),
+                        epoch=1,
+                    )
+                    await bot.handle_event({"type": "message_created", "payload": sent_cmd})
+
+                    msgs = await owner.list_messages(channel_id)
+                    bot_toys = [
+                        m
+                        for m in msgs
+                        if m.author_id == bot_id and m.envelope.kind == "toy_event"
+                    ]
+                    assert len(bot_toys) == 1
+                    assert bot_toys[0].signature_valid is True
+                    assert bot_toys[0].envelope.toy is not None
+                    assert bot_toys[0].envelope.toy.toy_id == "dice_tray"
+                    assert bot_toys[0].envelope.toy.action == "roll"
+                    assert bot_toys[0].envelope.toy.data["notation"] == "2d6+3"
+
+                    # Verify zero plaintext in DB for both messages and Group DM name
+                    with sqlite_db.sync_session() as db:
+                        rows = db.execute(
+                            select(Message).where(Message.channel_id == UUID(channel_id))
+                        ).scalars().all()
+                        assert len(rows) == 4
+                        for row in rows:
+                            blob = bytes(row.ciphertext)
+                            for marker in (
+                                b"dice_tray",
+                                b"toy_event",
+                                b"1d20+5",
+                                b"2d6+3",
+                                b"Rolled",
+                            ):
+                                assert marker not in blob
+        finally:
+            await owner.close()
+            await alice.close()
+            await bob.close()
+            await carol.close()
+    finally:
+        sqlite_db.dispose()
+
+
+async def test_pager_friend_lifecycle_and_read_states_integration(tmp_path: Path) -> None:
+    sqlite_db = _SqliteTestDb()
+    settings = Settings(
+        _env_file=None,
+        secret_key="66" * 32,
+        dev_mode=False,
+        community_name="SDK Pager Integration Test",
+        home_domain="camp.local",
+        require_invite=True,
+        uploads_dir=tmp_path / "uploads",
+        livekit_api_key="campfire-sdk-pager-lk-key",
+        livekit_api_secret="campfire-sdk-pager-livekit-secret-not-placeholder-32ch",
+        livekit_public_url="wss://camp.local/livekit",
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=sqlite_db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+        ws_hub=AppWsHub(),
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        alice = await _register_human(
+            transport, sqlite_db, username="alice", display_name="Alice", role="owner"
+        )
+        bob = await _register_human(
+            transport, sqlite_db, username="bob", display_name="Bob"
+        )
+        try:
+            # Friend request -> accept -> create DM -> mark read & mute
+            req = await alice.send_friend_request("bob")
+            assert req["status"] == "pending_out"
+            acc = await bob.accept_friend_request(alice.user_id)
+            assert acc["status"] == "accepted"
+
+            dm = await alice.create_dm(peer_user_id=bob.user_id)
+            await alice.create_epoch(dm.channel_id, 1, rotation_reason="initial")
+            await alice.wrap_and_upload_cek(dm.channel_id, 1)
+            dm_msg = await alice.send_message(dm.channel_id, "hello pager", epoch=1)
+
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://campfire.local"
+            ) as admin_http:
+                ch_resp = await admin_http.post(
+                    "/api/v1/channels",
+                    json={
+                        "name": "general",
+                        "type": "text",
+                        "creator_device_id": alice.device_id,
+                    },
+                    headers=alice._auth_headers(),
+                )
+                assert ch_resp.status_code == 201, ch_resp.text
+                gen_ch_id = ch_resp.json()["id"]
+
+            states = await alice.list_read_states()
+            assert any(s.channel_id == gen_ch_id for s in states)
+
+            # Mark DM channel read & muted
+            dm_read = await bob.mark_channel_read(
+                dm.channel_id, last_read_message_id=dm_msg["id"]
+            )
+            assert dm_read.channel_id == dm.channel_id
+            assert dm_read.last_read_message_id == dm_msg["id"]
+            assert dm_read.unread_count == 0
+
+            dm_muted = await bob.set_channel_mute(dm.channel_id, True)
+            assert dm_muted.muted is True
+            bob_dms = await bob.list_dms()
+            assert bob_dms[0].muted is True
+
+            # Block -> unblock -> re-request -> remove friend
+            blk = await alice.block_user(bob.user_id)
+            assert blk["status"] == "blocked"
+            await alice.unblock_user(bob.user_id)
+            assert await alice.list_friends() == []
+
+            await alice.send_friend_request("bob")
+            await bob.accept_friend_request(alice.user_id)
+            await alice.remove_friend(bob.user_id)
+            assert await alice.list_friends() == []
+            assert await bob.list_friends() == []
+        finally:
+            await alice.close()
+            await bob.close()
     finally:
         sqlite_db.dispose()

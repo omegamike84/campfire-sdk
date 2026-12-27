@@ -91,12 +91,72 @@ export const EMOJI_SIG_DOMAIN = Buffer.from("campfire-emoji-sig-v1|", "utf8");
 export const MEK_INFO_PREFIX = Buffer.from("campfire-livekit-e2ee-v1|", "utf8");
 export const AUTH_SECRET_INFO = Buffer.from("campfire-auth-v1", "utf8");
 export const VAULT_KEY_INFO = Buffer.from("campfire-vault-v1", "utf8");
+export const VAULT_AAD_PASSWORD = Buffer.from("campfire-vault-wrap-v1|password", "utf8");
+export const VAULT_AAD_RECOVERY = Buffer.from("campfire-vault-wrap-v1|recovery", "utf8");
+export const DEVICE_LABEL_AAD_PREFIX = Buffer.from("campfire-device-label-v1|", "utf8");
+export const BOT_DEVICE_LABEL_KEY_INFO = Buffer.from("campfire-bot-device-label-key-v1", "utf8");
 export const RECOVERY_AUTH_INFO = Buffer.from("campfire-recovery-auth-v1", "utf8");
 export const RECOVERY_VAULT_INFO = Buffer.from("campfire-recovery-vault-v1", "utf8");
 export const RECOVERY_RESET_SIG_DOMAIN = Buffer.from("campfire-recovery-reset-v1|", "utf8");
 export const RECOVERY_RESET_SIG_DOMAIN_V2 = Buffer.from("campfire-recovery-reset-v2|", "utf8");
 export const CEK_ENVELOPE_AAD_PREFIX = Buffer.from("campfire-cek-env-aad-v1|", "utf8");
 export const CEK_ENVELOPE_SIG_DOMAIN = Buffer.from("campfire-cek-env-sig-v1|", "utf8");
+import type { ServerCard, VerifiedServerCard } from "./models.ts";
+
+export const FED_S2S_SIG_DOMAIN = Buffer.from("campfire-fed-s2s-v1|", "utf8");
+export const GUEST_PASSPORT_SIG_DOMAIN = Buffer.from("campfire-guest-passport-v1|", "utf8");
+export const SERVER_CARD_SIG_DOMAIN = Buffer.from("campfire-server-card-v1|", "utf8");
+export const FEDERATED_DM_NAMESPACE_UUID = "6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f";
+
+// Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+export const FILE_AAD_PREFIX = Buffer.from("campfire-file-v1|", "utf8");
+export const PREVIEW_AAD_PREFIX = Buffer.from("campfire-file-preview-v1|", "utf8");
+export const P2P_SIG_DOMAIN = Buffer.from("campfire-p2p-sig-v1|", "utf8");
+export const P2P_SIGNAL_INFO_PREFIX = Buffer.from("campfire-p2p-signal-v1|", "utf8");
+export const P2P_SIGNAL_AAD_PREFIX = Buffer.from("campfire-p2p-signal-v1|", "utf8");
+export const P2P_CHUNK_MAGIC = Buffer.from("CFP2", "ascii");
+export const P2P_CHUNK_AAD_PREFIX = Buffer.from("campfire-p2p-chunk-v1|", "utf8");
+export const P2P_FLAG_DATA = 0;
+export const P2P_FLAG_FINAL = 1;
+export const P2P_CHUNK_HEADER_LEN = 13; // 4B magic + 1B flags + 8B big-endian uint64
+export const P2P_DEFAULT_CHUNK_SIZE = 65536;
+export const P2P_MIN_CIPHERTEXT_LEN = AES256GCM_TAG_LEN;
+export const P2P_MAX_CIPHERTEXT_LEN = 32 * 1024;
+export const P2P_VALID_SIGNAL_TYPES = new Set([
+  "offer",
+  "accept",
+  "decline",
+  "cancel",
+  "sdp_offer",
+  "sdp_answer",
+  "ice_candidate",
+]);
+
+export const S2S_MAX_CLOCK_SKEW_SECONDS = 300;
+export const PASSPORT_PREFIX = "cfp1";
+export const PASSPORT_MAX_TTL_SECONDS = 300;
+export const PASSPORT_ALG = "Ed25519+ML-DSA-65";
+export const PASSPORT_TYP = "cf-passport+jwt";
+
+export const SERVER_CARD_SCHEMA_VERSION = 1;
+export const SERVER_CARD_MAX_TTL_SECONDS = 86400;
+export const SERVER_CARD_MAX_CLOCK_SKEW_SECONDS = 300;
+export const SERVER_CARD_MAX_COMMUNITY_NAME_LEN = 120;
+export const SERVER_CARD_MAX_DESCRIPTION_LEN = 500;
+export const SERVER_CARD_MAX_TAGS = 12;
+export const SERVER_CARD_MAX_ROOMS = 32;
+export const SERVER_CARD_MAX_PORTALS = 64;
+export const SERVER_CARD_MAX_PUBLIC_LINK_LEN = 512;
+export const DISCOVERY_MAX_HOP_DISTANCE = 2;
+
+export const S2S_HEADER_ORIGIN = "X-Campfire-Origin-Domain";
+export const S2S_HEADER_TARGET = "X-Campfire-Target-Domain";
+export const S2S_HEADER_TIMESTAMP = "X-Campfire-Timestamp";
+export const S2S_HEADER_NONCE = "X-Campfire-Nonce";
+export const S2S_HEADER_KEY_ID = "X-Campfire-Key-Id";
+export const S2S_HEADER_SIGNATURE = "X-Campfire-Signature";
+
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 // ASN.1 DER SPKI / PKCS#8 Headers verified against Node 24.22.3 / OpenSSL 4.1.1
 const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
@@ -186,6 +246,24 @@ export function b64Encode(data: Uint8Array): string {
 
 export function b64Decode(value: string): Buffer {
   return Buffer.from(value, "base64");
+}
+
+export function b64urlEncode(data: Uint8Array): string {
+  return Buffer.from(data).toString("base64url");
+}
+
+export function b64urlDecode(value: string): Buffer {
+  if (!value || !B64URL_RE.test(value)) {
+    throw new CampfireCryptoError("Invalid base64url encoding");
+  }
+  return Buffer.from(value, "base64url");
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), "utf8");
+  const bufB = Buffer.from(b.toLowerCase(), "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return nodeCrypto.timingSafeEqual(bufA, bufB);
 }
 
 export function hkdfSha384(
@@ -581,6 +659,90 @@ export function buildMessageEditAad(
     Buffer.from(String(epoch), "ascii"),
   ]);
 }
+
+export function buildDeviceLabelAad(deviceId: string): Buffer {
+  const did = toUtf8NoPipe(deviceId.toLowerCase(), "device_id");
+  if (!did.length) {
+    throw new Error("device_id must be non-empty");
+  }
+  return Buffer.concat([DEVICE_LABEL_AAD_PREFIX, did]);
+}
+
+export function deriveBotDeviceLabelKey(dkKemPriv: Uint8Array): Buffer {
+  return hkdfSha384(dkKemPriv, Buffer.alloc(0), BOT_DEVICE_LABEL_KEY_INFO, AES256GCM_KEY_LEN);
+}
+
+export const VaultManager = {
+  VAULT_AAD_PASSWORD,
+  VAULT_AAD_RECOVERY,
+  DEVICE_LABEL_AAD_PREFIX,
+  buildDeviceLabelAad,
+
+  wrapVault(key: Uint8Array, plaintext: Uint8Array, aad: Uint8Array, nonce?: Uint8Array): Buffer {
+    const actualNonce = nonce ? Buffer.from(nonce) : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+    return Buffer.concat([actualNonce, aeadEncrypt(key, actualNonce, plaintext, aad)]);
+  },
+
+  unwrapVault(
+    key: Uint8Array,
+    blob: Uint8Array,
+    aad: Uint8Array,
+    allowLegacyEmptyAad = true,
+  ): Buffer {
+    if (blob.length < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+      throw new DecryptionError("Vault blob shorter than nonce + GCM tag");
+    }
+    const nonce = blob.subarray(0, AES256GCM_NONCE_LEN);
+    const ct = blob.subarray(AES256GCM_NONCE_LEN);
+    try {
+      return aeadDecrypt(key, nonce, ct, aad);
+    } catch (err) {
+      if (allowLegacyEmptyAad && aad.length > 0 && err instanceof DecryptionError) {
+        return aeadDecrypt(key, nonce, ct, Buffer.alloc(0));
+      }
+      throw err;
+    }
+  },
+
+  encryptDeviceLabel(
+    key: Uint8Array,
+    deviceId: string,
+    label: string,
+    nonce?: Uint8Array,
+  ): Buffer {
+    const actualNonce = nonce ? Buffer.from(nonce) : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+    const aad = buildDeviceLabelAad(deviceId);
+    return Buffer.concat([
+      actualNonce,
+      aeadEncrypt(key, actualNonce, Buffer.from(label, "utf8"), aad),
+    ]);
+  },
+
+  decryptDeviceLabel(
+    key: Uint8Array,
+    deviceId: string,
+    blob: Uint8Array,
+    allowLegacyEmptyAad = true,
+  ): string {
+    if (blob.length < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+      throw new DecryptionError("Device label blob shorter than nonce + GCM tag");
+    }
+    const nonce = blob.subarray(0, AES256GCM_NONCE_LEN);
+    const ct = blob.subarray(AES256GCM_NONCE_LEN);
+    const aad = buildDeviceLabelAad(deviceId);
+    let plain: Buffer;
+    try {
+      plain = aeadDecrypt(key, nonce, ct, aad);
+    } catch (err) {
+      if (allowLegacyEmptyAad && aad.length > 0 && err instanceof DecryptionError) {
+        plain = aeadDecrypt(key, nonce, ct, Buffer.alloc(0));
+      } else {
+        throw err;
+      }
+    }
+    return plain.toString("utf8");
+  },
+} as const;
 
 export function buildCekEnvelopeAad(
   channelId: string,
@@ -1050,6 +1212,1319 @@ export function verifyPqcVectors(source: string | Record<string, any>): Record<s
   });
   results.cek_envelope =
     ceAad.toString("hex") === ce.aad_hex && unwrapped.toString("hex") === ce.cek_hex;
+
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Phase 8 Federation: Deterministic DM IDs, S2S Signatures & Guest Passports
+// ---------------------------------------------------------------------------
+
+function uuid5(namespaceUuid: string, name: string): string {
+  const nsHex = namespaceUuid.replaceAll("-", "");
+  if (nsHex.length !== 32 || !/^[0-9a-fA-F]{32}$/.test(nsHex)) {
+    throw new Error(`Invalid namespace UUID: ${namespaceUuid}`);
+  }
+  const nsBytes = Buffer.from(nsHex, "hex");
+  const hash = nodeCrypto
+    .createHash("sha1")
+    .update(nsBytes)
+    .update(Buffer.from(name, "utf8"))
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50; // version 5
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80; // RFC 4122 variant
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Compute the deterministic cross-server 1:1 DM UUID matching both servers.
+ */
+export function deriveFederatedDmId(handleA: string, handleB: string): string {
+  const normA = handleA.trim().toLowerCase();
+  const normB = handleB.trim().toLowerCase();
+  if (!normA || !normB) {
+    throw new Error("Handles must be non-empty");
+  }
+  const [hLow, hHigh] = normA <= normB ? [normA, normB] : [normB, normA];
+  return uuid5(FEDERATED_DM_NAMESPACE_UUID, `campfire-fed-dm-v1|${hLow}|${hHigh}`);
+}
+
+/**
+ * Build canonical signing bytes for S2S requests per PROTOCOL.md v0.10.
+ */
+export function buildS2sCanonicalMessage(params: {
+  method: string;
+  pathWithQuery: string;
+  originDomain: string;
+  targetDomain: string;
+  timestamp: number | string;
+  nonce: string;
+  rawBody: Uint8Array;
+}): Buffer {
+  const bodyHash = nodeCrypto.createHash("sha384").update(params.rawBody).digest("hex");
+  const canonical =
+    `${params.method.toUpperCase()}|${params.pathWithQuery}|` +
+    `${params.originDomain.trim().toLowerCase()}|${params.targetDomain.trim().toLowerCase()}|` +
+    `${params.timestamp}|${params.nonce}|${bodyHash}`;
+  return Buffer.from(canonical, "utf8");
+}
+
+/**
+ * Verify a hybrid Ed25519+ML-DSA-65 S2S signature with `FED_S2S_SIG_DOMAIN`.
+ */
+export function verifyS2sSignature(
+  serverSigPub: Uint8Array,
+  canonicalMessage: Uint8Array,
+  signature: Uint8Array,
+): boolean {
+  return sigVerify(serverSigPub, canonicalMessage, signature, FED_S2S_SIG_DOMAIN);
+}
+
+export interface GuestPassportPayload {
+  iss: string;
+  aud: string;
+  sub: string;
+  username: string;
+  handle: string;
+  display_name: string;
+  device_id: string;
+  ik_sig_pub: string;
+  dk_kem_pub: string;
+  device_self_sig: string;
+  fingerprint_sha384: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  channel_id?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Parse and strictly verify a compact PQ Guest Passport `cfp1.<hdr>.<pld>.<sig>`.
+ */
+export function verifyGuestPassport(
+  token: string,
+  peerSigPublicKey: Uint8Array,
+  options: {
+    expectedAud?: string;
+    expectedKid?: string;
+    nowTs?: number;
+  } = {},
+): GuestPassportPayload {
+  const parts = token.trim().split(".");
+  if (parts.length !== 4 || parts[0] !== PASSPORT_PREFIX) {
+    throw new CampfireCryptoError("Malformed guest passport format");
+  }
+  const [, hdrB64, pldB64, sigB64] = parts as [string, string, string, string];
+
+  let header: unknown;
+  let payload: unknown;
+  let sigBytes: Buffer;
+  try {
+    header = JSON.parse(b64urlDecode(hdrB64).toString("utf8"));
+    payload = JSON.parse(b64urlDecode(pldB64).toString("utf8"));
+    sigBytes = b64urlDecode(sigB64);
+  } catch (err) {
+    if (err instanceof CampfireCryptoError) throw err;
+    throw new CampfireCryptoError("Malformed guest passport encoding");
+  }
+
+  if (
+    !header ||
+    typeof header !== "object" ||
+    Array.isArray(header) ||
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload)
+  ) {
+    throw new CampfireCryptoError("Invalid guest passport JSON structure");
+  }
+  const hdrObj = header as Record<string, unknown>;
+  const pldObj = payload as Record<string, unknown>;
+
+  if (hdrObj.alg !== PASSPORT_ALG || hdrObj.typ !== PASSPORT_TYP) {
+    throw new CampfireCryptoError("Unsupported guest passport algorithm or type");
+  }
+  if (peerSigPublicKey.length !== HYBRID_SIG_PUB_LEN) {
+    throw new CampfireCryptoError("Invalid peer server signing public key length");
+  }
+
+  const actualFp = sigFingerprintSha384(peerSigPublicKey).toString("hex").toLowerCase();
+  if (options.expectedKid !== undefined && !timingSafeHexEqual(options.expectedKid, actualFp)) {
+    throw new CampfireCryptoError("Peer key fingerprint mismatch");
+  }
+  const kid = typeof hdrObj.kid === "string" ? hdrObj.kid.toLowerCase() : "";
+  if (!kid || !timingSafeHexEqual(kid, actualFp)) {
+    throw new CampfireCryptoError("Guest passport kid mismatch");
+  }
+  if (sigBytes.length !== HYBRID_SIG_LEN) {
+    throw new CampfireCryptoError("Invalid guest passport signature length");
+  }
+
+  const signingInput = Buffer.from(`${hdrB64}.${pldB64}`, "ascii");
+  if (!sigVerify(peerSigPublicKey, signingInput, sigBytes, GUEST_PASSPORT_SIG_DOMAIN)) {
+    throw new CampfireCryptoError("Invalid guest passport hybrid signature");
+  }
+
+  if (options.expectedAud !== undefined) {
+    const aud = typeof pldObj.aud === "string" ? pldObj.aud.trim().toLowerCase() : "";
+    if (aud !== options.expectedAud.trim().toLowerCase()) {
+      throw new CampfireCryptoError("Guest passport audience mismatch");
+    }
+  }
+
+  const iat = pldObj.iat;
+  const exp = pldObj.exp;
+  if (
+    typeof iat !== "number" ||
+    !Number.isInteger(iat) ||
+    typeof exp !== "number" ||
+    !Number.isInteger(exp)
+  ) {
+    throw new CampfireCryptoError("Guest passport missing valid integer iat/exp");
+  }
+  if (exp <= iat || exp - iat > PASSPORT_MAX_TTL_SECONDS) {
+    throw new CampfireCryptoError("Guest passport TTL exceeds maximum 300 seconds");
+  }
+
+  const refNow = options.nowTs !== undefined ? Math.trunc(options.nowTs) : Math.floor(Date.now() / 1000);
+  if (iat > refNow + S2S_MAX_CLOCK_SKEW_SECONDS || exp <= refNow) {
+    throw new CampfireCryptoError("Guest passport is expired or not yet valid");
+  }
+
+  if (typeof pldObj.jti !== "string" || !pldObj.jti.trim()) {
+    throw new CampfireCryptoError("Guest passport missing jti");
+  }
+
+  return pldObj as GuestPassportPayload;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase 9 Discovery: Canonical JSON & PQ-Signed Server Card Verification
+// ---------------------------------------------------------------------------
+
+const CARD_DOMAIN_RE =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const CARD_TAG_RE = /^[a-z0-9-]{1,24}$/;
+const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
+const CANONICAL_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const UTC_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|\+00:00)$/;
+const CARD_ALLOWED_ROOM_TYPES = new Set(["text", "video", "campfire"]);
+const CARD_ALLOWED_FED_ACCESS = new Set(["federated_public", "federated_allowlist"]);
+const CARD_REQUIRED_ROOM_KEYS = [
+  "channel_id",
+  "name",
+  "type",
+  "scene_id",
+  "theme_tag",
+  "federation_access",
+  "occupant_count",
+  "max_occupants",
+];
+const CARD_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
+function compareUnicodeCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  if (i < a.length) return 1;
+  if (j < b.length) return -1;
+  return 0;
+}
+
+function encodeCanonicalJsonString(value: string): string {
+  let out = '"';
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x22) {
+      out += '\\"';
+    } else if (code === 0x5c) {
+      out += "\\\\";
+    } else if (code === 0x08) {
+      out += "\\b";
+    } else if (code === 0x0c) {
+      out += "\\f";
+    } else if (code === 0x0a) {
+      out += "\\n";
+    } else if (code === 0x0d) {
+      out += "\\r";
+    } else if (code === 0x09) {
+      out += "\\t";
+    } else if (code < 0x20 || code >= 0x7f) {
+      // Lowercase \uXXXX including ASCII control chars (0x00-0x1f, DEL 0x7f)
+      // and UTF-16 surrogate pairs for astral chars/emoji.
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += value[i];
+    }
+  }
+  out += '"';
+  return out;
+}
+
+function serializeCanonicalJsonValue(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new CampfireCryptoError("Non-finite numbers are not allowed in canonical JSON");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return encodeCanonicalJsonString(value);
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) =>
+      item === undefined ? "null" : serializeCanonicalJsonValue(item),
+    );
+    return `[${items.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort(compareUnicodeCodePoints);
+    const pairs = keys.map(
+      (k) => `${encodeCanonicalJsonString(k)}:${serializeCanonicalJsonValue(obj[k])}`,
+    );
+    return `{${pairs.join(",")}}`;
+  }
+  throw new CampfireCryptoError(`Unsupported type in canonical JSON: ${typeof value}`);
+}
+
+/**
+ * Serialize a JSON value to canonical compact ASCII JSON with sorted keys.
+ * Matches Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
+ */
+export function canonicalJsonCompact(obj: unknown): string {
+  return serializeCanonicalJsonValue(obj);
+}
+
+function cardHasControlOrWs(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f || /\s/.test(value[i]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cardNormalizeHost(raw: string): string {
+  let cleaned = raw.trim().toLowerCase();
+  if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  return cleaned.replace(/\.+$/, "");
+}
+
+export function parseCardUtcIso(raw: unknown, fieldName: string): Date {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new CampfireCryptoError(`${fieldName} must be a non-empty ISO-8601 UTC string`);
+  }
+  const text = raw.trim();
+  const match = UTC_ISO_RE.exec(text);
+  if (!match) {
+    throw new CampfireCryptoError(
+      `${fieldName} must be UTC ISO-8601 (ending in Z or +00:00)`,
+    );
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracStr = match[7] ?? "";
+  const ms = fracStr ? Math.floor(Number(`0.${fracStr}`) * 1000) : 0;
+
+  const parsed = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day ||
+    parsed.getUTCHours() !== hour ||
+    parsed.getUTCMinutes() !== minute ||
+    parsed.getUTCSeconds() !== second
+  ) {
+    throw new CampfireCryptoError(`${fieldName} is not a valid calendar timestamp`);
+  }
+  return parsed;
+}
+
+function decodeB64Exact(raw: unknown, fieldName: string, exactLen: number): Buffer {
+  if (typeof raw !== "string") {
+    throw new CampfireCryptoError(`${fieldName} must be a non-empty base64 string`);
+  }
+  const cleaned = raw.trim();
+  if (!cleaned || !CANONICAL_B64_RE.test(cleaned)) {
+    throw new CampfireCryptoError(`${fieldName} is not valid base64`);
+  }
+  const decoded = Buffer.from(cleaned, "base64");
+  if (decoded.length !== exactLen) {
+    throw new CampfireCryptoError(`${fieldName} must decode to exactly ${exactLen} bytes`);
+  }
+  return decoded;
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return nodeCrypto.timingSafeEqual(bufA, bufB);
+}
+
+function validateCardTags(tags: unknown): void {
+  if (!Array.isArray(tags)) {
+    throw new CampfireCryptoError("tags must be a list of strings");
+  }
+  if (tags.length > SERVER_CARD_MAX_TAGS) {
+    throw new CampfireCryptoError(`tags may contain at most ${SERVER_CARD_MAX_TAGS} entries`);
+  }
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !CARD_TAG_RE.test(tag)) {
+      throw new CampfireCryptoError(`invalid tag ${String(tag)}; must match ^[a-z0-9-]{1,24}$`);
+    }
+  }
+}
+
+function validateCardPublicLink(rawLink: unknown): void {
+  if (rawLink === null) return;
+  if (typeof rawLink !== "string") {
+    throw new CampfireCryptoError("public_link must be a string or null");
+  }
+  if (!rawLink) return;
+  if (rawLink.length > SERVER_CARD_MAX_PUBLIC_LINK_LEN) {
+    throw new CampfireCryptoError(
+      `public_link exceeds ${SERVER_CARD_MAX_PUBLIC_LINK_LEN} characters`,
+    );
+  }
+  if (cardHasControlOrWs(rawLink)) {
+    throw new CampfireCryptoError("public_link must not contain whitespace or control chars");
+  }
+  if (rawLink.includes("#")) {
+    throw new CampfireCryptoError("public_link must not contain fragments (#)");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawLink);
+  } catch {
+    throw new CampfireCryptoError("public_link is malformed");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new CampfireCryptoError("public_link must use https://");
+  }
+  if (parsed.username || parsed.password || rawLink.split("/")[2]?.includes("@")) {
+    throw new CampfireCryptoError("public_link must not contain userinfo credentials");
+  }
+  if (!parsed.hostname) {
+    throw new CampfireCryptoError("public_link must include a hostname");
+  }
+}
+
+function validateCardListedRooms(rawRooms: unknown): void {
+  if (!Array.isArray(rawRooms)) {
+    throw new CampfireCryptoError("listed_rooms must be a list");
+  }
+  if (rawRooms.length > SERVER_CARD_MAX_ROOMS) {
+    throw new CampfireCryptoError(`listed_rooms exceeds max ${SERVER_CARD_MAX_ROOMS}`);
+  }
+  for (const room of rawRooms) {
+    if (!room || typeof room !== "object" || Array.isArray(room)) {
+      throw new CampfireCryptoError("each listed_rooms entry must be an object");
+    }
+    const r = room as Record<string, unknown>;
+    for (const key of CARD_REQUIRED_ROOM_KEYS) {
+      if (!(key in r)) {
+        throw new CampfireCryptoError("listed_rooms entry is missing required fields");
+      }
+    }
+    if (typeof r.channel_id !== "string" || !r.channel_id) {
+      throw new CampfireCryptoError("listed_rooms.channel_id must be a non-empty string");
+    }
+    if (typeof r.name !== "string" || r.name.length < 1 || r.name.length > 100) {
+      throw new CampfireCryptoError("listed_rooms.name must be 1..100 chars");
+    }
+    if (typeof r.type !== "string" || !CARD_ALLOWED_ROOM_TYPES.has(r.type)) {
+      throw new CampfireCryptoError("listed_rooms.type must be text, video, or campfire");
+    }
+    if (r.scene_id !== null && typeof r.scene_id !== "string") {
+      throw new CampfireCryptoError("listed_rooms.scene_id must be a string or null");
+    }
+    if (r.theme_tag !== null && typeof r.theme_tag !== "string") {
+      throw new CampfireCryptoError("listed_rooms.theme_tag must be a string or null");
+    }
+    if (
+      typeof r.federation_access !== "string" ||
+      !CARD_ALLOWED_FED_ACCESS.has(r.federation_access)
+    ) {
+      throw new CampfireCryptoError(
+        "listed_rooms.federation_access must be federated_public or federated_allowlist",
+      );
+    }
+    if (
+      typeof r.occupant_count !== "number" ||
+      !Number.isInteger(r.occupant_count) ||
+      r.occupant_count < 0
+    ) {
+      throw new CampfireCryptoError("listed_rooms.occupant_count must be a non-negative int");
+    }
+    if (
+      typeof r.max_occupants !== "number" ||
+      !Number.isInteger(r.max_occupants) ||
+      r.max_occupants < 2 ||
+      r.max_occupants > 16
+    ) {
+      throw new CampfireCryptoError("listed_rooms.max_occupants must be in 2..16");
+    }
+  }
+}
+
+function validateCardLinkedPortals(rawPortals: unknown): void {
+  if (!Array.isArray(rawPortals)) {
+    throw new CampfireCryptoError("linked_portals must be a list");
+  }
+  if (rawPortals.length > SERVER_CARD_MAX_PORTALS) {
+    throw new CampfireCryptoError(`linked_portals exceeds max ${SERVER_CARD_MAX_PORTALS}`);
+  }
+  for (const entry of rawPortals) {
+    if (typeof entry !== "string" || entry !== entry.toLowerCase() || !CARD_DOMAIN_RE.test(entry)) {
+      throw new CampfireCryptoError(`invalid linked_portals domain: ${String(entry)}`);
+    }
+  }
+}
+
+export interface VerifyServerCardOptions {
+  expectedDomain?: string;
+  expectedFingerprint?: string;
+  allowLoopbackHttp?: boolean;
+  allowlistHosts?: string[];
+  now?: Date | number;
+}
+
+/**
+ * Strictly verify a PQ-signed Server Card envelope per PROTOCOL.md v0.11.
+ */
+export function verifyServerCardEnvelope(
+  envelope: unknown,
+  options: VerifyServerCardOptions = {},
+): VerifiedServerCard {
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    throw new CampfireCryptoError("Server card envelope must be a JSON object");
+  }
+  const env = envelope as Record<string, unknown>;
+  const card = env.card;
+  const sigB64 = env.signature;
+  if (!card || typeof card !== "object" || Array.isArray(card)) {
+    throw new CampfireCryptoError("Server card envelope missing 'card' object");
+  }
+  if (typeof sigB64 !== "string" || !sigB64.trim()) {
+    throw new CampfireCryptoError("Server card envelope missing 'signature' string");
+  }
+  const cardObj = card as Record<string, unknown>;
+
+  if (cardObj.schema_version !== SERVER_CARD_SCHEMA_VERSION) {
+    throw new CampfireCryptoError("Unsupported server card schema_version");
+  }
+
+  const domain = cardObj.domain;
+  if (typeof domain !== "string" || domain !== domain.toLowerCase() || !CARD_DOMAIN_RE.test(domain)) {
+    throw new CampfireCryptoError("Invalid server card domain");
+  }
+  if (
+    options.expectedDomain !== undefined &&
+    domain !== options.expectedDomain.trim().toLowerCase()
+  ) {
+    throw new CampfireCryptoError(
+      `Server card domain mismatch: got ${domain}, expected ${options.expectedDomain}`,
+    );
+  }
+
+  const apiBaseUrl = cardObj.api_base_url;
+  if (typeof apiBaseUrl !== "string" || !apiBaseUrl.trim()) {
+    throw new CampfireCryptoError("Server card missing api_base_url");
+  }
+  const cleanedApi = apiBaseUrl.trim();
+  if (cardHasControlOrWs(cleanedApi)) {
+    throw new CampfireCryptoError("api_base_url must not contain whitespace or control chars");
+  }
+  if (cleanedApi.includes("#")) {
+    throw new CampfireCryptoError("api_base_url must not contain fragments");
+  }
+  let parsedApi: URL;
+  try {
+    parsedApi = new URL(cleanedApi);
+  } catch {
+    throw new CampfireCryptoError("api_base_url is malformed");
+  }
+  const authority = cleanedApi.split("/")[2] ?? "";
+  if (parsedApi.username || parsedApi.password || authority.includes("@")) {
+    throw new CampfireCryptoError("api_base_url must not contain userinfo credentials");
+  }
+  const baseHost = cardNormalizeHost(parsedApi.hostname);
+  if (!baseHost || baseHost !== domain) {
+    throw new CampfireCryptoError(
+      `api_base_url host ${baseHost} does not match domain ${domain}`,
+    );
+  }
+  const allowSet = new Set(
+    (options.allowlistHosts ?? []).filter((h) => h && h.trim()).map(cardNormalizeHost),
+  );
+  if (parsedApi.protocol === "http:") {
+    const isAllowedLoopback =
+      Boolean(options.allowLoopbackHttp) && CARD_LOOPBACK_HOSTS.has(baseHost);
+    if (!isAllowedLoopback && !allowSet.has(baseHost)) {
+      throw new CampfireCryptoError(
+        `Insecure api_base_url scheme http: for host ${baseHost}; https:// is required`,
+      );
+    }
+  } else if (parsedApi.protocol !== "https:") {
+    throw new CampfireCryptoError(
+      `Unsupported api_base_url scheme ${parsedApi.protocol}; https:// is required`,
+    );
+  }
+
+  const communityName = cardObj.community_name;
+  if (
+    typeof communityName !== "string" ||
+    communityName.length < 1 ||
+    communityName.length > SERVER_CARD_MAX_COMMUNITY_NAME_LEN
+  ) {
+    throw new CampfireCryptoError(
+      `community_name must be 1..${SERVER_CARD_MAX_COMMUNITY_NAME_LEN} chars`,
+    );
+  }
+
+  const description = cardObj.description;
+  if (typeof description !== "string" || description.length > SERVER_CARD_MAX_DESCRIPTION_LEN) {
+    throw new CampfireCryptoError(
+      `description must be 0..${SERVER_CARD_MAX_DESCRIPTION_LEN} chars`,
+    );
+  }
+
+  validateCardTags(cardObj.tags);
+  validateCardPublicLink(cardObj.public_link);
+
+  if (typeof cardObj.require_invite !== "boolean") {
+    throw new CampfireCryptoError("require_invite must be a boolean");
+  }
+
+  validateCardListedRooms(cardObj.listed_rooms);
+  validateCardLinkedPortals(cardObj.linked_portals);
+
+  const pubBytes = decodeB64Exact(
+    cardObj.server_sig_public_key,
+    "server_sig_public_key",
+    HYBRID_SIG_PUB_LEN,
+  );
+  const fpHex = cardObj.server_sig_fingerprint_sha384;
+  if (typeof fpHex !== "string" || !HEX_SHA384_LOWER_RE.test(fpHex)) {
+    throw new CampfireCryptoError(
+      "server_sig_fingerprint_sha384 must be 96 lowercase hex chars",
+    );
+  }
+  const actualFp = sigFingerprintSha384(pubBytes).toString("hex").toLowerCase();
+  if (!constantTimeHexEqual(actualFp, fpHex)) {
+    throw new CampfireCryptoError("server_sig_fingerprint_sha384 does not match public key");
+  }
+  if (
+    options.expectedFingerprint !== undefined &&
+    !constantTimeHexEqual(actualFp, options.expectedFingerprint.trim().toLowerCase())
+  ) {
+    throw new CampfireCryptoError("Server card signing key does not match expected fingerprint");
+  }
+
+  const issuedAt = parseCardUtcIso(cardObj.issued_at, "issued_at");
+  const expiresAt = parseCardUtcIso(cardObj.expires_at, "expires_at");
+  const refNowMs =
+    options.now === undefined
+      ? Date.now()
+      : options.now instanceof Date
+        ? options.now.getTime()
+        : options.now * 1000;
+
+  const ttlSeconds = (expiresAt.getTime() - issuedAt.getTime()) / 1000;
+  if (ttlSeconds <= 0 || ttlSeconds > SERVER_CARD_MAX_TTL_SECONDS) {
+    throw new CampfireCryptoError(
+      `Server card TTL must be in (0, ${SERVER_CARD_MAX_TTL_SECONDS}] seconds`,
+    );
+  }
+  if (issuedAt.getTime() > refNowMs + SERVER_CARD_MAX_CLOCK_SKEW_SECONDS * 1000) {
+    throw new CampfireCryptoError("Server card issued_at is too far in the future");
+  }
+  if (expiresAt.getTime() <= refNowMs) {
+    throw new CampfireCryptoError("Server card has expired");
+  }
+
+  const sigBytes = decodeB64Exact(sigB64, "signature", HYBRID_SIG_LEN);
+  const canonicalBytes = Buffer.from(canonicalJsonCompact(cardObj), "utf8");
+  if (!sigVerify(pubBytes, canonicalBytes, sigBytes, SERVER_CARD_SIG_DOMAIN)) {
+    throw new CampfireCryptoError("Invalid hybrid Ed25519+ML-DSA-65 server card signature");
+  }
+
+  return {
+    domain,
+    card: cardObj as unknown as ServerCard,
+    signature: sigB64.trim(),
+    fingerprint_sha384: actualFp,
+    issued_at: issuedAt,
+    expires_at: expiresAt,
+    raw_card: { ...cardObj },
+    signature_verified: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 9. Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+// ---------------------------------------------------------------------------
+
+function zeroBuffer(buf: Uint8Array): void {
+  buf.fill(0);
+}
+
+export interface EncryptedAttachment {
+  ciphertext: Buffer;
+  fileKey: Buffer;
+  nonce: Buffer;
+  sha384: string;
+  aad: Buffer;
+}
+
+export interface EncryptedP2pSignal {
+  nonce: Buffer;
+  ciphertext: Buffer;
+  senderSig: Buffer;
+  aad: Buffer;
+}
+
+export function buildAttachmentAad(
+  channelId: string | Uint8Array,
+  attachmentId: string | Uint8Array,
+  isPreview = false,
+): Buffer {
+  const cid = Buffer.from(toUtf8NoPipe(channelId, "channel_id").toString("utf8").toLowerCase(), "utf8");
+  const aid = Buffer.from(toUtf8NoPipe(attachmentId, "attachment_id").toString("utf8").toLowerCase(), "utf8");
+  if (cid.length === 0 || aid.length === 0) {
+    throw new Error("channel_id and attachment_id must be non-empty");
+  }
+  const prefix = isPreview ? PREVIEW_AAD_PREFIX : FILE_AAD_PREFIX;
+  return Buffer.concat([prefix, cid, Buffer.from("|", "ascii"), aid]);
+}
+
+export function encryptAttachmentBlob(params: {
+  plaintext: Uint8Array;
+  channelId: string | Uint8Array;
+  attachmentId: string | Uint8Array;
+  fileKey?: Uint8Array;
+  nonce?: Uint8Array;
+  isPreview?: boolean;
+}): EncryptedAttachment {
+  const key = params.fileKey
+    ? Buffer.from(params.fileKey)
+    : nodeCrypto.randomBytes(AES256GCM_KEY_LEN);
+  const nonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (key.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${key.length}`);
+  }
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
+  }
+  const aad = buildAttachmentAad(params.channelId, params.attachmentId, params.isPreview ?? false);
+  const ciphertext = aeadEncrypt(key, nonce, params.plaintext, aad);
+  const sha384 = nodeCrypto.createHash("sha384").update(params.plaintext).digest("hex");
+  return { ciphertext, fileKey: key, nonce, sha384, aad };
+}
+
+export function decryptAttachmentBlob(params: {
+  ciphertext: Uint8Array;
+  channelId: string | Uint8Array;
+  attachmentId: string | Uint8Array;
+  fileKey: Uint8Array;
+  nonce: Uint8Array;
+  expectedSha384?: string | null;
+  isPreview?: boolean;
+}): Buffer {
+  if (params.ciphertext.length < AES256GCM_TAG_LEN) {
+    throw new DecryptionError("Encrypted attachment shorter than 16-byte GCM tag");
+  }
+  if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`fileKey must be ${AES256GCM_KEY_LEN} bytes`);
+  }
+  if (params.nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new DecryptionError(`nonce must be ${AES256GCM_NONCE_LEN} bytes`);
+  }
+  const aad = buildAttachmentAad(params.channelId, params.attachmentId, params.isPreview ?? false);
+  const plaintext = aeadDecrypt(params.fileKey, params.nonce, params.ciphertext, aad);
+  if (params.expectedSha384 !== undefined && params.expectedSha384 !== null) {
+    const exp = params.expectedSha384.trim().toLowerCase();
+    if (!HEX_SHA384_LOWER_RE.test(exp)) {
+      throw new DecryptionError("expectedSha384 must be 96 hex chars");
+    }
+    const actual = nodeCrypto.createHash("sha384").update(plaintext).digest("hex");
+    if (!timingSafeHexEqual(actual, exp)) {
+      throw new DecryptionError("Attachment SHA-384 integrity check failed");
+    }
+  }
+  return plaintext;
+}
+
+export function deriveP2pSignalKey(
+  cek: Uint8Array,
+  dmId: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (cek.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`CEK must be ${AES256GCM_KEY_LEN} bytes, got ${cek.length}`);
+  }
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be >= 1, got ${epoch}`);
+  }
+  const dm = toUtf8NoPipe(dmId, "dm_id").toString("utf8").toLowerCase();
+  if (!dm) throw new Error("dm_id must be non-empty");
+  return hkdfSha384(
+    cek,
+    Buffer.alloc(0),
+    Buffer.concat([P2P_SIGNAL_INFO_PREFIX, Buffer.from(`${dm}|${epoch}`, "utf8")]),
+    AES256GCM_KEY_LEN,
+  );
+}
+
+export function buildP2pSignalAad(
+  dmId: string | Uint8Array,
+  transferId: string | Uint8Array,
+  senderUserId: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be >= 1, got ${epoch}`);
+  }
+  const dm = toUtf8NoPipe(dmId, "dm_id").toString("utf8").toLowerCase();
+  const tx = toUtf8NoPipe(transferId, "transfer_id").toString("utf8").toLowerCase();
+  const sender = toUtf8NoPipe(senderUserId, "sender_user_id").toString("utf8").toLowerCase();
+  if (!dm || !tx || !sender) {
+    throw new Error("dm_id, transfer_id, and sender_user_id must be non-empty");
+  }
+  return Buffer.concat([
+    P2P_SIGNAL_AAD_PREFIX,
+    Buffer.from(`${dm}|${tx}|${sender}|${epoch}`, "utf8"),
+  ]);
+}
+
+export function encryptP2pSignal(params: {
+  cek: Uint8Array;
+  dmId: string | Uint8Array;
+  transferId: string | Uint8Array;
+  senderUserId: string | Uint8Array;
+  epoch: number;
+  plaintext: Uint8Array;
+  senderIkSigPriv: Uint8Array;
+  nonce?: Uint8Array;
+}): EncryptedP2pSignal {
+  const nonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
+  }
+  const maxPtLen = P2P_MAX_CIPHERTEXT_LEN - AES256GCM_TAG_LEN;
+  if (params.plaintext.length > maxPtLen) {
+    throw new Error(
+      `P2P signal plaintext exceeds maximum ${maxPtLen} bytes, got ${params.plaintext.length}`,
+    );
+  }
+  const sigKey = deriveP2pSignalKey(params.cek, params.dmId, params.epoch);
+  const aad = buildP2pSignalAad(params.dmId, params.transferId, params.senderUserId, params.epoch);
+  const ciphertext = aeadEncrypt(sigKey, nonce, params.plaintext, aad);
+  const signedPayload = Buffer.concat([aad, Buffer.from("|", "ascii"), nonce, ciphertext]);
+  const senderSig = sigSign(params.senderIkSigPriv, signedPayload, P2P_SIG_DOMAIN);
+  return { nonce, ciphertext, senderSig, aad };
+}
+
+export function decryptP2pSignal(params: {
+  cek: Uint8Array;
+  dmId: string | Uint8Array;
+  transferId: string | Uint8Array;
+  senderUserId: string | Uint8Array;
+  epoch: number;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
+  senderSig: Uint8Array;
+  senderIkSigPub: Uint8Array;
+}): Buffer {
+  if (params.nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new DecryptionError(`P2P signal nonce must be ${AES256GCM_NONCE_LEN} bytes`);
+  }
+  if (
+    params.ciphertext.length < P2P_MIN_CIPHERTEXT_LEN ||
+    params.ciphertext.length > P2P_MAX_CIPHERTEXT_LEN
+  ) {
+    throw new DecryptionError("P2P signal ciphertext length out of bounds");
+  }
+  if (params.senderSig.length !== HYBRID_SIG_LEN) {
+    throw new DecryptionError(`P2P signal senderSig must be ${HYBRID_SIG_LEN} bytes`);
+  }
+  let aad: Buffer;
+  try {
+    aad = buildP2pSignalAad(params.dmId, params.transferId, params.senderUserId, params.epoch);
+  } catch (err) {
+    throw new DecryptionError(err instanceof Error ? err.message : String(err));
+  }
+  const signedPayload = Buffer.concat([
+    aad,
+    Buffer.from("|", "ascii"),
+    params.nonce,
+    params.ciphertext,
+  ]);
+  if (!sigVerify(params.senderIkSigPub, signedPayload, params.senderSig, P2P_SIG_DOMAIN)) {
+    throw new DecryptionError("Invalid hybrid sender_sig over P2P signal");
+  }
+  const sigKey = deriveP2pSignalKey(params.cek, params.dmId, params.epoch);
+  return aeadDecrypt(sigKey, params.nonce, params.ciphertext, aad);
+}
+
+export function buildP2pChunkAad(
+  transferId: string | Uint8Array,
+  flags: number,
+  chunkIndex: number | bigint,
+): Buffer {
+  if (flags !== P2P_FLAG_DATA && flags !== P2P_FLAG_FINAL) {
+    throw new Error(`Invalid P2P chunk flags: ${flags}`);
+  }
+  const idx = typeof chunkIndex === "bigint" ? chunkIndex : BigInt(chunkIndex);
+  if (typeof chunkIndex === "number" && (!Number.isInteger(chunkIndex) || chunkIndex < 0)) {
+    throw new Error(`Invalid P2P chunk_index: ${chunkIndex}`);
+  }
+  if (idx < 0n || idx > 0xffffffffffffffffn) {
+    throw new Error(`Invalid P2P chunk_index: ${idx.toString()}`);
+  }
+  const tx = toUtf8NoPipe(transferId, "transfer_id").toString("utf8").toLowerCase();
+  if (!tx) throw new Error("transfer_id must be non-empty");
+  return Buffer.concat([
+    P2P_CHUNK_AAD_PREFIX,
+    Buffer.from(`${tx}|${flags}|${idx.toString()}`, "utf8"),
+  ]);
+}
+
+export function encryptP2pChunk(params: {
+  fileKey: Uint8Array;
+  transferId: string | Uint8Array;
+  chunkIndex: number | bigint;
+  plaintextChunk: Uint8Array;
+  isFinal?: boolean;
+  nonce?: Uint8Array;
+}): Buffer {
+  if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${params.fileKey.length}`);
+  }
+  const nonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
+  }
+  const flags = params.isFinal ? P2P_FLAG_FINAL : P2P_FLAG_DATA;
+  const idx = typeof params.chunkIndex === "bigint" ? params.chunkIndex : BigInt(params.chunkIndex);
+  const aad = buildP2pChunkAad(params.transferId, flags, idx);
+  const header = Buffer.alloc(P2P_CHUNK_HEADER_LEN);
+  P2P_CHUNK_MAGIC.copy(header, 0);
+  header.writeUInt8(flags, 4);
+  header.writeBigUInt64BE(idx, 5);
+  const ct = aeadEncrypt(params.fileKey, nonce, params.plaintextChunk, aad);
+  return Buffer.concat([header, nonce, ct]);
+}
+
+export function decryptP2pChunk(params: {
+  fileKey: Uint8Array;
+  transferId: string | Uint8Array;
+  frame: Uint8Array;
+  expectedIndex?: number | bigint;
+}): { flags: number; chunkIndex: bigint; plaintext: Buffer } {
+  if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`fileKey must be ${AES256GCM_KEY_LEN} bytes`);
+  }
+  const minLen = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN;
+  if (params.frame.length < minLen) {
+    throw new DecryptionError("CFP2 chunk frame truncated");
+  }
+  const buf = Buffer.from(params.frame.buffer, params.frame.byteOffset, params.frame.byteLength);
+  if (!buf.subarray(0, 4).equals(P2P_CHUNK_MAGIC)) {
+    throw new DecryptionError("Invalid CFP2 chunk magic");
+  }
+  const flags = buf.readUInt8(4);
+  if (flags !== P2P_FLAG_DATA && flags !== P2P_FLAG_FINAL) {
+    throw new DecryptionError(`Invalid CFP2 chunk flags: ${flags}`);
+  }
+  const chunkIndex = buf.readBigUInt64BE(5);
+  if (params.expectedIndex !== undefined) {
+    const exp = BigInt(params.expectedIndex);
+    if (chunkIndex !== exp) {
+      throw new DecryptionError(
+        `Out-of-order CFP2 chunk_index: expected ${exp.toString()}, got ${chunkIndex.toString()}`,
+      );
+    }
+  }
+  const ivEnd = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN;
+  const nonce = buf.subarray(P2P_CHUNK_HEADER_LEN, ivEnd);
+  const ciphertext = buf.subarray(ivEnd);
+  let aad: Buffer;
+  try {
+    aad = buildP2pChunkAad(params.transferId, flags, chunkIndex);
+  } catch (err) {
+    throw new DecryptionError(err instanceof Error ? err.message : String(err));
+  }
+  const plaintext = aeadDecrypt(params.fileKey, nonce, ciphertext, aad);
+  return { flags, chunkIndex, plaintext };
+}
+
+export class P2pFileTransferSender {
+  readonly transferId: string;
+  readonly sizeBytes: number;
+  readonly chunkSize: number;
+  private key: Buffer;
+  nextIndex = 0n;
+  bytesSent = 0;
+  private hasher: nodeCrypto.Hash;
+  private done = false;
+  private digestHex: string | null = null;
+
+  constructor(params: {
+    transferId: string;
+    fileKey: Uint8Array;
+    sizeBytes: number;
+    chunkSize?: number;
+  }) {
+    if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+      throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${params.fileKey.length}`);
+    }
+    if (!Number.isInteger(params.sizeBytes) || params.sizeBytes < 0) {
+      throw new Error(`sizeBytes must be >= 0, got ${params.sizeBytes}`);
+    }
+    const chunkSize = params.chunkSize ?? P2P_DEFAULT_CHUNK_SIZE;
+    if (!Number.isInteger(chunkSize) || chunkSize < 1) {
+      throw new Error(`chunkSize must be >= 1, got ${chunkSize}`);
+    }
+    toUtf8NoPipe(params.transferId, "transfer_id");
+    this.transferId = params.transferId.toLowerCase();
+    this.sizeBytes = params.sizeBytes;
+    this.chunkSize = chunkSize;
+    this.key = Buffer.from(params.fileKey);
+    this.hasher = nodeCrypto.createHash("sha384");
+  }
+
+  get isDone(): boolean {
+    return this.done;
+  }
+
+  get sha384Hex(): string | null {
+    return this.digestHex;
+  }
+
+  encryptNextChunk(
+    plaintextChunk: Uint8Array,
+    options: { isFinal?: boolean; nonce?: Uint8Array } = {},
+  ): Buffer {
+    if (this.done) {
+      throw new CampfireCryptoError("P2P file transfer sender is already finalized or cancelled");
+    }
+    const newTotal = this.bytesSent + plaintextChunk.length;
+    if (newTotal > this.sizeBytes) {
+      this.cancel();
+      throw new CampfireCryptoError("P2P chunk exceeds declared sizeBytes");
+    }
+    const isFinal = options.isFinal ?? newTotal === this.sizeBytes;
+    if (isFinal && newTotal !== this.sizeBytes) {
+      this.cancel();
+      throw new CampfireCryptoError("Final P2P chunk does not reach declared sizeBytes");
+    }
+    let frame: Buffer;
+    try {
+      frame = encryptP2pChunk({
+        fileKey: this.key,
+        transferId: this.transferId,
+        chunkIndex: this.nextIndex,
+        plaintextChunk,
+        isFinal,
+        nonce: options.nonce,
+      });
+    } catch (err) {
+      this.cancel();
+      throw err;
+    }
+    this.hasher.update(plaintextChunk);
+    this.bytesSent = newTotal;
+    this.nextIndex += 1n;
+    if (isFinal) {
+      this.digestHex = this.hasher.digest("hex");
+      this.done = true;
+      zeroBuffer(this.key);
+    }
+    return frame;
+  }
+
+  encryptAllChunks(data: Uint8Array): Buffer[] {
+    if (data.length !== this.sizeBytes) {
+      this.cancel();
+      throw new CampfireCryptoError(
+        `Data length (${data.length}) does not match sizeBytes (${this.sizeBytes})`,
+      );
+    }
+    if (this.sizeBytes === 0) {
+      return [this.encryptNextChunk(Buffer.alloc(0), { isFinal: true })];
+    }
+    const frames: Buffer[] = [];
+    let offset = 0;
+    while (offset < data.length) {
+      const end = Math.min(offset + this.chunkSize, data.length);
+      const chunk = data.subarray(offset, end);
+      offset = end;
+      frames.push(this.encryptNextChunk(chunk, { isFinal: offset === data.length }));
+    }
+    return frames;
+  }
+
+  cancel(): void {
+    this.done = true;
+    zeroBuffer(this.key);
+  }
+}
+
+export class P2pFileTransferReceiver {
+  readonly transferId: string;
+  readonly sizeBytes: number;
+  readonly expectedSha384: string;
+  private key: Buffer;
+  expectedIndex = 0n;
+  bytesReceived = 0;
+  private hasher: nodeCrypto.Hash;
+  private done = false;
+  private failed = false;
+
+  constructor(params: {
+    transferId: string;
+    fileKey: Uint8Array;
+    sizeBytes: number;
+    expectedSha384: string;
+  }) {
+    if (params.fileKey.length !== AES256GCM_KEY_LEN) {
+      throw new Error(`fileKey must be ${AES256GCM_KEY_LEN} bytes, got ${params.fileKey.length}`);
+    }
+    if (!Number.isInteger(params.sizeBytes) || params.sizeBytes < 0) {
+      throw new Error(`sizeBytes must be >= 0, got ${params.sizeBytes}`);
+    }
+    if (!HEX_SHA384_LOWER_RE.test(params.expectedSha384)) {
+      throw new Error("expectedSha384 must be 96 lowercase hex chars");
+    }
+    toUtf8NoPipe(params.transferId, "transfer_id");
+    this.transferId = params.transferId.toLowerCase();
+    this.sizeBytes = params.sizeBytes;
+    this.expectedSha384 = params.expectedSha384;
+    this.key = Buffer.from(params.fileKey);
+    this.hasher = nodeCrypto.createHash("sha384");
+  }
+
+  get isDone(): boolean {
+    return this.done;
+  }
+
+  get isFailed(): boolean {
+    return this.failed;
+  }
+
+  receiveChunk(frame: Uint8Array): { plaintext: Buffer; isFinal: boolean } {
+    if (this.done || this.failed) {
+      throw new DecryptionError("P2P file transfer receiver is closed");
+    }
+    try {
+      const { flags, plaintext } = decryptP2pChunk({
+        fileKey: this.key,
+        transferId: this.transferId,
+        frame,
+        expectedIndex: this.expectedIndex,
+      });
+      const newTotal = this.bytesReceived + plaintext.length;
+      if (newTotal > this.sizeBytes) {
+        throw new DecryptionError("Cumulative P2P decrypted bytes exceed declared sizeBytes");
+      }
+      this.hasher.update(plaintext);
+      this.bytesReceived = newTotal;
+      this.expectedIndex += 1n;
+      const isFinal = flags === P2P_FLAG_FINAL;
+      if (isFinal) {
+        if (this.bytesReceived !== this.sizeBytes) {
+          throw new DecryptionError("Final P2P chunk byte count does not match sizeBytes");
+        }
+        const actualSha = this.hasher.digest("hex");
+        if (!timingSafeHexEqual(actualSha, this.expectedSha384)) {
+          throw new DecryptionError("P2P file transfer SHA-384 verification failed");
+        }
+        this.done = true;
+        zeroBuffer(this.key);
+      }
+      return { plaintext, isFinal };
+    } catch (err) {
+      this.cancel();
+      throw err;
+    }
+  }
+
+  cancel(): void {
+    this.failed = true;
+    zeroBuffer(this.key);
+  }
+}
+
+export function verifyP2pFileVectors(
+  source: string | Record<string, any>,
+): Record<string, boolean> {
+  const vectors =
+    typeof source === "string"
+      ? (JSON.parse(readFileSync(source, "utf8")) as Record<string, any>)
+      : source;
+  if (vectors.protocol !== "campfire-p2p-file-v1") {
+    throw new CampfireCryptoError(`Unexpected P2P vector protocol: ${vectors.protocol}`);
+  }
+  const results: Record<string, boolean> = {};
+
+  const sigVec = vectors.signal;
+  const cek = Buffer.from(sigVec.cek_hex, "hex");
+  const expectedSigKey = Buffer.from(sigVec.signal_key_hex, "hex");
+  results.p2p_signal_key = deriveP2pSignalKey(cek, sigVec.dm_id, sigVec.epoch).equals(
+    expectedSigKey,
+  );
+
+  const expectedAad = Buffer.from(sigVec.aad_hex, "hex");
+  results.p2p_signal_aad = buildP2pSignalAad(
+    sigVec.dm_id,
+    sigVec.transfer_id,
+    sigVec.sender_user_id,
+    sigVec.epoch,
+  ).equals(expectedAad);
+
+  const ikPub = Buffer.from(sigVec.sender_ik_sig_pub_hex, "hex");
+  const ikPriv = Buffer.from(sigVec.sender_ik_sig_priv_hex, "hex");
+  const nonce = Buffer.from(sigVec.nonce_hex, "hex");
+  const pt = Buffer.from(sigVec.plaintext_hex, "hex");
+  const expectedCt = Buffer.from(sigVec.ciphertext_with_tag_hex, "hex");
+  const expectedSig = Buffer.from(sigVec.sender_sig_hex, "hex");
+
+  const enc = encryptP2pSignal({
+    cek,
+    dmId: sigVec.dm_id,
+    transferId: sigVec.transfer_id,
+    senderUserId: sigVec.sender_user_id,
+    epoch: sigVec.epoch,
+    plaintext: pt,
+    senderIkSigPriv: ikPriv,
+    nonce,
+  });
+  results.p2p_signal_encrypt =
+    enc.aad.equals(expectedAad) &&
+    enc.ciphertext.equals(expectedCt) &&
+    enc.senderSig.length === HYBRID_SIG_LEN;
+  results.p2p_signal_sig_verify = sigVerify(
+    ikPub,
+    Buffer.concat([expectedAad, Buffer.from("|", "ascii"), nonce, expectedCt]),
+    expectedSig,
+    P2P_SIG_DOMAIN,
+  );
+  results.p2p_signal_decrypt = decryptP2pSignal({
+    cek,
+    dmId: sigVec.dm_id,
+    transferId: sigVec.transfer_id,
+    senderUserId: sigVec.sender_user_id,
+    epoch: sigVec.epoch,
+    nonce,
+    ciphertext: expectedCt,
+    senderSig: expectedSig,
+    senderIkSigPub: ikPub,
+  }).equals(pt);
+
+  const xfer = vectors.chunk_transfer;
+  const fileKey = Buffer.from(xfer.file_key_hex, "hex");
+  const expectedSha = String(xfer.expected_sha384_hex);
+  const receiver = new P2pFileTransferReceiver({
+    transferId: xfer.transfer_id,
+    fileKey,
+    sizeBytes: Number(xfer.size_bytes),
+    expectedSha384: expectedSha,
+  });
+  const parts: Buffer[] = [];
+  let chunksOk = true;
+  for (const ch of xfer.chunks) {
+    const chNonce = Buffer.from(ch.nonce_hex, "hex");
+    const chPt = Buffer.from(ch.plaintext_hex, "hex");
+    const chAad = Buffer.from(ch.aad_hex, "hex");
+    const chFrame = Buffer.from(ch.frame_hex, "hex");
+    const isFinal = Number(ch.flags) === P2P_FLAG_FINAL;
+    const actualChAad = buildP2pChunkAad(xfer.transfer_id, Number(ch.flags), Number(ch.chunk_index));
+    const builtFrame = encryptP2pChunk({
+      fileKey,
+      transferId: xfer.transfer_id,
+      chunkIndex: Number(ch.chunk_index),
+      plaintextChunk: chPt,
+      isFinal,
+      nonce: chNonce,
+    });
+    if (!actualChAad.equals(chAad) || !builtFrame.equals(chFrame)) {
+      chunksOk = false;
+      break;
+    }
+    const dec = receiver.receiveChunk(chFrame);
+    if (!dec.plaintext.equals(chPt) || dec.isFinal !== isFinal) {
+      chunksOk = false;
+      break;
+    }
+    parts.push(dec.plaintext);
+  }
+  const reassembled = Buffer.concat(parts);
+  const actualSha = nodeCrypto.createHash("sha384").update(reassembled).digest("hex");
+  results.p2p_chunk_transfer =
+    chunksOk &&
+    receiver.isDone &&
+    reassembled.length === Number(xfer.size_bytes) &&
+    actualSha === expectedSha;
+
+  if (vectors.attachment) {
+    const att = vectors.attachment;
+    const attKey = Buffer.from(att.file_key_hex, "hex");
+    const attNonce = Buffer.from(att.nonce_hex, "hex");
+    const attPt = Buffer.from(att.plaintext_hex, "hex");
+    const attAad = Buffer.from(att.aad_hex, "hex");
+    const attCt = Buffer.from(att.ciphertext_with_tag_hex, "hex");
+    const attEnc = encryptAttachmentBlob({
+      plaintext: attPt,
+      channelId: att.channel_id,
+      attachmentId: att.attachment_id,
+      fileKey: attKey,
+      nonce: attNonce,
+      isPreview: Boolean(att.is_preview),
+    });
+    const attDec = decryptAttachmentBlob({
+      ciphertext: attCt,
+      channelId: att.channel_id,
+      attachmentId: att.attachment_id,
+      fileKey: attKey,
+      nonce: attNonce,
+      expectedSha384: att.expected_sha384_hex,
+      isPreview: Boolean(att.is_preview),
+    });
+    results.p2p_attachment_blob =
+      attEnc.aad.equals(attAad) &&
+      attEnc.ciphertext.equals(attCt) &&
+      attEnc.sha384 === att.expected_sha384_hex &&
+      attDec.equals(attPt);
+  }
 
   return results;
 }

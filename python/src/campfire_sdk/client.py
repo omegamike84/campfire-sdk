@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -19,25 +23,159 @@ import websockets
 
 from campfire_sdk import crypto
 from campfire_sdk.models import (
+    VALID_PRESENCE_STATES,
     AvatarPreset,
     CekEnvelope,
     Channel,
     CommandSpec,
     DecryptedMessage,
     DeviceKey,
+    DirectoryCardEntry,
+    DirectoryResponse,
+    DmCallAcceptResult,
+    DmCallActionResult,
+    DmCallJoinResult,
+    DmCallState,
+    DmCallType,
+    DmParticipant,
     DmThread,
     Embed,
+    FederatedCallJoinInfo,
+    FederationPeer,
     FriendEntry,
+    GuestChannelEnterResponse,
+    GuestChannelLeaveResponse,
+    GuestChannelSummary,
+    GuestExchangeResponse,
+    GuestPassportResponse,
+    IceServerConfig,
     MessageEnvelope,
+    NexusDirectoryResponse,
+    NexusEdge,
+    PresenceStatus,
+    ReadState,
+    ServerCard,
     ServerInfo,
+    ToyEvent,
+    UserPublic,
+    VerifiedServerCard,
+    WellKnownServerInfo,
     build_embed_envelope,
     build_text_envelope,
+    build_toy_event_envelope,
     parse_message_envelope,
 )
 
 logger = logging.getLogger("campfire_sdk.client")
 
 _FORBIDDEN_WS_QUERY_PARAMS = frozenset({"token", "access_token", "jwt", "auth"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_LEGACY_SERVER_PIN_KEY = "server:identity"
+
+CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB (2_097_152 bytes)
+MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB for large PQ key directories
+MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024  # 60 MiB cap for encrypted attachments
+MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024  # 4 MiB cap for encrypted previews
+MAX_WS_FRAME_BYTES = 256 * 1024  # 256 KiB (262_144 bytes)
+MAX_RETRY_AFTER_SECONDS = 30.0
+RETRY_BACKOFF_BASE_SECONDS = 0.5
+UPLOAD_MAX_RETRIES = 4
+DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE = 4096
+DEFAULT_MAX_CEK_CACHE_SIZE = 2048
+DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE = 2048
+
+_GLOBAL_CEK_ROTATION_REASONS = frozenset(
+    {"device_revoked", "ban", "member_deleted", "identity_reset"}
+)
+
+
+def _validate_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer >= 1, got {value!r}")
+    return value
+
+
+def _norm_opt_str(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip().lower()
+    return ""
+
+
+def _parse_retry_after_seconds(header_value: str | None, attempt: int) -> float:
+    """Honor numeric Retry-After header (capped), else exponential backoff."""
+    if header_value is not None:
+        raw = header_value.strip()
+        if raw:
+            try:
+                parsed = float(raw)
+            except ValueError:
+                parsed = math.nan
+            if math.isfinite(parsed) and parsed >= 0.0:
+                return min(MAX_RETRY_AFTER_SECONDS, parsed)
+    return min(MAX_RETRY_AFTER_SECONDS, RETRY_BACKOFF_BASE_SECONDS * (2**attempt))
+
+
+def _normalize_server_pin_key(base_url: str | None) -> str:
+    if base_url is None:
+        return _LEGACY_SERVER_PIN_KEY
+    cleaned = base_url.strip().rstrip("/").lower()
+    if not cleaned:
+        return _LEGACY_SERVER_PIN_KEY
+    return f"server:{cleaned}"
+
+
+async def _stream_request_capped(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    json_body: Any = None,
+    content: bytes | None = None,
+    params: Mapping[str, Any] | None = None,
+    max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
+) -> httpx.Response:
+    """Perform an HTTP request with a hard streaming response-body byte cap."""
+    async with client.stream(
+        method,
+        url,
+        json=json_body,
+        content=content,
+        params=params,
+        headers=headers,
+    ) as resp:
+        raw_len = resp.headers.get("content-length")
+        if raw_len is not None:
+            try:
+                declared = int(raw_len.strip())
+            except ValueError:
+                declared = -1
+            if declared > max_bytes:
+                raise CampfireClientError(
+                    f"HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+                )
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise CampfireClientError(
+                    f"HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        cleaned_headers = [
+            (k, v)
+            for k, v in resp.headers.multi_items()
+            if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")
+        ]
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=cleaned_headers,
+            content=body,
+            request=resp.request,
+        )
 
 
 class CampfireClientError(Exception):
@@ -132,10 +270,23 @@ class TofuPinStore:
     def __init__(self, path: str | Path | None = None) -> None:
         self._path = Path(path) if path is not None else None
         self._pins: dict[str, str] = {}
+        self._batch_depth = 0
+        self._dirty = False
         if self._path is not None and self._path.exists():
             data = json.loads(self._path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 self._pins = {str(k): str(v) for k, v in data.items()}
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Defer disk flushes until the outermost batch completes."""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._dirty:
+                self._save()
 
     def get(self, key_id: str) -> str | None:
         return self._pins.get(key_id)
@@ -145,7 +296,9 @@ class TofuPinStore:
         existing = self._pins.get(key_id)
         if existing is None:
             self._pins[key_id] = normalized
-            self._save()
+            self._dirty = True
+            if self._batch_depth == 0:
+                self._save()
             return
         if existing != normalized:
             raise TofuKeyMismatchError(
@@ -171,8 +324,13 @@ class TofuPinStore:
             )
         self.verify_and_pin(f"device:{device.device_id.lower()}", computed)
 
-    def verify_server_info(self, info: ServerInfo) -> None:
-        """Verify server_sig_public_key length, SHA-384 fingerprint, and TOFU pin."""
+    def verify_server_info(self, info: ServerInfo, base_url: str | None = None) -> None:
+        """Verify server_sig_public_key length, SHA-384 fingerprint, and scoped TOFU pin.
+
+        Pins are scoped to ``server:<normalized_base_url>`` when ``base_url`` is provided.
+        If only a legacy unscoped ``server:identity`` entry exists, it is verified and
+        migrated to the scoped key on match.
+        """
         if info.pqc_suite_version != crypto.PQC_SUITE_VERSION:
             raise CampfireClientError(
                 f"Unsupported pqc_suite_version: {info.pqc_suite_version!r}"
@@ -183,9 +341,28 @@ class TofuPinStore:
             raise TofuKeyMismatchError(
                 "Server info fingerprint does not match server_sig_public_key"
             )
-        self.verify_and_pin("server:identity", computed)
+        pin_key = _normalize_server_pin_key(base_url)
+        if (
+            pin_key != _LEGACY_SERVER_PIN_KEY
+            and pin_key not in self._pins
+            and _LEGACY_SERVER_PIN_KEY in self._pins
+        ):
+            legacy = self._pins[_LEGACY_SERVER_PIN_KEY]
+            if legacy != computed:
+                raise TofuKeyMismatchError(
+                    f"TOFU fingerprint mismatch for {_LEGACY_SERVER_PIN_KEY}: "
+                    f"pinned={legacy[:12]}... got={computed[:12]}..."
+                )
+            del self._pins[_LEGACY_SERVER_PIN_KEY]
+            self._pins[pin_key] = computed
+            self._dirty = True
+            if self._batch_depth == 0:
+                self._save()
+            return
+        self.verify_and_pin(pin_key, computed)
 
     def _save(self) -> None:
+        self._dirty = False
         if self._path is None:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,6 +386,106 @@ def validate_ws_url(ws_url: str) -> str:
             "use first-frame auth only"
         )
     return ws_url
+
+
+def _normalize_hostname(host: str | None) -> str:
+    if not host:
+        return ""
+    return host.strip().lower().rstrip(".").strip("[]")
+
+
+def _validate_well_known_info(
+    data: Mapping[str, Any],
+    *,
+    queried_url: str,
+    require_federation_enabled: bool = False,
+) -> WellKnownServerInfo:
+    raw_domain = str(data["domain"])
+    domain_norm = _normalize_hostname(raw_domain)
+    api_base_url = str(data["api_base_url"]).strip()
+    federation_enabled = bool(data["federation_enabled"])
+
+    parsed_api = urlsplit(api_base_url)
+    api_scheme = parsed_api.scheme.lower()
+    api_host = _normalize_hostname(parsed_api.hostname)
+
+    if not api_host:
+        raise CampfireClientError(
+            f"Invalid well-known api_base_url (missing hostname): {api_base_url!r}"
+        )
+    if api_scheme == "http":
+        if api_host not in _LOOPBACK_HOSTS:
+            raise CampfireClientError(
+                f"Insecure well-known api_base_url scheme {api_scheme!r} for host {api_host!r}; "
+                "https:// is required outside localhost/loopback"
+            )
+    elif api_scheme != "https":
+        raise CampfireClientError(
+            f"Unsupported well-known api_base_url scheme {api_scheme!r}; https:// is required"
+        )
+
+    parsed_target = urlsplit(queried_url)
+    target_host = _normalize_hostname(parsed_target.hostname)
+    if target_host and api_host != target_host:
+        raise CampfireClientError(
+            f"Well-known api_base_url host {api_host!r} does not match queried domain "
+            f"{target_host!r}"
+        )
+    if domain_norm and target_host and domain_norm != target_host:
+        raise CampfireClientError(
+            f"Well-known domain {raw_domain!r} does not match queried domain {target_host!r}"
+        )
+    if require_federation_enabled and not federation_enabled:
+        raise CampfireClientError(
+            f"Federation is disabled on {target_host or domain_norm}"
+        )
+
+    return WellKnownServerInfo(
+        domain=raw_domain,
+        api_base_url=api_base_url,
+        api_version=str(data["api_version"]),
+        pqc_suite_version=str(data["pqc_suite_version"]),
+        server_sig_fingerprint_sha384=str(data["server_sig_fingerprint_sha384"]),
+        federation_enabled=federation_enabled,
+    )
+
+
+def _validate_nexus_relay_url(relay_url: str) -> str:
+    """Validate a Nexus relay base URL: require https:// except on loopback hosts."""
+    cleaned = relay_url.strip().rstrip("/")
+    if not cleaned:
+        raise CampfireClientError("Nexus relay_url must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in cleaned):
+        raise CampfireClientError("Nexus relay_url must not contain whitespace or control chars")
+    if "#" in cleaned:
+        raise CampfireClientError("Nexus relay_url must not contain fragments")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise CampfireClientError(f"Invalid Nexus relay_url: {relay_url!r}") from exc
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise CampfireClientError("Nexus relay_url must not contain userinfo credentials")
+    scheme = parsed.scheme.lower()
+    host = _normalize_hostname(parsed.hostname)
+    if not host:
+        raise CampfireClientError(f"Nexus relay_url missing hostname: {relay_url!r}")
+    if scheme == "http":
+        if host not in _LOOPBACK_HOSTS:
+            raise CampfireClientError(
+                f"Insecure Nexus relay_url scheme {scheme!r} for host {host!r}; "
+                "https:// is required outside localhost/loopback"
+            )
+    elif scheme != "https":
+        raise CampfireClientError(
+            f"Unsupported Nexus relay_url scheme {scheme!r}; https:// is required"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise CampfireClientError("Nexus relay_url contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise CampfireClientError("Nexus relay_url contains an invalid port")
+    return cleaned
 
 
 def _http_to_ws_url(base_url: str) -> str:
@@ -235,7 +512,19 @@ class CampfireClient:
         timeout: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
         channel_key_refresh_cooldown: float = 15.0,
+        max_device_key_cache_size: int = DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+        max_cek_cache_size: int = DEFAULT_MAX_CEK_CACHE_SIZE,
+        max_channel_fetch_ts_cache_size: int = DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
     ) -> None:
+        self._max_device_key_cache_size = _validate_positive_int(
+            "max_device_key_cache_size", max_device_key_cache_size
+        )
+        self._max_cek_cache_size = _validate_positive_int(
+            "max_cek_cache_size", max_cek_cache_size
+        )
+        self._max_channel_fetch_ts_cache_size = _validate_positive_int(
+            "max_channel_fetch_ts_cache_size", max_channel_fetch_ts_cache_size
+        )
         self.base_url = base_url.rstrip("/")
         self._bot_token = bot_token
         self._access_token = access_token or bot_token
@@ -245,11 +534,13 @@ class CampfireClient:
         self.sig_keypair = sig_keypair
         self.kem_keypair = kem_keypair
         self.tofu = tofu_store or TofuPinStore()
-        self._cek_cache: dict[tuple[str, int], bytes] = {}
-        self._device_key_cache: dict[str, DeviceKey] = {}
+        self._cek_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self._device_key_cache: OrderedDict[str, DeviceKey] = OrderedDict()
         self._channel_key_refresh_cooldown = channel_key_refresh_cooldown
-        self._channel_key_fetch_ts: dict[str, float] = {}
+        self._channel_key_fetch_ts: OrderedDict[str, float] = OrderedDict()
         self._channel_key_fetch_inflight: dict[str, asyncio.Task[list[DeviceKey]]] = {}
+        self._cache_eviction_gen: int = 0
+        self._active_ws: Any | None = None
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout,
@@ -278,23 +569,269 @@ class CampfireClient:
     # CEK & Key Cache Management
     # ------------------------------------------------------------------
 
+    def _cache_device_key(self, dk: DeviceKey) -> None:
+        key = dk.device_id.lower()
+        self._device_key_cache[key] = dk
+        self._device_key_cache.move_to_end(key)
+        while len(self._device_key_cache) > self._max_device_key_cache_size:
+            self._device_key_cache.popitem(last=False)
+
+    def _get_cached_device_key(self, device_id: str) -> DeviceKey | None:
+        key = device_id.lower()
+        dk = self._device_key_cache.get(key)
+        if dk is not None:
+            self._device_key_cache.move_to_end(key)
+        return dk
+
     def set_channel_cek(self, channel_id: str, epoch: int, cek: bytes) -> None:
         if len(cek) != crypto.AES256GCM_KEY_LEN:
             raise ValueError(f"CEK must be {crypto.AES256GCM_KEY_LEN} bytes")
-        if epoch < 1:
-            raise ValueError("epoch must be >= 1")
-        self._cek_cache[(channel_id.lower(), epoch)] = cek
+        _validate_positive_int("epoch", epoch)
+        key = (channel_id.lower(), epoch)
+        self._cek_cache[key] = cek
+        self._cek_cache.move_to_end(key)
+        while len(self._cek_cache) > self._max_cek_cache_size:
+            self._cek_cache.popitem(last=False)
 
     def get_channel_cek(self, channel_id: str, epoch: int) -> bytes | None:
-        return self._cek_cache.get((channel_id.lower(), epoch))
+        key = (channel_id.lower(), epoch)
+        cek = self._cek_cache.get(key)
+        if cek is not None:
+            self._cek_cache.move_to_end(key)
+        return cek
 
     def get_latest_channel_cek(self, channel_id: str) -> tuple[int, bytes] | None:
         cid = channel_id.lower()
-        epochs = [ep for (c, ep) in self._cek_cache if c == cid]
-        if not epochs:
+        latest: int | None = None
+        for c, ep in self._cek_cache:
+            if c == cid and (latest is None or ep > latest):
+                latest = ep
+        if latest is None:
             return None
-        latest = max(epochs)
-        return latest, self._cek_cache[(cid, latest)]
+        key = (cid, latest)
+        cek = self._cek_cache[key]
+        self._cek_cache.move_to_end(key)
+        return latest, cek
+
+    def evict_device_key(self, device_id: str) -> bool:
+        """Evict a single cached device key (never modifies ``self.tofu``)."""
+        key = device_id.strip().lower()
+        if not key:
+            return False
+        self._cache_eviction_gen += 1
+        return self._device_key_cache.pop(key, None) is not None
+
+    def evict_user_device_keys(self, user_id: str, keep_device_id: str | None = None) -> int:
+        """Evict all cached device keys for ``user_id``, optionally keeping one device."""
+        uid = user_id.strip().lower()
+        if not uid:
+            return 0
+        self._cache_eviction_gen += 1
+        keep = keep_device_id.strip().lower() if keep_device_id else ""
+        to_remove = [
+            key
+            for key, dk in self._device_key_cache.items()
+            if dk.user_id.strip().lower() == uid and (not keep or key != keep)
+        ]
+        for key in to_remove:
+            self._device_key_cache.pop(key, None)
+        return len(to_remove)
+
+    def evict_peer_domain_device_keys(self, domain: str) -> int:
+        """Evict all cached device keys whose ``home_domain`` matches ``domain``."""
+        target = domain.strip().lower()
+        if not target:
+            return 0
+        self._cache_eviction_gen += 1
+        to_remove = [
+            key
+            for key, dk in self._device_key_cache.items()
+            if dk.home_domain is not None and dk.home_domain.strip().lower() == target
+        ]
+        for key in to_remove:
+            self._device_key_cache.pop(key, None)
+        return len(to_remove)
+
+    def evict_channel_ceks(self, channel_id: str) -> int:
+        """Evict all cached CEK epochs for ``channel_id``."""
+        cid = channel_id.strip().lower()
+        if not cid:
+            return 0
+        to_remove = [key for key in self._cek_cache if key[0] == cid]
+        for key in to_remove:
+            self._cek_cache.pop(key, None)
+        return len(to_remove)
+
+    def evict_all_ceks(self) -> int:
+        """Evict every cached CEK across all channels."""
+        count = len(self._cek_cache)
+        self._cek_cache.clear()
+        return count
+
+    def clear_channel_key_fetch_cooldown(self, channel_id: str | None = None) -> int:
+        """Clear rate-limit cooldown for one channel or all channels."""
+        if channel_id is None:
+            count = len(self._channel_key_fetch_ts)
+            self._channel_key_fetch_ts.clear()
+            return count
+        cid = channel_id.strip().lower()
+        if not cid:
+            return 0
+        return 1 if self._channel_key_fetch_ts.pop(cid, None) is not None else 0
+
+    def handle_ws_cache_event(self, event: dict[str, Any]) -> dict[str, int]:
+        """Idempotently evict stale keys/CEKs/cooldowns in response to server WS events."""
+        devices_evicted = 0
+        ceks_evicted = 0
+        cooldowns_cleared = 0
+        if not isinstance(event, Mapping):
+            return {
+                "devices_evicted": 0,
+                "ceks_evicted": 0,
+                "cooldowns_cleared": 0,
+            }
+        event_type = event.get("type")
+        payload = event.get("payload")
+        if not isinstance(event_type, str) or not isinstance(payload, Mapping):
+            return {
+                "devices_evicted": 0,
+                "ceks_evicted": 0,
+                "cooldowns_cleared": 0,
+            }
+
+        self_dev = _norm_opt_str(self.device_id)
+        self_user = _norm_opt_str(self.user_id)
+        start_gen = self._cache_eviction_gen
+        bump_gen = False
+
+        if event_type == "cek_rotation_required":
+            bump_gen = True
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            reason = _norm_opt_str(payload.get("reason"))
+            excl_user = _norm_opt_str(payload.get("excluded_user_id"))
+            excl_dev = _norm_opt_str(payload.get("excluded_device_id"))
+
+            if excl_dev:
+                if self.evict_device_key(excl_dev):
+                    devices_evicted += 1
+            elif excl_user:
+                devices_evicted += self.evict_user_device_keys(excl_user)
+
+            # Never wipe channel CEKs for other members (in-flight current_epoch needs them).
+            is_self_device = bool(excl_dev and self_dev and excl_dev == self_dev)
+            is_self_user = bool(excl_user and self_user and excl_user == self_user)
+            if is_self_device or (is_self_user and not excl_dev):
+                if reason in _GLOBAL_CEK_ROTATION_REASONS:
+                    ceks_evicted += self.evict_all_ceks()
+                elif reason == "bot_removed":
+                    if is_self_device or not channel_id:
+                        ceks_evicted += self.evict_all_ceks()
+                    else:
+                        ceks_evicted += self.evict_channel_ceks(channel_id)
+                elif channel_id:
+                    ceks_evicted += self.evict_channel_ceks(channel_id)
+
+            if reason in _GLOBAL_CEK_ROTATION_REASONS:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+            elif channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            elif reason == "bot_removed":
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+
+        elif event_type in ("channel_deleted", "dm_removed"):
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            if channel_id:
+                ceks_evicted += self.evict_channel_ceks(channel_id)
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+
+        elif event_type == "member_kicked":
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            target_user_id = _norm_opt_str(payload.get("target_user_id"))
+            banned = bool(payload.get("banned", False))
+            if channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            if banned:
+                bump_gen = True
+                if target_user_id:
+                    devices_evicted += self.evict_user_device_keys(target_user_id)
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+            if target_user_id and self_user and target_user_id == self_user:
+                if banned:
+                    ceks_evicted += self.evict_all_ceks()
+                elif channel_id:
+                    ceks_evicted += self.evict_channel_ceks(channel_id)
+
+        elif event_type == "member_updated":
+            user_id = _norm_opt_str(payload.get("user_id"))
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            action = _norm_opt_str(payload.get("action"))
+            status = _norm_opt_str(payload.get("status"))
+            is_banned = bool(payload.get("is_banned", False))
+            is_self = bool(user_id and self_user and user_id == self_user)
+            if is_banned or action == "ban" or status in (
+                "banned",
+                "deleted",
+                "disabled",
+                "suspended",
+            ):
+                bump_gen = True
+                if user_id:
+                    devices_evicted += self.evict_user_device_keys(user_id)
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+                if is_self:
+                    ceks_evicted += self.evict_all_ceks()
+            elif action == "removed" and channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+                if is_self:
+                    ceks_evicted += self.evict_channel_ceks(channel_id)
+
+        elif event_type == "member_identity_changed":
+            bump_gen = True
+            user_id = _norm_opt_str(payload.get("user_id"))
+            new_device_id = _norm_opt_str(payload.get("device_id"))
+            keep_dev: str | None = None
+            if (
+                user_id
+                and self_user
+                and user_id == self_user
+                and new_device_id
+                and new_device_id == self_dev
+            ):
+                keep_dev = self_dev
+            if user_id:
+                devices_evicted += self.evict_user_device_keys(user_id, keep_device_id=keep_dev)
+            cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+
+        elif event_type == "guest_left":
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            user_id = _norm_opt_str(payload.get("user_id"))
+            if user_id:
+                bump_gen = True
+                devices_evicted += self.evict_user_device_keys(user_id)
+            if channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            if user_id and self_user and user_id == self_user and channel_id:
+                ceks_evicted += self.evict_channel_ceks(channel_id)
+
+        elif event_type == "peer_suspended":
+            bump_gen = True
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            peer_domain = _norm_opt_str(payload.get("peer_domain"))
+            if peer_domain:
+                devices_evicted += self.evict_peer_domain_device_keys(peer_domain)
+            if channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            else:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+
+        if (devices_evicted > 0 or bump_gen) and self._cache_eviction_gen == start_gen:
+            self._cache_eviction_gen += 1
+
+        return {
+            "devices_evicted": devices_evicted,
+            "ceks_evicted": ceks_evicted,
+            "cooldowns_cleared": cooldowns_cleared,
+        }
 
     # ------------------------------------------------------------------
     # Internal Request Helper
@@ -306,15 +843,39 @@ class CampfireClient:
         path: str,
         *,
         json_body: Any = None,
+        content: bytes | None = None,
+        extra_headers: Mapping[str, str] | None = None,
         params: Mapping[str, Any] | None = None,
         auth: bool = True,
+        retry_on_429: bool = False,
+        max_retries: int = UPLOAD_MAX_RETRIES,
+        max_response_bytes: int = MAX_HTTP_RESPONSE_BYTES,
     ) -> httpx.Response:
         headers = self._auth_headers() if auth else {}
-        resp = await self._http.request(
-            method, path, json=json_body, params=params, headers=headers
-        )
-        resp.raise_for_status()
-        return resp
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if k.lower() == "authorization" and not auth:
+                    continue
+                headers[k] = v
+        attempt = 0
+        while True:
+            resp = await _stream_request_capped(
+                self._http,
+                method,
+                path,
+                headers=headers,
+                json_body=json_body,
+                content=content,
+                params=params,
+                max_bytes=max_response_bytes,
+            )
+            if retry_on_429 and resp.status_code == 429 and attempt < max_retries:
+                delay = _parse_retry_after_seconds(resp.headers.get("retry-after"), attempt)
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            resp.raise_for_status()
+            return resp
 
     # ------------------------------------------------------------------
     # Discovery & Health
@@ -332,10 +893,33 @@ class CampfireClient:
             require_invite=bool(data.get("require_invite", True)),
             capabilities=tuple(str(c) for c in data.get("capabilities", ())),
             scene_ids=tuple(str(s) for s in data.get("scene_ids", ())),
+            home_domain=str(data.get("home_domain", "campfire.local")),
+            federation_enabled=bool(data.get("federation_enabled", False)),
+            dm_federation_policy=str(data.get("dm_federation_policy", "peered_only")),
         )
         if verify_tofu:
-            self.tofu.verify_server_info(info)
+            self.tofu.verify_server_info(info, self.base_url)
         return info
+
+    async def discover_well_known(
+        self,
+        base_url: str | None = None,
+        *,
+        require_federation_enabled: bool = False,
+    ) -> WellKnownServerInfo:
+        """Fetch and validate ``GET /.well-known/campfire-server``."""
+        path = "/.well-known/campfire-server"
+        if base_url is not None and base_url.strip():
+            queried_base = base_url.strip().rstrip("/")
+            path = f"{queried_base}{path}"
+        else:
+            queried_base = self.base_url
+        data = (await self._request("GET", path, auth=False)).json()
+        return _validate_well_known_info(
+            data,
+            queried_url=queried_base,
+            require_federation_enabled=require_federation_enabled,
+        )
 
     async def healthz(self) -> dict[str, Any]:
         return dict((await self._request("GET", "/healthz", auth=False)).json())
@@ -384,15 +968,14 @@ class CampfireClient:
             separators=(",", ":"),
         ).encode("utf-8")
 
-        pw_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
-        rec_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
-        lbl_nonce = os.urandom(crypto.AES256GCM_NONCE_LEN)
-        pw_vault = pw_nonce + crypto.aead_encrypt(pw_keys.vault_key, pw_nonce, vault_plain)
-        rec_vault = rec_nonce + crypto.aead_encrypt(
-            rec_keys.recovery_vault_key, rec_nonce, vault_plain
+        pw_vault = crypto.VaultManager.wrap_vault(
+            pw_keys.vault_key, vault_plain, crypto.VAULT_AAD_PASSWORD
         )
-        label_ct = lbl_nonce + crypto.aead_encrypt(
-            pw_keys.vault_key, lbl_nonce, device_label.encode("utf-8")
+        rec_vault = crypto.VaultManager.wrap_vault(
+            rec_keys.recovery_vault_key, vault_plain, crypto.VAULT_AAD_RECOVERY
+        )
+        label_ct = crypto.VaultManager.encrypt_device_label(
+            pw_keys.vault_key, self.device_id, device_label
         )
         device_self_sig = crypto.sign_device_self_sig(
             self.sig_keypair.private_key,
@@ -471,10 +1054,10 @@ class CampfireClient:
         ):
             blob = crypto.b64_decode(backup["password_wrapped_vault"])
             if len(blob) > crypto.AES256GCM_NONCE_LEN + crypto.AES256GCM_TAG_LEN:
-                vault_bytes = crypto.aead_decrypt(
+                vault_bytes = crypto.VaultManager.unwrap_vault(
                     pw_keys.vault_key,
-                    blob[: crypto.AES256GCM_NONCE_LEN],
-                    blob[crypto.AES256GCM_NONCE_LEN :],
+                    blob,
+                    crypto.VAULT_AAD_PASSWORD,
                 )
                 vault = json.loads(vault_bytes.decode("utf-8"))
                 sig_priv = crypto.b64_decode(vault["ik_sig_priv_b64"])
@@ -542,6 +1125,7 @@ class CampfireClient:
         *,
         device_id: str | None = None,
         device_label: str = "campfire-bot",
+        label_key: bytes | None = None,
     ) -> dict[str, Any]:
         """Ensure this bot's assigned PQ device keypair is registered with the server."""
         if self.sig_keypair is None or self.kem_keypair is None:
@@ -569,9 +1153,17 @@ class CampfireClient:
             self.sig_keypair.public_key,
             self.kem_keypair.public_key,
         )
+        actual_label_key = (
+            label_key
+            if label_key is not None
+            else crypto.derive_bot_device_label_key(self.kem_keypair.private_key)
+        )
+        encrypted_label = crypto.VaultManager.encrypt_device_label(
+            actual_label_key, self.device_id, device_label
+        )
         body = {
             "device_id": self.device_id,
-            "device_label_ciphertext": crypto.b64_encode(device_label.encode("utf-8")),
+            "device_label_ciphertext": crypto.b64_encode(encrypted_label),
             "ik_sig_pub": crypto.b64_encode(self.sig_keypair.public_key),
             "dk_kem_pub": crypto.b64_encode(self.kem_keypair.public_key),
             "device_self_sig": crypto.b64_encode(device_self_sig),
@@ -605,6 +1197,7 @@ class CampfireClient:
                 occupant_count=int(r.get("occupant_count", 0)),
                 scene_id=r.get("scene_id"),
                 theme_tag=r.get("theme_tag"),
+                is_listed=bool(r.get("is_listed", False)),
             )
             for r in rows
         ]
@@ -612,8 +1205,19 @@ class CampfireClient:
     async def get_channel_keys(
         self, channel_id: str, *, verify_tofu: bool = True
     ) -> list[DeviceKey]:
-        rows = (await self._request("GET", f"/api/v1/channels/{channel_id}/keys")).json()
-        return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
+        evict_gen = self._cache_eviction_gen
+        rows = (
+            await self._request(
+                "GET",
+                f"/api/v1/channels/{channel_id}/keys",
+                max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+            )
+        ).json()
+        return self._parse_and_verify_device_keys(
+            rows,
+            verify_tofu=verify_tofu,
+            cache_keys=(evict_gen == self._cache_eviction_gen),
+        )
 
     async def _fetch_channel_keys_rate_limited(
         self, channel_id: str, *, verify_tofu: bool = True
@@ -625,8 +1229,13 @@ class CampfireClient:
         now = time.monotonic()
         last = self._channel_key_fetch_ts.get(cid)
         if last is not None and (now - last) < self._channel_key_refresh_cooldown:
+            self._channel_key_fetch_ts.move_to_end(cid)
             return []
+        evict_gen = self._cache_eviction_gen
         self._channel_key_fetch_ts[cid] = now
+        self._channel_key_fetch_ts.move_to_end(cid)
+        while len(self._channel_key_fetch_ts) > self._max_channel_fetch_ts_cache_size:
+            self._channel_key_fetch_ts.popitem(last=False)
 
         async def _do_fetch() -> list[DeviceKey]:
             try:
@@ -634,6 +1243,11 @@ class CampfireClient:
             except httpx.HTTPError:
                 return []
             finally:
+                if (
+                    evict_gen != self._cache_eviction_gen
+                    and self._channel_key_fetch_ts.get(cid) == now
+                ):
+                    self._channel_key_fetch_ts.pop(cid, None)
                 self._channel_key_fetch_inflight.pop(cid, None)
 
         task = asyncio.create_task(_do_fetch())
@@ -641,27 +1255,49 @@ class CampfireClient:
         return await task
 
     async def get_dm_keys(self, dm_id: str, *, verify_tofu: bool = True) -> list[DeviceKey]:
-        rows = (await self._request("GET", f"/api/v1/dms/{dm_id}/keys")).json()
-        return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
+        evict_gen = self._cache_eviction_gen
+        rows = (
+            await self._request(
+                "GET",
+                f"/api/v1/dms/{dm_id}/keys",
+                max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+            )
+        ).json()
+        return self._parse_and_verify_device_keys(
+            rows,
+            verify_tofu=verify_tofu,
+            cache_keys=(evict_gen == self._cache_eviction_gen),
+        )
 
     def _parse_and_verify_device_keys(
-        self, rows: list[dict[str, Any]], *, verify_tofu: bool
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        verify_tofu: bool,
+        cache_keys: bool = True,
     ) -> list[DeviceKey]:
         keys: list[DeviceKey] = []
-        for r in rows:
-            dk = DeviceKey(
-                user_id=str(r["user_id"]),
-                username=str(r.get("username", "")),
-                device_id=str(r["device_id"]),
-                ik_sig_pub=crypto.b64_decode(str(r["ik_sig_pub"])),
-                dk_kem_pub=crypto.b64_decode(str(r["dk_kem_pub"])),
-                device_self_sig=crypto.b64_decode(str(r["device_self_sig"])),
-                fingerprint_sha384=str(r["fingerprint_sha384"]),
-            )
-            if verify_tofu:
-                self.tofu.verify_device_key(dk)
-            self._device_key_cache[dk.device_id.lower()] = dk
-            keys.append(dk)
+        with self.tofu.batch():
+            for r in rows:
+                dk = DeviceKey(
+                    user_id=str(r["user_id"]),
+                    username=str(r.get("username", "")),
+                    device_id=str(r["device_id"]),
+                    ik_sig_pub=crypto.b64_decode(str(r["ik_sig_pub"])),
+                    dk_kem_pub=crypto.b64_decode(str(r["dk_kem_pub"])),
+                    device_self_sig=crypto.b64_decode(str(r["device_self_sig"])),
+                    fingerprint_sha384=str(r["fingerprint_sha384"]),
+                    is_bot=bool(r.get("is_bot", False)),
+                    home_domain=(
+                        str(r["home_domain"]) if r.get("home_domain") is not None else None
+                    ),
+                    is_guest=bool(r.get("is_guest", False)),
+                )
+                if verify_tofu:
+                    self.tofu.verify_device_key(dk)
+                if cache_keys:
+                    self._cache_device_key(dk)
+                keys.append(dk)
         return keys
 
     async def create_epoch(
@@ -694,15 +1330,17 @@ class CampfireClient:
         if self.sig_keypair is None:
             raise CampfireClientError("sig_keypair is required to sign CEK envelopes")
         actual_cek = os.urandom(crypto.AES256GCM_KEY_LEN) if cek is None else cek
-        peer_keys = (
-            recipients
-            if recipients is not None
-            else await self.get_channel_keys(channel_id, verify_tofu=True)
-        )
+        if recipients is None:
+            # get_channel_keys(verify_tofu=True) verifies each device once with batched TOFU flush.
+            peer_keys = await self.get_channel_keys(channel_id, verify_tofu=True)
+        else:
+            peer_keys = recipients
+            with self.tofu.batch():
+                for dk in peer_keys:
+                    # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
+                    self.tofu.verify_device_key(dk)
         envelopes: list[dict[str, str]] = []
         for dk in peer_keys:
-            # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
-            self.tofu.verify_device_key(dk)
             wrapped = crypto.wrap_cek_envelope(
                 cek=actual_cek,
                 channel_id=channel_id,
@@ -720,15 +1358,17 @@ class CampfireClient:
                     "sender_sig": crypto.b64_encode(wrapped.sender_sig),
                 }
             )
-        if envelopes:
+        for offset in range(0, len(envelopes), CEK_ENVELOPE_UPLOAD_BATCH_SIZE):
+            batch = envelopes[offset : offset + CEK_ENVELOPE_UPLOAD_BATCH_SIZE]
             await self._request(
                 "POST",
                 f"/api/v1/channels/{channel_id}/envelopes",
                 json_body={
                     "epoch": epoch,
                     "sender_device_id": self.device_id,
-                    "envelopes": envelopes,
+                    "envelopes": batch,
                 },
+                retry_on_429=True,
             )
         self.set_channel_cek(channel_id, epoch, actual_cek)
         return actual_cek
@@ -737,82 +1377,89 @@ class CampfireClient:
         self,
         channel_id: str,
         *,
-        since_epoch: int = 1,
+        since_epoch: int | None = None,
         verify_tofu: bool = True,
     ) -> dict[int, bytes]:
         """Fetch CEK envelopes addressed to this device, verify signatures & TOFU, and cache."""
         if self.kem_keypair is None:
             raise CampfireClientError("kem_keypair is required to unwrap CEK envelopes")
+        if since_epoch is None:
+            latest = self.get_latest_channel_cek(channel_id)
+            effective_since = (latest[0] + 1) if latest is not None else 1
+        else:
+            effective_since = since_epoch
         rows = (
             await self._request(
                 "GET",
                 f"/api/v1/channels/{channel_id}/envelopes/me",
-                params={"device_id": self.device_id, "since_epoch": since_epoch},
+                params={"device_id": self.device_id, "since_epoch": effective_since},
             )
         ).json()
         unwrapped_map: dict[int, bytes] = {}
-        for r in rows:
-            env = CekEnvelope(
-                channel_id=str(r["channel_id"]),
-                epoch=int(r["epoch"]),
-                sender_user_id=str(r["sender_user_id"]),
-                sender_device_id=str(r["sender_device_id"]),
-                sender_ik_sig_pub=crypto.b64_decode(str(r["sender_ik_sig_pub"])),
-                recipient_device_id=str(r["recipient_device_id"]),
-                kem_ciphertext=crypto.b64_decode(str(r["kem_ciphertext"])),
-                wrapped_cek=crypto.b64_decode(str(r["wrapped_cek"])),
-                sender_sig=crypto.b64_decode(str(r["sender_sig"])),
-            )
-            if verify_tofu:
-                raw_dk_kem = r.get("sender_dk_kem_pub")
-                raw_self_sig = r.get("sender_device_self_sig")
-                if isinstance(raw_dk_kem, str) and isinstance(raw_self_sig, str):
-                    sender_dk_kem = crypto.b64_decode(raw_dk_kem)
-                    sender_self_sig = crypto.b64_decode(raw_self_sig)
-                    if not crypto.verify_device_self_sig(
-                        env.sender_device_id,
-                        env.sender_ik_sig_pub,
-                        sender_dk_kem,
-                        sender_self_sig,
-                    ):
-                        raise TofuKeyMismatchError(
-                            f"Envelope sender device {env.sender_device_id} failed "
-                            "device_self_sig verification"
-                        )
-                    fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
-                    self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
-                else:
-                    cached = self._device_key_cache.get(env.sender_device_id.lower())
-                    if cached is None:
-                        await self._fetch_channel_keys_rate_limited(
-                            env.channel_id, verify_tofu=True
-                        )
-                        cached = self._device_key_cache.get(env.sender_device_id.lower())
-                    if cached is None:
-                        raise TofuKeyMismatchError(
-                            f"Cannot verify device_self_sig for envelope sender "
-                            f"{env.sender_device_id}: not present in channel keys"
-                        )
-                    if cached.ik_sig_pub != env.sender_ik_sig_pub:
-                        raise TofuKeyMismatchError(
-                            f"Envelope sender_ik_sig_pub mismatch for device {env.sender_device_id}"
-                        )
-                    fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
-                    self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
-            cek = crypto.unwrap_cek_envelope(
-                channel_id=env.channel_id,
-                epoch=env.epoch,
-                sender_device_id=env.sender_device_id,
-                recipient_device_id=env.recipient_device_id,
-                recipient_dk_kem_priv=self.kem_keypair.private_key,
-                sender_ik_sig_pub=env.sender_ik_sig_pub,
-                kem_ciphertext=env.kem_ciphertext,
-                wrapped_cek=env.wrapped_cek,
-                sender_sig=env.sender_sig,
-                recipient_dk_kem_pub=self.kem_keypair.public_key,
-            )
-            self.set_channel_cek(env.channel_id, env.epoch, cek)
-            unwrapped_map[env.epoch] = cek
+        with self.tofu.batch():
+            for r in rows:
+                env = CekEnvelope(
+                    channel_id=str(r["channel_id"]),
+                    epoch=int(r["epoch"]),
+                    sender_user_id=str(r["sender_user_id"]),
+                    sender_device_id=str(r["sender_device_id"]),
+                    sender_ik_sig_pub=crypto.b64_decode(str(r["sender_ik_sig_pub"])),
+                    recipient_device_id=str(r["recipient_device_id"]),
+                    kem_ciphertext=crypto.b64_decode(str(r["kem_ciphertext"])),
+                    wrapped_cek=crypto.b64_decode(str(r["wrapped_cek"])),
+                    sender_sig=crypto.b64_decode(str(r["sender_sig"])),
+                )
+                if verify_tofu:
+                    raw_dk_kem = r.get("sender_dk_kem_pub")
+                    raw_self_sig = r.get("sender_device_self_sig")
+                    if isinstance(raw_dk_kem, str) and isinstance(raw_self_sig, str):
+                        sender_dk_kem = crypto.b64_decode(raw_dk_kem)
+                        sender_self_sig = crypto.b64_decode(raw_self_sig)
+                        if not crypto.verify_device_self_sig(
+                            env.sender_device_id,
+                            env.sender_ik_sig_pub,
+                            sender_dk_kem,
+                            sender_self_sig,
+                        ):
+                            raise TofuKeyMismatchError(
+                                f"Envelope sender device {env.sender_device_id} failed "
+                                "device_self_sig verification"
+                            )
+                        fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
+                        self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
+                    else:
+                        cached = self._get_cached_device_key(env.sender_device_id)
+                        if cached is None:
+                            await self._fetch_channel_keys_rate_limited(
+                                env.channel_id, verify_tofu=True
+                            )
+                            cached = self._get_cached_device_key(env.sender_device_id)
+                        if cached is None:
+                            raise TofuKeyMismatchError(
+                                f"Cannot verify device_self_sig for envelope sender "
+                                f"{env.sender_device_id}: not present in channel keys"
+                            )
+                        if cached.ik_sig_pub != env.sender_ik_sig_pub:
+                            raise TofuKeyMismatchError(
+                                f"Envelope sender_ik_sig_pub mismatch for device "
+                                f"{env.sender_device_id}"
+                            )
+                        fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
+                        self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
+                cek = crypto.unwrap_cek_envelope(
+                    channel_id=env.channel_id,
+                    epoch=env.epoch,
+                    sender_device_id=env.sender_device_id,
+                    recipient_device_id=env.recipient_device_id,
+                    recipient_dk_kem_priv=self.kem_keypair.private_key,
+                    sender_ik_sig_pub=env.sender_ik_sig_pub,
+                    kem_ciphertext=env.kem_ciphertext,
+                    wrapped_cek=env.wrapped_cek,
+                    sender_sig=env.sender_sig,
+                    recipient_dk_kem_pub=self.kem_keypair.public_key,
+                )
+                self.set_channel_cek(env.channel_id, env.epoch, cek)
+                unwrapped_map[env.epoch] = cek
         return unwrapped_map
 
     # ------------------------------------------------------------------
@@ -890,6 +1537,27 @@ class CampfireClient:
         )
         return dict(resp.json())
 
+    async def send_toy_event(
+        self,
+        channel_id: str,
+        toy_event: ToyEvent,
+        *,
+        epoch: int | None = None,
+        reply_to_id: str | None = None,
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an E2EE ``kind='toy_event'`` message signed with Hybrid PQ keys."""
+        if not isinstance(toy_event, ToyEvent):
+            raise TypeError("toy_event must be a ToyEvent instance")
+        env = build_toy_event_envelope(toy_event)
+        return await self.send_message(
+            channel_id,
+            env,
+            epoch=epoch,
+            reply_to_id=reply_to_id,
+            message_id=message_id,
+        )
+
     async def edit_message(
         self,
         channel_id: str,
@@ -960,6 +1628,7 @@ class CampfireClient:
         *,
         before: str | None = None,
         limit: int = 50,
+        require_valid_signature: bool = True,
     ) -> list[DecryptedMessage]:
         params: dict[str, Any] = {"limit": limit}
         if before:
@@ -973,15 +1642,26 @@ class CampfireClient:
         for r in rows:
             if r.get("deleted_at") is not None:
                 continue
-            messages.append(await self.decrypt_message_payload(r))
+            messages.append(
+                await self.decrypt_message_payload(
+                    r, require_valid_signature=require_valid_signature
+                )
+            )
         return messages
 
-    async def decrypt_message_payload(self, row: Mapping[str, Any]) -> DecryptedMessage:
+    async def decrypt_message_payload(
+        self,
+        row: Mapping[str, Any],
+        *,
+        require_valid_signature: bool = True,
+    ) -> DecryptedMessage:
         channel_id = str(row["channel_id"])
         epoch = int(row["epoch"])
         cek = self.get_channel_cek(channel_id, epoch)
         if cek is None:
-            await self.fetch_and_unwrap_envelopes(channel_id, since_epoch=1)
+            latest = self.get_latest_channel_cek(channel_id)
+            since_epoch = (latest[0] + 1) if (latest is not None and epoch > latest[0]) else 1
+            await self.fetch_and_unwrap_envelopes(channel_id, since_epoch=since_epoch)
             cek = self.get_channel_cek(channel_id, epoch)
         if cek is None:
             raise MissingChannelKeyError(
@@ -993,17 +1673,34 @@ class CampfireClient:
         reply_to_id = row.get("reply_to_id")
         nonce = crypto.b64_decode(str(row["nonce"]))
         ciphertext = crypto.b64_decode(str(row["ciphertext"]))
-        sender_sig = crypto.b64_decode(str(row["sender_sig"]))
+        raw_sig = row.get("sender_sig")
+        if isinstance(raw_sig, str) and raw_sig:
+            try:
+                sender_sig = crypto.b64_decode(raw_sig)
+            except Exception as exc:
+                if require_valid_signature:
+                    raise crypto.CampfireCryptoError(
+                        f"Malformed sender_sig on message {msg_id}"
+                    ) from exc
+                sender_sig = b""
+        else:
+            sender_sig = b""
         aad = crypto.build_message_aad(channel_id, msg_id, author_id, epoch, reply_to_id)
 
         sig_valid = False
-        sender_key = self._device_key_cache.get(sender_device_id.lower())
+        sender_key = self._get_cached_device_key(sender_device_id)
         if sender_key is None:
             await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
-            sender_key = self._device_key_cache.get(sender_device_id.lower())
-        if sender_key is not None:
+            sender_key = self._get_cached_device_key(sender_device_id)
+        if sender_key is not None and sender_sig:
             sig_valid = crypto.verify_message_sig(
                 sender_key.ik_sig_pub, aad, nonce, ciphertext, sender_sig
+            )
+
+        if require_valid_signature and not sig_valid:
+            raise crypto.CampfireCryptoError(
+                f"Message {msg_id} from device {sender_device_id} failed hybrid "
+                "Ed25519+ML-DSA-65 signature verification"
             )
 
         plaintext = crypto.decrypt_message(
@@ -1031,48 +1728,116 @@ class CampfireClient:
         )
 
     # ------------------------------------------------------------------
-    # DMs, Friends & Avatars (Phase 5.1)
+    # DMs, Friends & Avatars (Phase 5.1 + Phase 6 Group DMs)
     # ------------------------------------------------------------------
 
-    async def list_dms(self) -> list[DmThread]:
-        rows = (await self._request("GET", "/api/v1/dms")).json()
-        return [
-            DmThread(
-                dm_id=str(r["dm_id"]),
-                channel_id=str(r["channel_id"]),
-                peer_id=str(r["peer"]["id"]),
-                peer_username=str(r["peer"]["username"]),
-                peer_handle=str(r["peer"]["handle"]),
-                peer_display_name=str(r["peer"]["display_name"]),
-                current_key_epoch=int(r.get("current_key_epoch", 1)),
-                unread_count=int(r.get("unread_count", 0)),
-                muted=bool(r.get("muted", False)),
-                last_message_at=r.get("last_message_at"),
+    @staticmethod
+    def _parse_dm_thread(r: Mapping[str, Any]) -> DmThread:
+        peer = r.get("peer") if isinstance(r.get("peer"), Mapping) else None
+        raw_participants = r.get("participants") or []
+        participants = tuple(
+            DmParticipant(
+                id=str(p["id"]),
+                username=str(p["username"]),
+                handle=str(p["handle"]),
+                display_name=str(p["display_name"]),
+                has_avatar=bool(p.get("has_avatar", False)),
+                avatar_sha256=p.get("avatar_sha256"),
+                presence=p.get("presence"),
             )
-            for r in rows
-        ]
-
-    async def create_dm(
-        self, *, peer_user_id: str | None = None, peer_handle: str | None = None
-    ) -> DmThread:
-        body: dict[str, str] = {}
-        if peer_user_id is not None:
-            body["peer_user_id"] = peer_user_id
-        if peer_handle is not None:
-            body["peer_handle"] = peer_handle
-        r = (await self._request("POST", "/api/v1/dms", json_body=body)).json()
+            for p in raw_participants
+            if isinstance(p, Mapping)
+        )
         return DmThread(
             dm_id=str(r["dm_id"]),
             channel_id=str(r["channel_id"]),
-            peer_id=str(r["peer"]["id"]),
-            peer_username=str(r["peer"]["username"]),
-            peer_handle=str(r["peer"]["handle"]),
-            peer_display_name=str(r["peer"]["display_name"]),
+            peer_id=str(peer["id"]) if peer is not None else "",
+            peer_username=str(peer["username"]) if peer is not None else "",
+            peer_handle=str(peer["handle"]) if peer is not None else "",
+            peer_display_name=str(peer["display_name"]) if peer is not None else "",
             current_key_epoch=int(r.get("current_key_epoch", 1)),
             unread_count=int(r.get("unread_count", 0)),
             muted=bool(r.get("muted", False)),
             last_message_at=r.get("last_message_at"),
+            is_group=bool(r.get("is_group", False)),
+            owner_id=str(r["owner_id"]) if r.get("owner_id") else None,
+            name_ciphertext_b64=r.get("name_ciphertext_b64"),
+            name_nonce_b64=r.get("name_nonce_b64"),
+            participants=participants,
         )
+
+    async def list_dms(self) -> list[DmThread]:
+        rows = (await self._request("GET", "/api/v1/dms")).json()
+        return [self._parse_dm_thread(r) for r in rows]
+
+    async def create_dm(
+        self, *, peer_user_id: str | None = None, peer_handle: str | None = None
+    ) -> DmThread:
+        """Create or fetch a 1:1 DM by local user ID or ``username`` / ``username@domain``."""
+        body: dict[str, str] = {}
+        if peer_user_id is not None:
+            body["peer_user_id"] = peer_user_id
+        if peer_handle is not None:
+            body["peer_handle"] = peer_handle.strip().lower()
+        r = (await self._request("POST", "/api/v1/dms", json_body=body)).json()
+        return self._parse_dm_thread(r)
+
+    async def create_group_dm(
+        self,
+        member_user_ids: list[str] | tuple[str, ...],
+        *,
+        name_ciphertext_b64: str | None = None,
+        name_nonce_b64: str | None = None,
+    ) -> DmThread:
+        """Create a zero-plaintext E2EE Group DM (3..16 total local non-bot members)."""
+        if (name_ciphertext_b64 is None) != (name_nonce_b64 is None):
+            raise ValueError(
+                "name_ciphertext_b64 and name_nonce_b64 must both be provided or both omitted"
+            )
+        body: dict[str, Any] = {"member_user_ids": list(member_user_ids)}
+        if name_ciphertext_b64 is not None and name_nonce_b64 is not None:
+            body["name_ciphertext_b64"] = name_ciphertext_b64
+            body["name_nonce_b64"] = name_nonce_b64
+        r = (await self._request("POST", "/api/v1/dms/group", json_body=body)).json()
+        return self._parse_dm_thread(r)
+
+    async def add_group_dm_member(self, dm_id: str, user_id: str) -> DmThread:
+        """Add a member to an E2EE Group DM (owner only, triggers CEK rotation)."""
+        r = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{dm_id}/members",
+                json_body={"user_id": user_id},
+            )
+        ).json()
+        return self._parse_dm_thread(r)
+
+    async def remove_group_dm_member(self, dm_id: str, user_id: str) -> None:
+        """Leave a group DM (self) or kick a member (owner only)."""
+        await self._request("DELETE", f"/api/v1/dms/{dm_id}/members/{user_id}")
+
+    async def update_group_dm_name(
+        self,
+        dm_id: str,
+        name_ciphertext_b64: str | None,
+        name_nonce_b64: str | None,
+    ) -> DmThread:
+        """Update the encrypted group DM name (owner only)."""
+        if (name_ciphertext_b64 is None) != (name_nonce_b64 is None):
+            raise ValueError(
+                "name_ciphertext_b64 and name_nonce_b64 must both be provided or both omitted"
+            )
+        r = (
+            await self._request(
+                "PATCH",
+                f"/api/v1/dms/{dm_id}",
+                json_body={
+                    "name_ciphertext_b64": name_ciphertext_b64,
+                    "name_nonce_b64": name_nonce_b64,
+                },
+            )
+        ).json()
+        return self._parse_dm_thread(r)
 
     async def list_friends(self) -> list[FriendEntry]:
         rows = (await self._request("GET", "/api/v1/friends")).json()
@@ -1090,18 +1855,454 @@ class CampfireClient:
         ]
 
     async def send_friend_request(self, handle: str) -> dict[str, Any]:
+        """Send a friend request to a local ``username`` or federated ``username@domain``."""
         return dict(
             (
                 await self._request(
-                    "POST", "/api/v1/friends/request", json_body={"handle": handle}
+                    "POST",
+                    "/api/v1/friends/request",
+                    json_body={"handle": handle.strip().lower()},
                 )
             ).json()
         )
 
+    # ------------------------------------------------------------------
+    # Federation & Guest Passports (Phase 8)
+    # ------------------------------------------------------------------
+
+    async def list_federation_peers(self) -> list[FederationPeer]:
+        """List peered trusted servers visible to local human members."""
+        rows = (await self._request("GET", "/api/v1/federation/peers")).json()
+        return [
+            FederationPeer(
+                domain=str(r["domain"]),
+                community_name=str(r["community_name"]),
+                fingerprint_sha384=str(r["fingerprint_sha384"]),
+                status=str(r["status"]),
+                allow_campfires=bool(r.get("allow_campfires", False)),
+                allow_text_channels=bool(r.get("allow_text_channels", False)),
+                allow_stream_broadcast=bool(r.get("allow_stream_broadcast", False)),
+                max_concurrent_guests=int(r.get("max_concurrent_guests", 0)),
+            )
+            for r in rows
+        ]
+
+    async def mint_guest_passport(
+        self,
+        target_domain: str,
+        *,
+        channel_id: str | None = None,
+        ttl_seconds: int = crypto.PASSPORT_MAX_TTL_SECONDS,
+    ) -> GuestPassportResponse:
+        """Mint a short-lived Hybrid PQ Guest Passport (``cfp1.``) for a peered server."""
+        if ttl_seconds < 1 or ttl_seconds > crypto.PASSPORT_MAX_TTL_SECONDS:
+            raise ValueError(
+                f"ttl_seconds must be between 1 and {crypto.PASSPORT_MAX_TTL_SECONDS}"
+            )
+        body: dict[str, Any] = {
+            "target_domain": target_domain.strip().lower(),
+            "ttl_seconds": ttl_seconds,
+        }
+        if channel_id is not None:
+            body["channel_id"] = channel_id
+        data = (
+            await self._request("POST", "/api/v1/federation/passports", json_body=body)
+        ).json()
+        return GuestPassportResponse(
+            passport=str(data["passport"]),
+            target_domain=str(data["target_domain"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            exp=int(data["exp"]),
+            jti=str(data["jti"]),
+        )
+
+    async def exchange_guest_passport(
+        self,
+        passport: str,
+        *,
+        apply_token: bool = True,
+    ) -> GuestExchangeResponse:
+        """Exchange a ``cfp1.`` Guest Passport for a non-refreshable guest access token."""
+        data = (
+            await self._request(
+                "POST",
+                "/api/v1/federation/guest/exchange",
+                json_body={"passport": passport.strip()},
+                auth=False,
+            )
+        ).json()
+        u = data["user"]
+        user = UserPublic(
+            id=str(u["id"]),
+            username=str(u["username"]),
+            display_name=str(u["display_name"]),
+            home_domain=str(u["home_domain"]),
+            handle=str(u["handle"]),
+            role=str(u["role"]),
+            is_bot=bool(u.get("is_bot", False)),
+            is_remote=bool(u.get("is_remote", False)),
+            has_avatar=bool(u.get("has_avatar", False)),
+            avatar_sha256=u.get("avatar_sha256"),
+            mfa_enabled=bool(u.get("mfa_enabled", False)),
+            default_avatar_preset_id=(
+                str(u["default_avatar_preset_id"])
+                if u.get("default_avatar_preset_id") is not None
+                else None
+            ),
+        )
+        channels = tuple(
+            GuestChannelSummary(
+                id=str(ch["id"]),
+                name=str(ch["name"]),
+                type=str(ch["type"]),
+                federation_access=str(ch["federation_access"]),
+                current_key_epoch=int(ch["current_key_epoch"]),
+                max_occupants=int(ch["max_occupants"]),
+                scene_id=ch.get("scene_id"),
+            )
+            for ch in data.get("accessible_channels", ())
+        )
+        res = GuestExchangeResponse(
+            access_token=str(data["access_token"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            user=user,
+            device_id=str(data["device_id"]),
+            peer_domain=str(data["peer_domain"]),
+            accessible_channels=channels,
+            allow_stream_broadcast=bool(data.get("allow_stream_broadcast", False)),
+        )
+        if apply_token:
+            self._access_token = res.access_token
+            self._refresh_token = None
+            self.device_id = res.device_id
+            self.user_id = res.user.id
+        return res
+
+    async def guest_enter_channel(self, channel_id: str) -> GuestChannelEnterResponse:
+        """Enter a federated channel as a guest (zero-history grant)."""
+        data = (
+            await self._request("POST", f"/api/v1/channels/{channel_id}/guest/enter")
+        ).json()
+        return GuestChannelEnterResponse(
+            channel_id=str(data["channel_id"]),
+            min_epoch=int(data["min_epoch"]),
+            current_key_epoch=int(data["current_key_epoch"]),
+            cek_rotation_required=bool(data["cek_rotation_required"]),
+            expires_at=str(data["expires_at"]),
+        )
+
+    async def guest_leave_channel(self, channel_id: str) -> GuestChannelLeaveResponse:
+        """Leave a federated channel as a guest and revoke the guest grant."""
+        data = (
+            await self._request("POST", f"/api/v1/channels/{channel_id}/guest/leave")
+        ).json()
+        return GuestChannelLeaveResponse(
+            channel_id=str(data["channel_id"]),
+            left=bool(data["left"]),
+            cek_rotation_required=bool(data["cek_rotation_required"]),
+        )
+
+    # ------------------------------------------------------------------
+    # "The Campsite" Discovery Graph & Nexus Directory (Phase 9)
+    # ------------------------------------------------------------------
+
+    async def get_server_card(
+        self,
+        *,
+        expected_domain: str | None = None,
+        expected_fingerprint: str | None = None,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        now: datetime | int | float | None = None,
+    ) -> VerifiedServerCard:
+        """Fetch and PQ-verify ``GET /api/v1/federation/card``."""
+        data = (
+            await self._request("GET", "/api/v1/federation/card", auth=False)
+        ).json()
+        target_domain = (
+            expected_domain
+            if expected_domain is not None
+            else (_normalize_hostname(urlsplit(self.base_url).hostname) or None)
+        )
+        return crypto.verify_server_card_envelope(
+            data,
+            expected_domain=target_domain,
+            expected_fingerprint=expected_fingerprint,
+            allow_loopback_http=allow_loopback_http,
+            allowlist_hosts=tuple(allowlist_hosts),
+            now=now,
+        )
+
+    async def get_federation_directory(
+        self,
+        *,
+        verify: bool = True,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        now: datetime | int | float | None = None,
+    ) -> DirectoryResponse:
+        """Fetch ``GET /api/v1/federation/directory`` (local auth) and verify cards."""
+        data = (await self._request("GET", "/api/v1/federation/directory")).json()
+        base_domain = _normalize_hostname(urlsplit(self.base_url).hostname) or None
+
+        raw_local = data.get("local_card")
+        local_card: VerifiedServerCard | None = None
+        if isinstance(raw_local, dict):
+            if verify:
+                local_card = crypto.verify_server_card_envelope(
+                    raw_local,
+                    expected_domain=base_domain,
+                    allow_loopback_http=allow_loopback_http,
+                    allowlist_hosts=tuple(allowlist_hosts),
+                    now=now,
+                )
+            else:
+                card_obj = ServerCard.from_dict(raw_local["card"])
+                local_card = VerifiedServerCard(
+                    domain=card_obj.domain,
+                    card=card_obj,
+                    signature=str(raw_local["signature"]),
+                    fingerprint_sha384=card_obj.server_sig_fingerprint_sha384,
+                    issued_at=crypto._card_parse_utc_iso(
+                        card_obj.issued_at, field_name="issued_at"
+                    ),
+                    expires_at=crypto._card_parse_utc_iso(
+                        card_obj.expires_at, field_name="expires_at"
+                    ),
+                    raw_card=dict(raw_local["card"]),
+                    signature_verified=False,
+                )
+
+        entries: list[DirectoryCardEntry] = []
+        for raw_entry in data.get("cards", ()):
+            if not isinstance(raw_entry, dict):
+                continue
+            hop = raw_entry.get("hop_distance")
+            if isinstance(hop, bool) or not isinstance(hop, int):
+                continue
+            if hop < 1 or hop > crypto.DISCOVERY_MAX_HOP_DISTANCE:
+                continue
+            if verify:
+                try:
+                    verified = crypto.verify_server_card_envelope(
+                        raw_entry,
+                        allow_loopback_http=allow_loopback_http,
+                        allowlist_hosts=tuple(allowlist_hosts),
+                        now=now,
+                    )
+                except crypto.CampfireCryptoError:
+                    continue
+                entries.append(
+                    DirectoryCardEntry(
+                        hop_distance=hop,
+                        card=verified.card,
+                        signature=verified.signature,
+                        verified=verified,
+                    )
+                )
+            else:
+                raw_card = raw_entry.get("card")
+                raw_sig = raw_entry.get("signature")
+                if not isinstance(raw_card, dict) or not isinstance(raw_sig, str):
+                    continue
+                entries.append(
+                    DirectoryCardEntry(
+                        hop_distance=hop,
+                        card=ServerCard.from_dict(raw_card),
+                        signature=raw_sig,
+                        verified=None,
+                    )
+                )
+
+        return DirectoryResponse(local_card=local_card, cards=tuple(entries))
+
+    async def fetch_nexus_directory(
+        self,
+        relay_url: str,
+        *,
+        q: str | None = None,
+        tag: str | None = None,
+        theme: str | None = None,
+        min_open_seats: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        verify_cards: bool = True,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        now: datetime | int | float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> NexusDirectoryResponse:
+        """Query an opt-in Nexus directory relay without sending home auth or cookies.
+
+        Always uses an isolated ``httpx.AsyncClient(follow_redirects=False)`` so home-client
+        headers, Bearer tokens, and cookies can never leak to an external Nexus relay.
+        When ``verify_cards=False``, returned cards carry ``signature_verified=False``.
+        """
+        norm_relay = _validate_nexus_relay_url(relay_url)
+        target_url = f"{norm_relay}/api/v1/nexus/directory"
+
+        params: dict[str, Any] = {
+            "limit": int(limit),
+            "offset": int(offset),
+        }
+        if q is not None and q != "":
+            params["q"] = q
+        if tag is not None and tag != "":
+            params["tag"] = tag
+        if theme is not None and theme != "":
+            params["theme"] = theme
+        if min_open_seats is not None:
+            params["min_open_seats"] = int(min_open_seats)
+
+        # Always isolate Nexus requests in a fresh AsyncClient so home-client
+        # Authorization headers, default headers, and cookies can never leak.
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=self._http.timeout,
+            follow_redirects=False,
+        ) as nexus_http:
+            resp = await _stream_request_capped(
+                nexus_http,
+                "GET",
+                target_url,
+                headers={},
+                params=params,
+                max_bytes=MAX_HTTP_RESPONSE_BYTES,
+            )
+        resp.raise_for_status()
+        data = resp.json()
+
+        cards: list[VerifiedServerCard] = []
+        for raw_env in data.get("cards", ()):
+            if not isinstance(raw_env, dict):
+                continue
+            if verify_cards:
+                try:
+                    verified = crypto.verify_server_card_envelope(
+                        raw_env,
+                        allow_loopback_http=allow_loopback_http,
+                        allowlist_hosts=tuple(allowlist_hosts),
+                        now=now,
+                    )
+                except crypto.CampfireCryptoError:
+                    continue
+                cards.append(verified)
+            else:
+                raw_card = raw_env.get("card")
+                raw_sig = raw_env.get("signature")
+                if not isinstance(raw_card, dict) or not isinstance(raw_sig, str):
+                    continue
+                card_obj = ServerCard.from_dict(raw_card)
+                cards.append(
+                    VerifiedServerCard(
+                        domain=card_obj.domain,
+                        card=card_obj,
+                        signature=raw_sig,
+                        fingerprint_sha384=card_obj.server_sig_fingerprint_sha384,
+                        issued_at=crypto._card_parse_utc_iso(
+                            card_obj.issued_at, field_name="issued_at"
+                        ),
+                        expires_at=crypto._card_parse_utc_iso(
+                            card_obj.expires_at, field_name="expires_at"
+                        ),
+                        raw_card=dict(raw_card),
+                        signature_verified=False,
+                    )
+                )
+
+        edges = tuple(
+            NexusEdge(source=str(e["source"]), target=str(e["target"]))
+            for e in data.get("edges", ())
+            if isinstance(e, dict) and "source" in e and "target" in e
+        )
+        raw_generated_at = data.get("generated_at")
+        if not isinstance(raw_generated_at, str) or not raw_generated_at.strip():
+            raise CampfireClientError(
+                "Nexus directory response missing ISO-8601 UTC generated_at string"
+            )
+        generated_at = raw_generated_at.strip()
+        try:
+            crypto._card_parse_utc_iso(generated_at, field_name="generated_at")
+        except crypto.CampfireCryptoError as exc:
+            raise CampfireClientError(str(exc)) from exc
+        return NexusDirectoryResponse(
+            cards=tuple(cards),
+            edges=edges,
+            total=int(data.get("total", len(cards))),
+            generated_at=generated_at,
+        )
+
     async def accept_friend_request(self, peer_user_id: str) -> dict[str, Any]:
         return dict(
-            (await self._request("POST", f"/api/v1/friends/{peer_user_id}/accept")).json()
+            (
+                await self._request(
+                    "POST", f"/api/v1/friends/{quote(peer_user_id, safe='')}/accept"
+                )
+            ).json()
         )
+
+    async def remove_friend(self, peer_user_id: str) -> None:
+        """Remove an accepted friendship or decline/cancel a pending friend request."""
+        await self._request("DELETE", f"/api/v1/friends/{quote(peer_user_id, safe='')}")
+
+    async def block_user(self, peer_user_id: str) -> dict[str, Any]:
+        """Block a user (replaces caller's friendship row with ``blocked``)."""
+        return dict(
+            (
+                await self._request(
+                    "POST", f"/api/v1/friends/{quote(peer_user_id, safe='')}/block"
+                )
+            ).json()
+        )
+
+    async def unblock_user(self, peer_user_id: str) -> None:
+        """Remove the caller's block entry for ``peer_user_id``."""
+        await self._request("DELETE", f"/api/v1/friends/{quote(peer_user_id, safe='')}/block")
+
+    # ------------------------------------------------------------------
+    # Read States & Mute Controls
+    # ------------------------------------------------------------------
+
+    async def list_read_states(self) -> list[ReadState]:
+        """Return read states for all visible non-DM channels.
+
+        DM ``unread_count`` and ``muted`` values are returned by ``list_dms()``,
+        while ``mark_channel_read`` and ``set_channel_mute`` work on both regular
+        channels and DM channels.
+        """
+        rows = (await self._request("GET", "/api/v1/read-states")).json()
+        return [ReadState.from_dict(r) for r in rows]
+
+    async def mark_channel_read(
+        self,
+        channel_id: str,
+        *,
+        last_read_message_id: str | None = None,
+        muted: bool | None = None,
+    ) -> ReadState:
+        """Reset unread count and update ``last_read_message_id`` for a channel or DM."""
+        body: dict[str, Any] = {"last_read_message_id": last_read_message_id}
+        if muted is not None:
+            body["muted"] = bool(muted)
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/channels/{quote(channel_id, safe='')}/read",
+                json_body=body,
+            )
+        ).json()
+        return ReadState.from_dict(data)
+
+    async def set_channel_mute(self, channel_id: str, muted: bool) -> ReadState:
+        """Toggle mute state for a regular channel or DM channel."""
+        data = (
+            await self._request(
+                "PATCH",
+                f"/api/v1/channels/{quote(channel_id, safe='')}/mute",
+                json_body={"muted": bool(muted)},
+            )
+        ).json()
+        return ReadState.from_dict(data)
 
     async def list_avatar_presets(self) -> list[AvatarPreset]:
         rows = (await self._request("GET", "/api/v1/avatars/presets")).json()
@@ -1129,6 +2330,473 @@ class CampfireClient:
         return dict(resp.json())
 
     # ------------------------------------------------------------------
+    # Phase 9.8: DM Calling, Attachments & P2P File Signaling
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_cross_origin_host_url(
+        host_api_base_url: str,
+        host_domain: str,
+        *,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+    ) -> str:
+        cleaned = host_api_base_url.strip().rstrip("/")
+        if not cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise CampfireClientError("Invalid host_api_base_url")
+        if "#" in cleaned:
+            raise CampfireClientError("host_api_base_url must not contain fragments")
+        parsed = urlsplit(cleaned)
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise CampfireClientError("host_api_base_url must not contain userinfo credentials")
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        expected = host_domain.strip().rstrip(".").lower()
+        if not host or not expected or host != expected:
+            raise CampfireClientError(
+                f"host_api_base_url host {host!r} does not match host_domain {expected!r}"
+            )
+        allow_set = {h.strip().rstrip(".").lower() for h in allowlist_hosts if h and h.strip()}
+        scheme = parsed.scheme.lower()
+        if scheme == "http":
+            if not (allow_loopback_http and host in _LOOPBACK_HOSTS) and host not in allow_set:
+                raise CampfireClientError(
+                    f"Insecure host_api_base_url scheme {scheme!r} for host {host!r}; "
+                    "https:// is required"
+                )
+        elif scheme != "https":
+            raise CampfireClientError(
+                f"Unsupported host_api_base_url scheme {scheme!r}; https:// is required"
+            )
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise CampfireClientError("host_api_base_url contains an invalid port") from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise CampfireClientError("host_api_base_url contains an invalid port")
+        return cleaned
+
+    async def get_dm_call(self, dm_id: str) -> DmCallState | None:
+        """Fetch current ringing/active call state for a DM thread, or ``None``."""
+        data = (await self._request("GET", f"/api/v1/dms/{quote(dm_id, safe='')}/call")).json()
+        if data is None:
+            return None
+        return DmCallState.from_dict(data)
+
+    async def ring_dm_call(
+        self,
+        dm_id: str,
+        *,
+        call_type: DmCallType = "audio",
+    ) -> DmCallState:
+        """Start ringing a 1:1 (local or federated) or Group DM call."""
+        if call_type not in ("audio", "video"):
+            raise ValueError(f"call_type must be 'audio' or 'video', got {call_type!r}")
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/ring",
+                json_body={"call_type": call_type},
+            )
+        ).json()
+        return DmCallState.from_dict(data)
+
+    async def accept_dm_call(self, dm_id: str, call_id: str) -> DmCallAcceptResult:
+        """Accept an incoming DM call; returns ``federated_join`` if remote-hosted."""
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/accept",
+                json_body={"call_id": call_id},
+            )
+        ).json()
+        fed_raw = data.get("federated_join")
+        fed = FederatedCallJoinInfo.from_dict(fed_raw) if isinstance(fed_raw, dict) else None
+        return DmCallAcceptResult(call=DmCallState.from_dict(data["call"]), federated_join=fed)
+
+    async def decline_dm_call(
+        self,
+        dm_id: str,
+        call_id: str,
+        *,
+        reason: str | None = None,
+    ) -> DmCallActionResult:
+        """Decline a ringing DM call."""
+        body: dict[str, Any] = {"call_id": call_id}
+        if reason is not None:
+            body["reason"] = reason
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/decline",
+                json_body=body,
+            )
+        ).json()
+        return DmCallActionResult(
+            call=DmCallState.from_dict(data["call"]),
+            ended=bool(data.get("ended", False)),
+            reason=str(data["reason"]) if data.get("reason") is not None else None,
+        )
+
+    async def end_dm_call(
+        self,
+        dm_id: str,
+        *,
+        call_id: str | None = None,
+    ) -> DmCallActionResult:
+        """Leave or end an active/ringing DM call."""
+        body: dict[str, Any] = {}
+        if call_id is not None:
+            body["call_id"] = call_id
+        data = (
+            await self._request(
+                "POST",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/end",
+                json_body=body,
+            )
+        ).json()
+        return DmCallActionResult(
+            call=DmCallState.from_dict(data["call"]),
+            ended=bool(data.get("ended", False)),
+            reason=str(data["reason"]) if data.get("reason") is not None else None,
+        )
+
+    async def join_dm_call(
+        self,
+        dm_id: str,
+        *,
+        epoch: int | None = None,
+        cek: bytes | None = None,
+        federated_join: FederatedCallJoinInfo | None = None,
+        allow_loopback_http: bool = False,
+        allowlist_hosts: Sequence[str] = (),
+        host_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> DmCallJoinResult:
+        """Join a local or federated DM LiveKit room and derive the 256-bit ``MEK``.
+
+        For federated calls, exchanges ``federated_join.passport`` against an isolated
+        host client so the home server's bearer token is NEVER sent cross-origin.
+        """
+        if federated_join is not None:
+            if federated_join.dm_id.strip().lower() != dm_id.strip().lower():
+                raise CampfireClientError(
+                    "federated_join.dm_id does not match requested dm_id"
+                )
+            host_base = self._validate_cross_origin_host_url(
+                federated_join.host_api_base_url,
+                federated_join.host_domain,
+                allow_loopback_http=allow_loopback_http,
+                allowlist_hosts=allowlist_hosts,
+            )
+            # Strict cross-origin isolation: fresh client with zero home credentials.
+            host_client = CampfireClient(
+                host_base,
+                tofu_store=self.tofu,
+                transport=host_transport,
+            )
+            try:
+                await host_client.exchange_guest_passport(
+                    federated_join.passport,
+                    apply_token=True,
+                )
+                data = (
+                    await host_client._request(
+                        "POST",
+                        f"/api/v1/channels/{quote(federated_join.dm_id, safe='')}/join",
+                    )
+                ).json()
+            finally:
+                await host_client.close()
+            target_dm_id = federated_join.dm_id
+            is_fed = True
+            host_domain: str | None = federated_join.host_domain.strip().lower()
+        else:
+            data = (
+                await self._request("POST", f"/api/v1/channels/{quote(dm_id, safe='')}/join")
+            ).json()
+            target_dm_id = dm_id
+            is_fed = False
+            host_domain = None
+
+        current_epoch = int(data["current_key_epoch"])
+        mek_epoch = epoch if epoch is not None else current_epoch
+        if mek_epoch < 1:
+            raise ValueError(f"epoch must be >= 1, got {mek_epoch!r}")
+        resolved_cek = cek if cek is not None else self.get_channel_cek(target_dm_id, mek_epoch)
+        mek = (
+            crypto.derive_mek(resolved_cek, target_dm_id, mek_epoch)
+            if resolved_cek is not None
+            else None
+        )
+        return DmCallJoinResult(
+            livekit_url=str(data["livekit_url"]),
+            token=str(data["token"]),
+            room_name=str(data["room_name"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            reservation_expires_in_seconds=int(data.get("reservation_expires_in_seconds", 0)),
+            current_key_epoch=current_epoch,
+            mek=mek,
+            is_federated=is_fed,
+            host_domain=host_domain,
+            room_snapshot=(
+                dict(data["room_snapshot"]) if isinstance(data.get("room_snapshot"), dict) else {}
+            ),
+        )
+
+    async def start_stream(
+        self,
+        channel_id: str,
+        *,
+        stream_type: str = "screen",
+        preset: str = "720p30",
+        has_audio: bool = False,
+        surface_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a stream on an active campfire or DM call (plural ``/streams/start``)."""
+        body: dict[str, Any] = {
+            "stream_type": stream_type,
+            "preset": preset,
+            "has_audio": has_audio,
+        }
+        if surface_id is not None:
+            body["surface_id"] = surface_id
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(channel_id, safe='')}/streams/start",
+            json_body=body,
+        )
+        return dict(resp.json())
+
+    async def stop_stream(self, channel_id: str) -> dict[str, Any]:
+        """Stop an active stream on a campfire or DM call (plural ``/streams/stop``)."""
+        resp = await self._request(
+            "POST", f"/api/v1/channels/{quote(channel_id, safe='')}/streams/stop"
+        )
+        return dict(resp.json())
+
+    async def upload_attachment(
+        self,
+        channel_id: str,
+        encrypted_blob: bytes,
+        *,
+        attachment_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload raw encrypted octet-stream attachment ciphertext."""
+        headers: dict[str, str] = {"Content-Type": "application/octet-stream"}
+        if attachment_id is not None and attachment_id.strip():
+            headers["X-Attachment-Id"] = attachment_id.strip()
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(channel_id, safe='')}/attachments",
+            content=encrypted_blob,
+            extra_headers=headers,
+            retry_on_429=True,
+        )
+        return dict(resp.json())
+
+    async def upload_attachment_preview(
+        self,
+        attachment_id: str,
+        encrypted_preview: bytes,
+    ) -> dict[str, Any]:
+        """Upload raw encrypted octet-stream attachment preview ciphertext."""
+        resp = await self._request(
+            "POST",
+            f"/api/v1/attachments/{quote(attachment_id, safe='')}/preview",
+            content=encrypted_preview,
+            extra_headers={"Content-Type": "application/octet-stream"},
+            retry_on_429=True,
+        )
+        return dict(resp.json())
+
+    async def download_attachment(
+        self,
+        attachment_id: str,
+        *,
+        max_bytes: int = MAX_ATTACHMENT_DOWNLOAD_BYTES,
+    ) -> bytes:
+        """Download opaque encrypted attachment bytes (local or federated DM proxy)."""
+        resp = await self._request(
+            "GET",
+            f"/api/v1/attachments/{quote(attachment_id, safe='')}",
+            max_response_bytes=max_bytes,
+        )
+        return resp.content
+
+    async def download_attachment_preview(
+        self,
+        attachment_id: str,
+        *,
+        max_bytes: int = MAX_ATTACHMENT_PREVIEW_BYTES,
+    ) -> bytes:
+        """Download opaque encrypted attachment preview bytes (local or federated DM proxy)."""
+        resp = await self._request(
+            "GET",
+            f"/api/v1/attachments/{quote(attachment_id, safe='')}/preview",
+            max_response_bytes=max_bytes,
+        )
+        return resp.content
+
+    async def get_ice_servers(self) -> list[IceServerConfig]:
+        """Fetch operator-configured STUN/TURN ICE servers (empty list by default)."""
+        data = (await self._request("GET", "/api/v1/p2p/ice-servers")).json()
+        return [
+            IceServerConfig.from_dict(item)
+            for item in data.get("ice_servers", ())
+            if isinstance(item, dict)
+        ]
+
+    async def send_p2p_signal(
+        self,
+        dm_id: str,
+        *,
+        transfer_id: str,
+        target_user_id: str,
+        signal_type: str,
+        epoch: int,
+        sender_device_id: str,
+        nonce: str,
+        ciphertext: str,
+        sender_sig: str,
+        target_device_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Relay a pre-encrypted, Hybrid PQ-signed ``campfire-p2p-file-v1`` signal."""
+        if signal_type not in crypto.P2P_VALID_SIGNAL_TYPES:
+            raise ValueError(f"Invalid P2P signal_type: {signal_type!r}")
+        _validate_positive_int("epoch", epoch)
+        body: dict[str, Any] = {
+            "transfer_id": transfer_id,
+            "target_user_id": target_user_id,
+            "signal_type": signal_type,
+            "epoch": epoch,
+            "sender_device_id": sender_device_id,
+            "nonce": nonce,
+            "ciphertext": ciphertext,
+            "sender_sig": sender_sig,
+        }
+        if target_device_id is not None:
+            body["target_device_id"] = target_device_id
+        resp = await self._request(
+            "POST",
+            f"/api/v1/dms/{quote(dm_id, safe='')}/p2p-signal",
+            json_body=body,
+        )
+        return dict(resp.json())
+
+    async def send_p2p_signal_encrypted(
+        self,
+        dm_id: str,
+        *,
+        transfer_id: str,
+        target_user_id: str,
+        signal_type: str,
+        epoch: int,
+        payload: bytes | Mapping[str, Any],
+        target_device_id: str | None = None,
+        cek: bytes | None = None,
+        sender_device_id: str | None = None,
+        sender_user_id: str | None = None,
+        sender_ik_sig_priv: bytes | None = None,
+        nonce: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Encrypt, Hybrid PQ-sign, and relay a ``campfire-p2p-file-v1`` signal."""
+        if signal_type not in crypto.P2P_VALID_SIGNAL_TYPES:
+            raise ValueError(f"Invalid P2P signal_type: {signal_type!r}")
+        _validate_positive_int("epoch", epoch)
+        resolved_cek = cek if cek is not None else self.get_channel_cek(dm_id, epoch)
+        if resolved_cek is None:
+            raise MissingChannelKeyError(f"No CEK cached for DM {dm_id} epoch {epoch}")
+        resolved_sender_uid = sender_user_id or self.user_id
+        if not resolved_sender_uid:
+            raise CampfireClientError("sender_user_id or client.user_id is required")
+        resolved_priv = sender_ik_sig_priv or (
+            self.sig_keypair.private_key if self.sig_keypair is not None else None
+        )
+        if resolved_priv is None:
+            raise CampfireClientError("sender_ik_sig_priv or client.sig_keypair is required")
+        raw_pt = (
+            bytes(payload)
+            if isinstance(payload, (bytes, bytearray))
+            else json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+        enc = crypto.encrypt_p2p_signal(
+            cek=resolved_cek,
+            dm_id=dm_id,
+            transfer_id=transfer_id,
+            sender_user_id=resolved_sender_uid,
+            epoch=epoch,
+            plaintext=raw_pt,
+            sender_ik_sig_priv=resolved_priv,
+            nonce=nonce,
+        )
+        return await self.send_p2p_signal(
+            dm_id,
+            transfer_id=transfer_id,
+            target_user_id=target_user_id,
+            target_device_id=target_device_id,
+            signal_type=signal_type,
+            epoch=epoch,
+            sender_device_id=sender_device_id or self.device_id,
+            nonce=crypto.b64_encode(enc.nonce),
+            ciphertext=crypto.b64_encode(enc.ciphertext),
+            sender_sig=crypto.b64_encode(enc.sender_sig),
+        )
+
+    async def decrypt_p2p_signal_event(
+        self,
+        event_payload: Mapping[str, Any],
+        *,
+        cek: bytes | None = None,
+        sender_ik_sig_pub: bytes | None = None,
+        verify_tofu: bool = True,
+    ) -> bytes:
+        """Fail-closed verify PQ ``sender_sig`` BEFORE decrypting a ``dm_p2p_signal`` WS event."""
+        dm_id = str(event_payload["dm_id"])
+        transfer_id = str(event_payload["transfer_id"])
+        sender_user_id = str(event_payload["sender_user_id"])
+        sender_device_id = str(event_payload["sender_device_id"])
+        signal_type = str(event_payload.get("signal_type", ""))
+        epoch = _validate_positive_int("epoch", int(event_payload["epoch"]))
+        if signal_type not in crypto.P2P_VALID_SIGNAL_TYPES:
+            raise crypto.DecryptionError(f"Invalid P2P signal_type: {signal_type!r}")
+
+        resolved_pub = sender_ik_sig_pub
+        if resolved_pub is None:
+            dk = self._get_cached_device_key(sender_device_id)
+            if dk is None:
+                keys = await self.get_dm_keys(dm_id, verify_tofu=verify_tofu)
+                dk = next(
+                    (k for k in keys if k.device_id.lower() == sender_device_id.lower()),
+                    None,
+                )
+            if dk is None:
+                raise crypto.DecryptionError(
+                    f"Unknown sender device {sender_device_id} for P2P signal"
+                )
+            resolved_pub = dk.ik_sig_pub
+
+        nonce = crypto.b64_decode(str(event_payload["nonce"]))
+        ciphertext = crypto.b64_decode(str(event_payload["ciphertext"]))
+        sender_sig = crypto.b64_decode(str(event_payload["sender_sig"]))
+        resolved_cek = cek if cek is not None else self.get_channel_cek(dm_id, epoch)
+        if resolved_cek is None:
+            raise MissingChannelKeyError(f"No CEK cached for DM {dm_id} epoch {epoch}")
+        return crypto.decrypt_p2p_signal(
+            cek=resolved_cek,
+            dm_id=dm_id,
+            transfer_id=transfer_id,
+            sender_user_id=sender_user_id,
+            epoch=epoch,
+            nonce=nonce,
+            ciphertext=ciphertext,
+            sender_sig=sender_sig,
+            sender_ik_sig_pub=resolved_pub,
+        )
+
+    # ------------------------------------------------------------------
     # Realtime WebSocket (First-Frame Auth Only — NEVER Query-String!)
     # ------------------------------------------------------------------
 
@@ -1142,10 +2810,19 @@ class CampfireClient:
         if not self._access_token:
             raise CampfireClientError("No access_token or bot_token configured for WebSocket auth")
         target = validate_ws_url(ws_url or _http_to_ws_url(self.base_url))
-        async with websockets.connect(target) as ws:
+        async with websockets.connect(target, max_size=MAX_WS_FRAME_BYTES) as ws:
             # First-frame auth only — token never appears in URL or logs.
             await ws.send(json.dumps({"type": "auth", "token": self._access_token}))
             auth_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            auth_len = (
+                len(auth_raw)
+                if isinstance(auth_raw, (bytes, bytearray))
+                else len(auth_raw.encode("utf-8"))
+            )
+            if auth_len > MAX_WS_FRAME_BYTES:
+                raise CampfireClientError(
+                    f"WebSocket frame exceeds maximum size of {MAX_WS_FRAME_BYTES} bytes"
+                )
             auth_frame = json.loads(auth_raw)
             if not isinstance(auth_frame, dict) or auth_frame.get("type") != "auth_ok":
                 raise CampfireClientError("WebSocket first-frame authentication rejected")
@@ -1153,14 +2830,58 @@ class CampfireClient:
                 self.user_id = auth_frame["user_id"]
             if isinstance(auth_frame.get("device_id"), str):
                 self.device_id = auth_frame["device_id"]
-            yield auth_frame
+            self._active_ws = ws
+            try:
+                yield auth_frame
 
-            while stop_event is None or not stop_event.is_set():
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
-                except TimeoutError:
-                    await ws.send(json.dumps({"type": "ping"}))
-                    continue
-                frame = json.loads(raw)
-                if isinstance(frame, dict):
-                    yield frame
+                while stop_event is None or not stop_event.is_set():
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
+                    except TimeoutError:
+                        await ws.send(json.dumps({"type": "ping"}))
+                        continue
+                    raw_len = (
+                        len(raw)
+                        if isinstance(raw, (bytes, bytearray))
+                        else len(raw.encode("utf-8"))
+                    )
+                    if raw_len > MAX_WS_FRAME_BYTES:
+                        raise CampfireClientError(
+                            f"WebSocket frame exceeds maximum size of {MAX_WS_FRAME_BYTES} bytes"
+                        )
+                    frame = json.loads(raw)
+                    if isinstance(frame, dict):
+                        self.handle_ws_cache_event(frame)
+                        yield frame
+            finally:
+                if self._active_ws is ws:
+                    self._active_ws = None
+
+    async def set_presence(self, status: PresenceStatus) -> None:
+        """Send an outbound ``presence`` control frame on the active WebSocket."""
+        if status not in VALID_PRESENCE_STATES:
+            raise ValueError(
+                f"Invalid presence status {status!r}; expected one of "
+                f"{sorted(VALID_PRESENCE_STATES)}"
+            )
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(json.dumps({"type": "presence", "status": status}))
+
+    async def reauth_ws(self, access_token: str | None = None) -> None:
+        """Send a ``reauth`` control frame on the active WebSocket with a fresh JWT."""
+        token = access_token if access_token is not None else self._access_token
+        if not isinstance(token, str) or not token.strip():
+            raise CampfireClientError("No access_token available for WebSocket re-authentication")
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(json.dumps({"type": "reauth", "token": token}))
+
+    async def send_ws_ping(self) -> None:
+        """Send a ``ping`` control frame on the active WebSocket."""
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(json.dumps({"type": "ping"}))

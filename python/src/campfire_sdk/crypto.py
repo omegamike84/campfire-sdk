@@ -21,11 +21,16 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import struct
 import threading
+import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
+from uuid import UUID, uuid5
 
 from argon2.low_level import Type as Argon2Type
 from argon2.low_level import hash_secret_raw
@@ -114,12 +119,74 @@ EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
+VAULT_AAD_PASSWORD: Final[bytes] = b"campfire-vault-wrap-v1|password"
+VAULT_AAD_RECOVERY: Final[bytes] = b"campfire-vault-wrap-v1|recovery"
+DEVICE_LABEL_AAD_PREFIX: Final[bytes] = b"campfire-device-label-v1|"
+BOT_DEVICE_LABEL_KEY_INFO: Final[bytes] = b"campfire-bot-device-label-key-v1"
 RECOVERY_AUTH_INFO: Final[bytes] = b"campfire-recovery-auth-v1"
 RECOVERY_VAULT_INFO: Final[bytes] = b"campfire-recovery-vault-v1"
 RECOVERY_RESET_SIG_DOMAIN: Final[bytes] = b"campfire-recovery-reset-v1|"
 RECOVERY_RESET_SIG_DOMAIN_V2: Final[bytes] = b"campfire-recovery-reset-v2|"
 CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
 CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
+FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
+GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
+SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
+FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
+
+# Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+FILE_AAD_PREFIX: Final[bytes] = b"campfire-file-v1|"
+PREVIEW_AAD_PREFIX: Final[bytes] = b"campfire-file-preview-v1|"
+P2P_SIG_DOMAIN: Final[bytes] = b"campfire-p2p-sig-v1|"
+P2P_SIGNAL_INFO_PREFIX: Final[bytes] = b"campfire-p2p-signal-v1|"
+P2P_SIGNAL_AAD_PREFIX: Final[bytes] = b"campfire-p2p-signal-v1|"
+P2P_CHUNK_MAGIC: Final[bytes] = b"CFP2"
+P2P_CHUNK_AAD_PREFIX: Final[bytes] = b"campfire-p2p-chunk-v1|"
+P2P_FLAG_DATA: Final[int] = 0
+P2P_FLAG_FINAL: Final[int] = 1
+P2P_CHUNK_HEADER_LEN: Final[int] = 13  # 4B magic + 1B flags + 8B big-endian uint64
+P2P_DEFAULT_CHUNK_SIZE: Final[int] = 65536
+P2P_MIN_CIPHERTEXT_LEN: Final[int] = AES256GCM_TAG_LEN
+P2P_MAX_CIPHERTEXT_LEN: Final[int] = 32 * 1024
+P2P_VALID_SIGNAL_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "offer",
+        "accept",
+        "decline",
+        "cancel",
+        "sdp_offer",
+        "sdp_answer",
+        "ice_candidate",
+    }
+)
+
+S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
+PASSPORT_PREFIX: Final[str] = "cfp1"
+PASSPORT_MAX_TTL_SECONDS: Final[int] = 300
+PASSPORT_ALG: Final[str] = "Ed25519+ML-DSA-65"
+PASSPORT_TYP: Final[str] = "cf-passport+jwt"
+
+SERVER_CARD_SCHEMA_VERSION: Final[int] = 1
+SERVER_CARD_MAX_TTL_SECONDS: Final[int] = 86400
+SERVER_CARD_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
+SERVER_CARD_MAX_COMMUNITY_NAME_LEN: Final[int] = 120
+SERVER_CARD_MAX_DESCRIPTION_LEN: Final[int] = 500
+SERVER_CARD_MAX_TAGS: Final[int] = 12
+SERVER_CARD_MAX_ROOMS: Final[int] = 32
+SERVER_CARD_MAX_PORTALS: Final[int] = 64
+SERVER_CARD_MAX_PUBLIC_LINK_LEN: Final[int] = 512
+DISCOVERY_MAX_HOP_DISTANCE: Final[int] = 2
+
+S2S_HEADER_ORIGIN: Final[str] = "X-Campfire-Origin-Domain"
+S2S_HEADER_TARGET: Final[str] = "X-Campfire-Target-Domain"
+S2S_HEADER_TIMESTAMP: Final[str] = "X-Campfire-Timestamp"
+S2S_HEADER_NONCE: Final[str] = "X-Campfire-Nonce"
+S2S_HEADER_KEY_ID: Final[str] = "X-Campfire-Key-Id"
+S2S_HEADER_SIGNATURE: Final[str] = "X-Campfire-Signature"
+
+_B64URL_CHARS: Final[frozenset[str]] = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
 
 
 class CampfireCryptoError(Exception):
@@ -200,6 +267,19 @@ def b64_encode(data: bytes) -> str:
 def b64_decode(value: str) -> bytes:
     """Strict RFC 4648 base64 decoding."""
     return base64.b64decode(value.encode("ascii"), validate=True)
+
+
+def b64url_encode(data: bytes) -> str:
+    """Unpadded RFC 4648 base64url encoding as ASCII string."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(value: str) -> bytes:
+    """Strict unpadded RFC 4648 base64url decoding."""
+    if not value or any(ch not in _B64URL_CHARS for ch in value):
+        raise CampfireCryptoError("Invalid base64url encoding")
+    pad = "=" * ((4 - len(value) % 4) % 4)
+    return base64.urlsafe_b64decode(value + pad)
 
 
 # ---------------------------------------------------------------------------
@@ -941,6 +1021,104 @@ def build_message_edit_aad(
     )
 
 
+def build_device_label_aad(device_id: str | bytes) -> bytes:
+    """Build canonical AES-256-GCM AAD for an encrypted device label."""
+    did = device_id.lower().encode("utf-8") if isinstance(device_id, str) else device_id.lower()
+    if b"|" in did or not did:
+        raise ValueError("device_id must be non-empty and must not contain '|'")
+    return DEVICE_LABEL_AAD_PREFIX + did
+
+
+def derive_bot_device_label_key(dk_kem_priv: bytes) -> bytes:
+    """Derive a deterministic 32-byte AES-256-GCM key for encrypting bot device labels."""
+    return hkdf_sha384(
+        ikm=dk_kem_priv,
+        salt=b"",
+        info=BOT_DEVICE_LABEL_KEY_INFO,
+        length=AES256GCM_KEY_LEN,
+    )
+
+
+class VaultManager:
+    """Aligned AAD helpers for zero-knowledge vault wraps and device labels."""
+
+    VAULT_AAD_PASSWORD: Final[bytes] = VAULT_AAD_PASSWORD
+    VAULT_AAD_RECOVERY: Final[bytes] = VAULT_AAD_RECOVERY
+    DEVICE_LABEL_AAD_PREFIX: Final[bytes] = DEVICE_LABEL_AAD_PREFIX
+
+    @staticmethod
+    def build_device_label_aad(device_id: str | bytes) -> bytes:
+        return build_device_label_aad(device_id)
+
+    @staticmethod
+    def wrap_vault(
+        key: bytes,
+        plaintext: bytes,
+        aad: bytes,
+        *,
+        nonce: bytes | None = None,
+    ) -> bytes:
+        """Encrypt a vault payload returning ``nonce_12b || ciphertext || tag_16b``."""
+        actual_nonce = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
+        return actual_nonce + aead_encrypt(key, actual_nonce, plaintext, aad)
+
+    @staticmethod
+    def unwrap_vault(
+        key: bytes,
+        blob: bytes,
+        aad: bytes,
+        *,
+        allow_legacy_empty_aad: bool = True,
+    ) -> bytes:
+        """Decrypt a vault blob with aligned AAD, falling back to ``b''`` for legacy vaults."""
+        if len(blob) < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN:
+            raise DecryptionError("Vault blob shorter than nonce + GCM tag")
+        nonce = blob[:AES256GCM_NONCE_LEN]
+        ct = blob[AES256GCM_NONCE_LEN:]
+        try:
+            return aead_decrypt(key, nonce, ct, aad)
+        except DecryptionError:
+            if allow_legacy_empty_aad and aad:
+                return aead_decrypt(key, nonce, ct, b"")
+            raise
+
+    @staticmethod
+    def encrypt_device_label(
+        key: bytes,
+        device_id: str | bytes,
+        label: str,
+        *,
+        nonce: bytes | None = None,
+    ) -> bytes:
+        """Encrypt a device label bound to ``DEVICE_LABEL_AAD_PREFIX + device_id.lower()``."""
+        actual_nonce = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
+        aad = build_device_label_aad(device_id)
+        return actual_nonce + aead_encrypt(key, actual_nonce, label.encode("utf-8"), aad)
+
+    @staticmethod
+    def decrypt_device_label(
+        key: bytes,
+        device_id: str | bytes,
+        blob: bytes,
+        *,
+        allow_legacy_empty_aad: bool = True,
+    ) -> str:
+        """Decrypt a device label with aligned AAD, falling back to ``b''`` for legacy labels."""
+        if len(blob) < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN:
+            raise DecryptionError("Device label blob shorter than nonce + GCM tag")
+        nonce = blob[:AES256GCM_NONCE_LEN]
+        ct = blob[AES256GCM_NONCE_LEN:]
+        aad = build_device_label_aad(device_id)
+        try:
+            plain = aead_decrypt(key, nonce, ct, aad)
+        except DecryptionError:
+            if allow_legacy_empty_aad and aad:
+                plain = aead_decrypt(key, nonce, ct, b"")
+            else:
+                raise
+        return plain.decode("utf-8")
+
+
 def build_cek_envelope_aad(
     channel_id: str | bytes,
     epoch: int,
@@ -1583,5 +1761,1078 @@ def verify_pqc_vectors(source: str | Path | dict[str, Any]) -> dict[str, bool]:
     results["cek_envelope"] = (
         ce_aad.hex() == ce["aad_hex"] and unwrapped.hex() == ce["cek_hex"]
     )
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 8 Federation: Deterministic DM IDs, S2S Signatures & Guest Passports
+# ---------------------------------------------------------------------------
+
+
+def derive_federated_dm_id(handle_a: str, handle_b: str) -> str:
+    """Compute the deterministic cross-server 1:1 DM UUID matching both servers."""
+    norm_a = handle_a.strip().lower()
+    norm_b = handle_b.strip().lower()
+    if not norm_a or not norm_b:
+        raise ValueError("Handles must be non-empty")
+    h_low, h_high = sorted((norm_a, norm_b))
+    return str(uuid5(FEDERATED_DM_NAMESPACE_UUID, f"campfire-fed-dm-v1|{h_low}|{h_high}"))
+
+
+def build_s2s_canonical_message(
+    *,
+    method: str,
+    path_with_query: str,
+    origin_domain: str,
+    target_domain: str,
+    timestamp: int | str,
+    nonce: str,
+    raw_body: bytes,
+) -> bytes:
+    """Build canonical signing bytes for S2S requests per PROTOCOL.md v0.10."""
+    body_hash = hashlib.sha384(raw_body).hexdigest()
+    canonical = (
+        f"{method.upper()}|{path_with_query}|{origin_domain.strip().lower()}|"
+        f"{target_domain.strip().lower()}|{timestamp}|{nonce}|{body_hash}"
+    )
+    return canonical.encode("utf-8")
+
+
+def verify_s2s_signature(
+    server_sig_pub: bytes,
+    canonical_message: bytes,
+    signature: bytes,
+) -> bool:
+    """Verify a hybrid Ed25519+ML-DSA-65 S2S signature with ``FED_S2S_SIG_DOMAIN``."""
+    return sig_verify(
+        server_sig_pub,
+        canonical_message,
+        signature,
+        domain_prefix=FED_S2S_SIG_DOMAIN,
+    )
+
+
+def verify_guest_passport(
+    token: str,
+    peer_sig_public_key: bytes,
+    *,
+    expected_aud: str | None = None,
+    expected_kid: str | None = None,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Parse and strictly verify a compact PQ Guest Passport ``cfp1.<hdr>.<pld>.<sig>``."""
+    parts = token.strip().split(".")
+    if len(parts) != 4 or parts[0] != PASSPORT_PREFIX:
+        raise CampfireCryptoError("Malformed guest passport format")
+
+    _, hdr_b64, pld_b64, sig_b64 = parts
+    try:
+        header = json.loads(b64url_decode(hdr_b64).decode("utf-8"))
+        payload = json.loads(b64url_decode(pld_b64).decode("utf-8"))
+        sig_bytes = b64url_decode(sig_b64)
+    except CampfireCryptoError:
+        raise
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CampfireCryptoError("Malformed guest passport encoding") from exc
+
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise CampfireCryptoError("Invalid guest passport JSON structure")
+    if header.get("alg") != PASSPORT_ALG or header.get("typ") != PASSPORT_TYP:
+        raise CampfireCryptoError("Unsupported guest passport algorithm or type")
+    if len(peer_sig_public_key) != HYBRID_SIG_PUB_LEN:
+        raise CampfireCryptoError("Invalid peer server signing public key length")
+
+    actual_fp = sig_fingerprint_sha384(peer_sig_public_key).hex().lower()
+    if expected_kid is not None and not hmac.compare_digest(expected_kid.lower(), actual_fp):
+        raise CampfireCryptoError("Peer key fingerprint mismatch")
+    kid = str(header.get("kid") or "").lower()
+    if not kid or not hmac.compare_digest(kid, actual_fp):
+        raise CampfireCryptoError("Guest passport kid mismatch")
+    if len(sig_bytes) != HYBRID_SIG_LEN:
+        raise CampfireCryptoError("Invalid guest passport signature length")
+
+    signing_input = f"{hdr_b64}.{pld_b64}".encode("ascii")
+    if not sig_verify(
+        peer_sig_public_key,
+        signing_input,
+        sig_bytes,
+        domain_prefix=GUEST_PASSPORT_SIG_DOMAIN,
+    ):
+        raise CampfireCryptoError("Invalid guest passport hybrid signature")
+
+    if expected_aud is not None:
+        aud = str(payload.get("aud") or "").strip().lower()
+        if aud != expected_aud.strip().lower():
+            raise CampfireCryptoError("Guest passport audience mismatch")
+
+    raw_iat = payload.get("iat")
+    raw_exp = payload.get("exp")
+    if (
+        isinstance(raw_iat, bool)
+        or isinstance(raw_exp, bool)
+        or not isinstance(raw_iat, int)
+        or not isinstance(raw_exp, int)
+    ):
+        raise CampfireCryptoError("Guest passport missing valid integer iat/exp")
+    iat, exp = raw_iat, raw_exp
+    if exp <= iat or (exp - iat) > PASSPORT_MAX_TTL_SECONDS:
+        raise CampfireCryptoError("Guest passport TTL exceeds maximum 300 seconds")
+
+    ref_now = int(time.time()) if now_ts is None else int(now_ts)
+    if iat > ref_now + S2S_MAX_CLOCK_SKEW_SECONDS or exp <= ref_now:
+        raise CampfireCryptoError("Guest passport is expired or not yet valid")
+
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti.strip():
+        raise CampfireCryptoError("Guest passport missing jti")
+
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase 9 Discovery: Canonical JSON & PQ-Signed Server Card Verification
+# ---------------------------------------------------------------------------
+
+_CARD_DOMAIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+)
+_CARD_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-]{1,24}$")
+_HEX_SHA384_LOWER_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+_CARD_ALLOWED_ROOM_TYPES: Final[frozenset[str]] = frozenset({"text", "video", "campfire"})
+_CARD_ALLOWED_FED_ACCESS: Final[frozenset[str]] = frozenset(
+    {"federated_public", "federated_allowlist"}
+)
+_CARD_REQUIRED_ROOM_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "channel_id",
+        "name",
+        "type",
+        "scene_id",
+        "theme_tag",
+        "federation_access",
+        "occupant_count",
+        "max_occupants",
+    }
+)
+_CARD_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def canonical_json_compact(obj: Any) -> str:
+    """Serialize ``obj`` to canonical compact ASCII JSON with sorted keys (PROTOCOL.md v0.11)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _card_has_control_or_ws(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _card_normalize_host(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return cleaned.rstrip(".")
+
+
+def _card_parse_utc_iso(raw: Any, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise CampfireCryptoError(f"{field_name} must be a non-empty ISO-8601 UTC string")
+    text = raw.strip()
+    if text.endswith("Z"):
+        iso_text = text[:-1] + "+00:00"
+    elif text.endswith("+00:00"):
+        iso_text = text
+    else:
+        raise CampfireCryptoError(
+            f"{field_name} must be UTC ISO-8601 (ending in Z or +00:00)"
+        )
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+    except ValueError as exc:
+        raise CampfireCryptoError(f"{field_name} is not a valid ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise CampfireCryptoError(f"{field_name} must be UTC")
+    return parsed.astimezone(UTC)
+
+
+def _validate_card_tags(tags: Any) -> None:
+    if not isinstance(tags, list):
+        raise CampfireCryptoError("tags must be a list of strings")
+    if len(tags) > SERVER_CARD_MAX_TAGS:
+        raise CampfireCryptoError(f"tags may contain at most {SERVER_CARD_MAX_TAGS} entries")
+    for raw_tag in tags:
+        if not isinstance(raw_tag, str) or not _CARD_TAG_RE.fullmatch(raw_tag):
+            raise CampfireCryptoError(
+                f"invalid tag {raw_tag!r}; must match ^[a-z0-9-]{{1,24}}$"
+            )
+
+
+def _validate_card_public_link(raw_link: Any) -> None:
+    if raw_link is None:
+        return
+    if not isinstance(raw_link, str):
+        raise CampfireCryptoError("public_link must be a string or null")
+    if not raw_link:
+        return
+    if len(raw_link) > SERVER_CARD_MAX_PUBLIC_LINK_LEN:
+        raise CampfireCryptoError(
+            f"public_link exceeds {SERVER_CARD_MAX_PUBLIC_LINK_LEN} characters"
+        )
+    if _card_has_control_or_ws(raw_link):
+        raise CampfireCryptoError("public_link must not contain whitespace or control chars")
+    if "#" in raw_link:
+        raise CampfireCryptoError("public_link must not contain fragments (#)")
+    try:
+        parsed = urlsplit(raw_link)
+    except ValueError as exc:
+        raise CampfireCryptoError("public_link is malformed") from exc
+    if parsed.scheme.lower() != "https":
+        raise CampfireCryptoError("public_link must use https://")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise CampfireCryptoError("public_link must not contain userinfo credentials")
+    if not parsed.hostname:
+        raise CampfireCryptoError("public_link must include a hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise CampfireCryptoError("public_link contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise CampfireCryptoError("public_link contains an invalid port")
+
+
+def _validate_card_listed_rooms(raw_rooms: Any) -> None:
+    if not isinstance(raw_rooms, list):
+        raise CampfireCryptoError("listed_rooms must be a list")
+    if len(raw_rooms) > SERVER_CARD_MAX_ROOMS:
+        raise CampfireCryptoError(f"listed_rooms exceeds max {SERVER_CARD_MAX_ROOMS}")
+    for room in raw_rooms:
+        if not isinstance(room, dict):
+            raise CampfireCryptoError("each listed_rooms entry must be an object")
+        if not _CARD_REQUIRED_ROOM_KEYS.issubset(room.keys()):
+            raise CampfireCryptoError("listed_rooms entry is missing required fields")
+        if not isinstance(room["channel_id"], str) or not room["channel_id"]:
+            raise CampfireCryptoError("listed_rooms.channel_id must be a non-empty string")
+        if not isinstance(room["name"], str) or not (1 <= len(room["name"]) <= 100):
+            raise CampfireCryptoError("listed_rooms.name must be 1..100 chars")
+        if room["type"] not in _CARD_ALLOWED_ROOM_TYPES:
+            raise CampfireCryptoError("listed_rooms.type must be text, video, or campfire")
+        if room["scene_id"] is not None and not isinstance(room["scene_id"], str):
+            raise CampfireCryptoError("listed_rooms.scene_id must be a string or null")
+        if room["theme_tag"] is not None and not isinstance(room["theme_tag"], str):
+            raise CampfireCryptoError("listed_rooms.theme_tag must be a string or null")
+        if room["federation_access"] not in _CARD_ALLOWED_FED_ACCESS:
+            raise CampfireCryptoError(
+                "listed_rooms.federation_access must be federated_public or federated_allowlist"
+            )
+        occ = room["occupant_count"]
+        max_occ = room["max_occupants"]
+        if isinstance(occ, bool) or not isinstance(occ, int) or occ < 0:
+            raise CampfireCryptoError("listed_rooms.occupant_count must be a non-negative int")
+        if isinstance(max_occ, bool) or not isinstance(max_occ, int) or not (2 <= max_occ <= 16):
+            raise CampfireCryptoError("listed_rooms.max_occupants must be in 2..16")
+
+
+def _validate_card_linked_portals(raw_portals: Any) -> None:
+    if not isinstance(raw_portals, list):
+        raise CampfireCryptoError("linked_portals must be a list")
+    if len(raw_portals) > SERVER_CARD_MAX_PORTALS:
+        raise CampfireCryptoError(f"linked_portals exceeds max {SERVER_CARD_MAX_PORTALS}")
+    for entry in raw_portals:
+        if (
+            not isinstance(entry, str)
+            or entry != entry.lower()
+            or not _CARD_DOMAIN_RE.fullmatch(entry)
+        ):
+            raise CampfireCryptoError(f"invalid linked_portals domain: {entry!r}")
+
+
+def _decode_b64_exact(raw: Any, *, field_name: str, exact_len: int) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise CampfireCryptoError(f"{field_name} must be a non-empty base64 string")
+    try:
+        decoded = b64_decode(raw.strip())
+    except Exception as exc:
+        raise CampfireCryptoError(f"{field_name} is not valid base64") from exc
+    if len(decoded) != exact_len:
+        raise CampfireCryptoError(f"{field_name} must decode to exactly {exact_len} bytes")
+    return decoded
+
+
+def verify_server_card_envelope(
+    envelope: Any,
+    *,
+    expected_domain: str | None = None,
+    expected_fingerprint: str | None = None,
+    allow_loopback_http: bool = False,
+    allowlist_hosts: tuple[str, ...] | list[str] = (),
+    now: datetime | int | float | None = None,
+) -> Any:
+    """Strictly verify a PQ-signed Server Card envelope per PROTOCOL.md v0.11.
+
+    Returns a :class:`campfire_sdk.models.VerifiedServerCard`.
+    Raises :class:`CampfireCryptoError` on any schema, origin, TTL, fingerprint,
+    or Hybrid Ed25519+ML-DSA-65 signature failure.
+    """
+    from campfire_sdk.models import ServerCard, VerifiedServerCard
+
+    if not isinstance(envelope, dict):
+        raise CampfireCryptoError("Server card envelope must be a JSON object")
+    card = envelope.get("card")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(card, dict):
+        raise CampfireCryptoError("Server card envelope missing 'card' object")
+    if not isinstance(sig_b64, str) or not sig_b64.strip():
+        raise CampfireCryptoError("Server card envelope missing 'signature' string")
+
+    schema_ver = card.get("schema_version")
+    if isinstance(schema_ver, bool) or schema_ver != SERVER_CARD_SCHEMA_VERSION:
+        raise CampfireCryptoError("Unsupported server card schema_version")
+
+    domain = card.get("domain")
+    if (
+        not isinstance(domain, str)
+        or domain != domain.lower()
+        or not _CARD_DOMAIN_RE.fullmatch(domain)
+    ):
+        raise CampfireCryptoError("Invalid server card domain")
+    if expected_domain is not None and domain != expected_domain.strip().lower():
+        raise CampfireCryptoError(
+            f"Server card domain mismatch: got {domain!r}, expected {expected_domain!r}"
+        )
+
+    api_base_url = card.get("api_base_url")
+    if not isinstance(api_base_url, str) or not api_base_url.strip():
+        raise CampfireCryptoError("Server card missing api_base_url")
+    cleaned_api = api_base_url.strip()
+    if _card_has_control_or_ws(cleaned_api):
+        raise CampfireCryptoError("api_base_url must not contain whitespace or control chars")
+    if "#" in cleaned_api:
+        raise CampfireCryptoError("api_base_url must not contain fragments")
+    try:
+        parsed_api = urlsplit(cleaned_api)
+    except ValueError as exc:
+        raise CampfireCryptoError("api_base_url is malformed") from exc
+    if (
+        parsed_api.username is not None
+        or parsed_api.password is not None
+        or "@" in parsed_api.netloc
+    ):
+        raise CampfireCryptoError("api_base_url must not contain userinfo credentials")
+    base_host = _card_normalize_host(parsed_api.hostname or "")
+    if not base_host or base_host != domain:
+        raise CampfireCryptoError(
+            f"api_base_url host {base_host!r} does not match domain {domain!r}"
+        )
+    allow_set = {_card_normalize_host(h) for h in allowlist_hosts if h and h.strip()}
+    api_scheme = parsed_api.scheme.lower()
+    if api_scheme == "http":
+        is_allowed_loopback = allow_loopback_http and base_host in _CARD_LOOPBACK_HOSTS
+        if not is_allowed_loopback and base_host not in allow_set:
+            raise CampfireCryptoError(
+                f"Insecure api_base_url scheme {api_scheme!r} for host {base_host!r}; "
+                "https:// is required"
+            )
+    elif api_scheme != "https":
+        raise CampfireCryptoError(
+            f"Unsupported api_base_url scheme {api_scheme!r}; https:// is required"
+        )
+    try:
+        port = parsed_api.port
+    except ValueError as exc:
+        raise CampfireCryptoError("api_base_url contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise CampfireCryptoError("api_base_url contains an invalid port")
+
+    community_name = card.get("community_name")
+    if (
+        not isinstance(community_name, str)
+        or not (1 <= len(community_name) <= SERVER_CARD_MAX_COMMUNITY_NAME_LEN)
+    ):
+        raise CampfireCryptoError(
+            f"community_name must be 1..{SERVER_CARD_MAX_COMMUNITY_NAME_LEN} chars"
+        )
+
+    description = card.get("description")
+    if not isinstance(description, str) or len(description) > SERVER_CARD_MAX_DESCRIPTION_LEN:
+        raise CampfireCryptoError(
+            f"description must be 0..{SERVER_CARD_MAX_DESCRIPTION_LEN} chars"
+        )
+
+    _validate_card_tags(card.get("tags"))
+    _validate_card_public_link(card.get("public_link"))
+
+    if not isinstance(card.get("require_invite"), bool):
+        raise CampfireCryptoError("require_invite must be a boolean")
+
+    _validate_card_listed_rooms(card.get("listed_rooms"))
+    _validate_card_linked_portals(card.get("linked_portals"))
+
+    pub_bytes = _decode_b64_exact(
+        card.get("server_sig_public_key"),
+        field_name="server_sig_public_key",
+        exact_len=HYBRID_SIG_PUB_LEN,
+    )
+    fp_hex = card.get("server_sig_fingerprint_sha384")
+    if not isinstance(fp_hex, str) or not _HEX_SHA384_LOWER_RE.fullmatch(fp_hex):
+        raise CampfireCryptoError(
+            "server_sig_fingerprint_sha384 must be 96 lowercase hex chars"
+        )
+    actual_fp = sig_fingerprint_sha384(pub_bytes).hex().lower()
+    if not hmac.compare_digest(actual_fp, fp_hex):
+        raise CampfireCryptoError("server_sig_fingerprint_sha384 does not match public key")
+    if expected_fingerprint is not None and not hmac.compare_digest(
+        actual_fp, expected_fingerprint.strip().lower()
+    ):
+        raise CampfireCryptoError("Server card signing key does not match expected fingerprint")
+
+    issued_at = _card_parse_utc_iso(card.get("issued_at"), field_name="issued_at")
+    expires_at = _card_parse_utc_iso(card.get("expires_at"), field_name="expires_at")
+    if now is None:
+        ref_now = datetime.now(UTC)
+    elif isinstance(now, datetime):
+        ref_now = now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    else:
+        ref_now = datetime.fromtimestamp(float(now), tz=UTC)
+
+    ttl = (expires_at - issued_at).total_seconds()
+    if ttl <= 0 or ttl > SERVER_CARD_MAX_TTL_SECONDS:
+        raise CampfireCryptoError(
+            f"Server card TTL must be in (0, {SERVER_CARD_MAX_TTL_SECONDS}] seconds"
+        )
+    if issued_at > ref_now + timedelta(seconds=SERVER_CARD_MAX_CLOCK_SKEW_SECONDS):
+        raise CampfireCryptoError("Server card issued_at is too far in the future")
+    if expires_at <= ref_now:
+        raise CampfireCryptoError("Server card has expired")
+
+    sig_bytes = _decode_b64_exact(sig_b64, field_name="signature", exact_len=HYBRID_SIG_LEN)
+    canonical_bytes = canonical_json_compact(card).encode("utf-8")
+    if not sig_verify(
+        pub_bytes,
+        canonical_bytes,
+        sig_bytes,
+        domain_prefix=SERVER_CARD_SIG_DOMAIN,
+    ):
+        raise CampfireCryptoError("Invalid hybrid Ed25519+ML-DSA-65 server card signature")
+
+    return VerifiedServerCard(
+        domain=domain,
+        card=ServerCard.from_dict(card),
+        signature=sig_b64.strip(),
+        fingerprint_sha384=actual_fp,
+        issued_at=issued_at,
+        expires_at=expires_at,
+        raw_card=dict(card),
+        signature_verified=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. Phase 9.8: Attachment Encryption & campfire-p2p-file-v1
+# ---------------------------------------------------------------------------
+
+
+def _zero_bytearray(buf: bytearray) -> None:
+    """Overwrite mutable sensitive key material in-place."""
+    for i in range(len(buf)):
+        buf[i] = 0
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedAttachment:
+    """AES-256-GCM encrypted attachment blob matching ``AttachmentCrypto``."""
+
+    ciphertext: bytes
+    file_key: bytes
+    nonce: bytes
+    sha384: str
+    aad: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedP2pSignal:
+    """AES-256-GCM encrypted and Hybrid PQ-signed P2P signaling payload."""
+
+    nonce: bytes  # 12 B
+    ciphertext: bytes  # 16..32768 B
+    sender_sig: bytes  # 3373 B
+    aad: bytes
+
+
+def build_attachment_aad(
+    channel_id: str | bytes,
+    attachment_id: str | bytes,
+    *,
+    is_preview: bool = False,
+) -> bytes:
+    """Build canonical attachment AES-256-GCM AAD matching ``AttachmentCrypto``."""
+    cid = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    aid = _to_utf8_no_pipe(attachment_id, "attachment_id").lower()
+    if not cid or not aid:
+        raise ValueError("channel_id and attachment_id must be non-empty")
+    prefix = PREVIEW_AAD_PREFIX if is_preview else FILE_AAD_PREFIX
+    return prefix + cid + b"|" + aid
+
+
+def encrypt_attachment_blob(
+    *,
+    plaintext: bytes,
+    channel_id: str | bytes,
+    attachment_id: str | bytes,
+    file_key: bytes | None = None,
+    nonce: bytes | None = None,
+    is_preview: bool = False,
+) -> EncryptedAttachment:
+    """Encrypt an attachment or preview blob with AES-256-GCM + SHA-384 digest."""
+    key = file_key if file_key is not None else os.urandom(AES256GCM_KEY_LEN)
+    iv = nonce if nonce is not None else os.urandom(AES256GCM_NONCE_LEN)
+    if len(key) != AES256GCM_KEY_LEN:
+        raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(key)}")
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    aad = build_attachment_aad(channel_id, attachment_id, is_preview=is_preview)
+    ct = aead_encrypt(key, iv, plaintext, aad)
+    digest_hex = hashlib.sha384(plaintext).hexdigest()
+    return EncryptedAttachment(
+        ciphertext=ct,
+        file_key=key,
+        nonce=iv,
+        sha384=digest_hex,
+        aad=aad,
+    )
+
+
+def decrypt_attachment_blob(
+    *,
+    ciphertext: bytes,
+    channel_id: str | bytes,
+    attachment_id: str | bytes,
+    file_key: bytes,
+    nonce: bytes,
+    expected_sha384: str | None = None,
+    is_preview: bool = False,
+) -> bytes:
+    """Decrypt an attachment blob and verify its constant-time SHA-384 digest."""
+    if len(ciphertext) < AES256GCM_TAG_LEN:
+        raise DecryptionError("Encrypted attachment shorter than 16-byte GCM tag")
+    if len(file_key) != AES256GCM_KEY_LEN:
+        raise DecryptionError(f"file_key must be {AES256GCM_KEY_LEN} bytes")
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise DecryptionError(f"nonce must be {AES256GCM_NONCE_LEN} bytes")
+    aad = build_attachment_aad(channel_id, attachment_id, is_preview=is_preview)
+    plaintext = aead_decrypt(file_key, nonce, ciphertext, aad)
+    if expected_sha384 is not None:
+        exp = expected_sha384.strip().lower()
+        if not _HEX_SHA384_LOWER_RE.fullmatch(exp):
+            raise DecryptionError("expected_sha384 must be 96 hex chars")
+        actual = hashlib.sha384(plaintext).hexdigest()
+        if not hmac.compare_digest(actual, exp):
+            raise DecryptionError("Attachment SHA-384 integrity check failed")
+    return plaintext
+
+
+def derive_p2p_signal_key(cek: bytes, dm_id: str | bytes, epoch: int) -> bytes:
+    """Derive 32-byte ``campfire-p2p-file-v1`` signaling key via HKDF-SHA384."""
+    if len(cek) != AES256GCM_KEY_LEN:
+        raise ValueError(f"CEK must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch!r}")
+    dm = _to_utf8_no_pipe(dm_id, "dm_id").lower()
+    if not dm:
+        raise ValueError("dm_id must be non-empty")
+    return hkdf_sha384(
+        ikm=cek,
+        salt=b"",
+        info=P2P_SIGNAL_INFO_PREFIX + dm + b"|" + str(epoch).encode("ascii"),
+        length=AES256GCM_KEY_LEN,
+    )
+
+
+def build_p2p_signal_aad(
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an ephemeral P2P signaling envelope."""
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch!r}")
+    dm = _to_utf8_no_pipe(dm_id, "dm_id").lower()
+    tx = _to_utf8_no_pipe(transfer_id, "transfer_id").lower()
+    sender = _to_utf8_no_pipe(sender_user_id, "sender_user_id").lower()
+    if not dm or not tx or not sender:
+        raise ValueError("dm_id, transfer_id, and sender_user_id must be non-empty")
+    return (
+        P2P_SIGNAL_AAD_PREFIX
+        + dm
+        + b"|"
+        + tx
+        + b"|"
+        + sender
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def encrypt_p2p_signal(
+    *,
+    cek: bytes,
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+    plaintext: bytes,
+    sender_ik_sig_priv: bytes,
+    nonce: bytes | None = None,
+) -> EncryptedP2pSignal:
+    """Encrypt and Hybrid PQ-sign a ``campfire-p2p-file-v1`` signaling frame."""
+    iv = nonce if nonce is not None else os.urandom(AES256GCM_NONCE_LEN)
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    max_pt_len = P2P_MAX_CIPHERTEXT_LEN - AES256GCM_TAG_LEN
+    if len(plaintext) > max_pt_len:
+        raise ValueError(
+            f"P2P signal plaintext exceeds maximum {max_pt_len} bytes, got {len(plaintext)}"
+        )
+    sig_key = derive_p2p_signal_key(cek, dm_id, epoch)
+    aad = build_p2p_signal_aad(dm_id, transfer_id, sender_user_id, epoch)
+    ct = aead_encrypt(sig_key, iv, plaintext, aad)
+    sender_sig = sig_sign(
+        sender_ik_sig_priv,
+        aad + b"|" + iv + ct,
+        domain_prefix=P2P_SIG_DOMAIN,
+    )
+    return EncryptedP2pSignal(nonce=iv, ciphertext=ct, sender_sig=sender_sig, aad=aad)
+
+
+def decrypt_p2p_signal(
+    *,
+    cek: bytes,
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+    nonce: bytes,
+    ciphertext: bytes,
+    sender_sig: bytes,
+    sender_ik_sig_pub: bytes,
+) -> bytes:
+    """Fail-closed verify Hybrid PQ ``sender_sig`` BEFORE decrypting P2P signal."""
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise DecryptionError(f"P2P signal nonce must be {AES256GCM_NONCE_LEN} bytes")
+    if not (P2P_MIN_CIPHERTEXT_LEN <= len(ciphertext) <= P2P_MAX_CIPHERTEXT_LEN):
+        raise DecryptionError("P2P signal ciphertext length out of bounds")
+    if len(sender_sig) != HYBRID_SIG_LEN:
+        raise DecryptionError(f"P2P signal sender_sig must be {HYBRID_SIG_LEN} bytes")
+    try:
+        aad = build_p2p_signal_aad(dm_id, transfer_id, sender_user_id, epoch)
+    except ValueError as exc:
+        raise DecryptionError(str(exc)) from exc
+    if not sig_verify(
+        sender_ik_sig_pub,
+        aad + b"|" + nonce + ciphertext,
+        sender_sig,
+        domain_prefix=P2P_SIG_DOMAIN,
+    ):
+        raise DecryptionError("Invalid hybrid sender_sig over P2P signal")
+    sig_key = derive_p2p_signal_key(cek, dm_id, epoch)
+    return aead_decrypt(sig_key, nonce, ciphertext, aad)
+
+
+def build_p2p_chunk_aad(
+    transfer_id: str | bytes,
+    flags: int,
+    chunk_index: int,
+) -> bytes:
+    """Build canonical AAD for a ``CFP2`` binary DataChannel chunk frame."""
+    if isinstance(flags, bool) or flags not in (P2P_FLAG_DATA, P2P_FLAG_FINAL):
+        raise ValueError(f"Invalid P2P chunk flags: {flags!r}")
+    if (
+        isinstance(chunk_index, bool)
+        or not isinstance(chunk_index, int)
+        or not (0 <= chunk_index <= 0xFFFFFFFFFFFFFFFF)
+    ):
+        raise ValueError(f"Invalid P2P chunk_index: {chunk_index!r}")
+    tx = _to_utf8_no_pipe(transfer_id, "transfer_id").lower()
+    if not tx:
+        raise ValueError("transfer_id must be non-empty")
+    return (
+        P2P_CHUNK_AAD_PREFIX
+        + tx
+        + b"|"
+        + str(flags).encode("ascii")
+        + b"|"
+        + str(chunk_index).encode("ascii")
+    )
+
+
+def encrypt_p2p_chunk(
+    *,
+    file_key: bytes,
+    transfer_id: str | bytes,
+    chunk_index: int,
+    plaintext_chunk: bytes,
+    is_final: bool = False,
+    nonce: bytes | None = None,
+) -> bytes:
+    """Encrypt a single ``CFP2`` binary DataChannel chunk frame."""
+    if len(file_key) != AES256GCM_KEY_LEN:
+        raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(file_key)}")
+    iv = nonce if nonce is not None else os.urandom(AES256GCM_NONCE_LEN)
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    flags = P2P_FLAG_FINAL if is_final else P2P_FLAG_DATA
+    aad = build_p2p_chunk_aad(transfer_id, flags, chunk_index)
+    header = P2P_CHUNK_MAGIC + struct.pack(">BQ", flags, chunk_index)
+    ct = aead_encrypt(file_key, iv, plaintext_chunk, aad)
+    return header + iv + ct
+
+
+def decrypt_p2p_chunk(
+    *,
+    file_key: bytes,
+    transfer_id: str | bytes,
+    frame: bytes,
+    expected_index: int | None = None,
+) -> tuple[int, int, bytes]:
+    """Parse and authenticate a single ``CFP2`` binary DataChannel chunk frame."""
+    if len(file_key) != AES256GCM_KEY_LEN:
+        raise DecryptionError(f"file_key must be {AES256GCM_KEY_LEN} bytes")
+    min_len = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN
+    if len(frame) < min_len:
+        raise DecryptionError("CFP2 chunk frame truncated")
+    if frame[:4] != P2P_CHUNK_MAGIC:
+        raise DecryptionError("Invalid CFP2 chunk magic")
+    flags, chunk_index = struct.unpack(">BQ", frame[4:P2P_CHUNK_HEADER_LEN])
+    if flags not in (P2P_FLAG_DATA, P2P_FLAG_FINAL):
+        raise DecryptionError(f"Invalid CFP2 chunk flags: {flags}")
+    if expected_index is not None and chunk_index != expected_index:
+        raise DecryptionError(
+            f"Out-of-order CFP2 chunk_index: expected {expected_index}, got {chunk_index}"
+        )
+    iv_end = P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN
+    nonce = frame[P2P_CHUNK_HEADER_LEN:iv_end]
+    ciphertext = frame[iv_end:]
+    try:
+        aad = build_p2p_chunk_aad(transfer_id, flags, chunk_index)
+    except ValueError as exc:
+        raise DecryptionError(str(exc)) from exc
+    plaintext = aead_decrypt(file_key, nonce, ciphertext, aad)
+    return flags, chunk_index, plaintext
+
+
+class P2pFileTransferSender:
+    """Streaming ``CFP2`` chunk encryptor with SHA-384 digest and key zeroization."""
+
+    def __init__(
+        self,
+        *,
+        transfer_id: str,
+        file_key: bytes,
+        size_bytes: int,
+        chunk_size: int = P2P_DEFAULT_CHUNK_SIZE,
+    ) -> None:
+        if len(file_key) != AES256GCM_KEY_LEN:
+            raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(file_key)}")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise ValueError(f"size_bytes must be >= 0, got {size_bytes!r}")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size!r}")
+        _to_utf8_no_pipe(transfer_id, "transfer_id")
+        self.transfer_id = transfer_id.lower()
+        self.size_bytes = size_bytes
+        self.chunk_size = chunk_size
+        self._key = bytearray(file_key)
+        self.next_index = 0
+        self.bytes_sent = 0
+        self._hasher = hashlib.sha384()
+        self._done = False
+        self._sha384_hex: str | None = None
+
+    @property
+    def is_done(self) -> bool:
+        return self._done
+
+    @property
+    def sha384_hex(self) -> str | None:
+        return self._sha384_hex
+
+    def encrypt_next_chunk(
+        self,
+        plaintext_chunk: bytes,
+        *,
+        is_final: bool | None = None,
+        nonce: bytes | None = None,
+    ) -> bytes:
+        if self._done:
+            raise CampfireCryptoError("P2P file transfer sender is already finalized or cancelled")
+        new_total = self.bytes_sent + len(plaintext_chunk)
+        if new_total > self.size_bytes:
+            self.cancel()
+            raise CampfireCryptoError("P2P chunk exceeds declared size_bytes")
+        final = is_final if is_final is not None else (new_total == self.size_bytes)
+        if final and new_total != self.size_bytes:
+            self.cancel()
+            raise CampfireCryptoError("Final P2P chunk does not reach declared size_bytes")
+        try:
+            frame = encrypt_p2p_chunk(
+                file_key=bytes(self._key),
+                transfer_id=self.transfer_id,
+                chunk_index=self.next_index,
+                plaintext_chunk=plaintext_chunk,
+                is_final=final,
+                nonce=nonce,
+            )
+        except Exception:
+            self.cancel()
+            raise
+        self._hasher.update(plaintext_chunk)
+        self.bytes_sent = new_total
+        self.next_index += 1
+        if final:
+            self._sha384_hex = self._hasher.hexdigest()
+            self._done = True
+            _zero_bytearray(self._key)
+        return frame
+
+    def encrypt_all_chunks(self, data: bytes) -> list[bytes]:
+        if len(data) != self.size_bytes:
+            self.cancel()
+            raise CampfireCryptoError(
+                f"Data length ({len(data)}) does not match size_bytes ({self.size_bytes})"
+            )
+        if self.size_bytes == 0:
+            return [self.encrypt_next_chunk(b"", is_final=True)]
+        frames: list[bytes] = []
+        offset = 0
+        while offset < len(data):
+            chunk = data[offset : offset + self.chunk_size]
+            offset += len(chunk)
+            frames.append(self.encrypt_next_chunk(chunk, is_final=(offset == len(data))))
+        return frames
+
+    def cancel(self) -> None:
+        self._done = True
+        _zero_bytearray(self._key)
+
+
+class P2pFileTransferReceiver:
+    """Streaming ``CFP2`` chunk verifier with strict monotonic index, SHA-384, & key zeroing."""
+
+    def __init__(
+        self,
+        *,
+        transfer_id: str,
+        file_key: bytes,
+        size_bytes: int,
+        expected_sha384: str,
+    ) -> None:
+        if len(file_key) != AES256GCM_KEY_LEN:
+            raise ValueError(f"file_key must be {AES256GCM_KEY_LEN} bytes, got {len(file_key)}")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise ValueError(f"size_bytes must be >= 0, got {size_bytes!r}")
+        if not isinstance(expected_sha384, str) or not _HEX_SHA384_LOWER_RE.fullmatch(
+            expected_sha384
+        ):
+            raise ValueError("expected_sha384 must be 96 lowercase hex chars")
+        _to_utf8_no_pipe(transfer_id, "transfer_id")
+        self.transfer_id = transfer_id.lower()
+        self.size_bytes = size_bytes
+        self.expected_sha384 = expected_sha384
+        self._key = bytearray(file_key)
+        self.expected_index = 0
+        self.bytes_received = 0
+        self._hasher = hashlib.sha384()
+        self._done = False
+        self._failed = False
+
+    @property
+    def is_done(self) -> bool:
+        return self._done
+
+    @property
+    def is_failed(self) -> bool:
+        return self._failed
+
+    def receive_chunk(self, frame: bytes) -> tuple[bytes, bool]:
+        if self._done or self._failed:
+            raise DecryptionError("P2P file transfer receiver is closed")
+        try:
+            flags, _chunk_index, plaintext = decrypt_p2p_chunk(
+                file_key=bytes(self._key),
+                transfer_id=self.transfer_id,
+                frame=frame,
+                expected_index=self.expected_index,
+            )
+            new_total = self.bytes_received + len(plaintext)
+            if new_total > self.size_bytes:
+                raise DecryptionError("Cumulative P2P decrypted bytes exceed declared size_bytes")
+            self._hasher.update(plaintext)
+            self.bytes_received = new_total
+            self.expected_index += 1
+            is_final = flags == P2P_FLAG_FINAL
+            if is_final:
+                if self.bytes_received != self.size_bytes:
+                    raise DecryptionError("Final P2P chunk byte count does not match size_bytes")
+                actual_sha = self._hasher.hexdigest()
+                if not hmac.compare_digest(actual_sha, self.expected_sha384):
+                    raise DecryptionError("P2P file transfer SHA-384 verification failed")
+                self._done = True
+                _zero_bytearray(self._key)
+            return plaintext, is_final
+        except Exception:
+            self.cancel()
+            raise
+
+    def cancel(self) -> None:
+        self._failed = True
+        _zero_bytearray(self._key)
+
+
+def verify_p2p_file_vectors(source: str | Path | dict[str, Any]) -> dict[str, bool]:
+    """Verify all ``campfire-p2p-file-v1`` cross-language test vectors."""
+    if isinstance(source, dict):
+        vectors = source
+    else:
+        vectors = json.loads(Path(source).read_text(encoding="utf-8"))
+
+    if vectors.get("protocol") != "campfire-p2p-file-v1":
+        raise CampfireCryptoError(f"Unexpected P2P vector protocol: {vectors.get('protocol')!r}")
+
+    results: dict[str, bool] = {}
+
+    # 1. Signal derivation, AAD, AES-256-GCM, and Hybrid PQ signature
+    sig_vec = vectors["signal"]
+    cek = bytes.fromhex(sig_vec["cek_hex"])
+    expected_sig_key = bytes.fromhex(sig_vec["signal_key_hex"])
+    actual_sig_key = derive_p2p_signal_key(cek, sig_vec["dm_id"], sig_vec["epoch"])
+    results["p2p_signal_key"] = actual_sig_key == expected_sig_key
+
+    expected_aad = bytes.fromhex(sig_vec["aad_hex"])
+    actual_aad = build_p2p_signal_aad(
+        sig_vec["dm_id"],
+        sig_vec["transfer_id"],
+        sig_vec["sender_user_id"],
+        sig_vec["epoch"],
+    )
+    results["p2p_signal_aad"] = actual_aad == expected_aad
+
+    ik_pub = bytes.fromhex(sig_vec["sender_ik_sig_pub_hex"])
+    ik_priv = bytes.fromhex(sig_vec["sender_ik_sig_priv_hex"])
+    nonce = bytes.fromhex(sig_vec["nonce_hex"])
+    pt = bytes.fromhex(sig_vec["plaintext_hex"])
+    expected_ct = bytes.fromhex(sig_vec["ciphertext_with_tag_hex"])
+    expected_sig = bytes.fromhex(sig_vec["sender_sig_hex"])
+
+    enc = encrypt_p2p_signal(
+        cek=cek,
+        dm_id=sig_vec["dm_id"],
+        transfer_id=sig_vec["transfer_id"],
+        sender_user_id=sig_vec["sender_user_id"],
+        epoch=sig_vec["epoch"],
+        plaintext=pt,
+        sender_ik_sig_priv=ik_priv,
+        nonce=nonce,
+    )
+    results["p2p_signal_encrypt"] = (
+        enc.aad == expected_aad
+        and enc.ciphertext == expected_ct
+        and len(enc.sender_sig) == HYBRID_SIG_LEN
+    )
+    results["p2p_signal_sig_verify"] = sig_verify(
+        ik_pub,
+        expected_aad + b"|" + nonce + expected_ct,
+        expected_sig,
+        domain_prefix=P2P_SIG_DOMAIN,
+    )
+    dec_pt = decrypt_p2p_signal(
+        cek=cek,
+        dm_id=sig_vec["dm_id"],
+        transfer_id=sig_vec["transfer_id"],
+        sender_user_id=sig_vec["sender_user_id"],
+        epoch=sig_vec["epoch"],
+        nonce=nonce,
+        ciphertext=expected_ct,
+        sender_sig=expected_sig,
+        sender_ik_sig_pub=ik_pub,
+    )
+    results["p2p_signal_decrypt"] = dec_pt == pt
+
+    # 2. Streaming CFP2 DATA + FINAL chunk transfer + SHA-384
+    xfer = vectors["chunk_transfer"]
+    file_key = bytes.fromhex(xfer["file_key_hex"])
+    expected_sha = str(xfer["expected_sha384_hex"])
+    receiver = P2pFileTransferReceiver(
+        transfer_id=xfer["transfer_id"],
+        file_key=file_key,
+        size_bytes=int(xfer["size_bytes"]),
+        expected_sha384=expected_sha,
+    )
+    reassembled = bytearray()
+    chunks_ok = True
+    for ch in xfer["chunks"]:
+        ch_nonce = bytes.fromhex(ch["nonce_hex"])
+        ch_pt = bytes.fromhex(ch["plaintext_hex"])
+        ch_aad = bytes.fromhex(ch["aad_hex"])
+        ch_frame = bytes.fromhex(ch["frame_hex"])
+        is_final = int(ch["flags"]) == P2P_FLAG_FINAL
+        actual_ch_aad = build_p2p_chunk_aad(
+            xfer["transfer_id"], int(ch["flags"]), int(ch["chunk_index"])
+        )
+        built_frame = encrypt_p2p_chunk(
+            file_key=file_key,
+            transfer_id=xfer["transfer_id"],
+            chunk_index=int(ch["chunk_index"]),
+            plaintext_chunk=ch_pt,
+            is_final=is_final,
+            nonce=ch_nonce,
+        )
+        if actual_ch_aad != ch_aad or built_frame != ch_frame:
+            chunks_ok = False
+            break
+        dec_chunk, got_final = receiver.receive_chunk(ch_frame)
+        if dec_chunk != ch_pt or got_final != is_final:
+            chunks_ok = False
+            break
+        reassembled.extend(dec_chunk)
+
+    results["p2p_chunk_transfer"] = (
+        chunks_ok
+        and receiver.is_done
+        and len(reassembled) == int(xfer["size_bytes"])
+        and hashlib.sha384(reassembled).hexdigest() == expected_sha
+    )
+
+    # 3. Attachment blob encryption/decryption (optional block for compatibility)
+    if "attachment" in vectors:
+        att = vectors["attachment"]
+        att_key = bytes.fromhex(att["file_key_hex"])
+        att_nonce = bytes.fromhex(att["nonce_hex"])
+        att_pt = bytes.fromhex(att["plaintext_hex"])
+        att_aad = bytes.fromhex(att["aad_hex"])
+        att_ct = bytes.fromhex(att["ciphertext_with_tag_hex"])
+        att_enc = encrypt_attachment_blob(
+            plaintext=att_pt,
+            channel_id=att["channel_id"],
+            attachment_id=att["attachment_id"],
+            file_key=att_key,
+            nonce=att_nonce,
+            is_preview=bool(att.get("is_preview", False)),
+        )
+        att_dec = decrypt_attachment_blob(
+            ciphertext=att_ct,
+            channel_id=att["channel_id"],
+            attachment_id=att["attachment_id"],
+            file_key=att_key,
+            nonce=att_nonce,
+            expected_sha384=att["expected_sha384_hex"],
+            is_preview=bool(att.get("is_preview", False)),
+        )
+        results["p2p_attachment_blob"] = (
+            att_enc.aad == att_aad
+            and att_enc.ciphertext == att_ct
+            and att_enc.sha384 == att["expected_sha384_hex"]
+            and att_dec == att_pt
+        )
 
     return results

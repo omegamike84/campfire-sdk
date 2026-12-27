@@ -9,14 +9,18 @@
  */
 
 import { CampfireClient, MissingChannelKeyError } from "./client.ts";
+import { CampfireCryptoError } from "./crypto.ts";
 import {
   validateCommandSpec,
+  validateToyId,
   type BotCommandInvocation,
   type BotInteraction,
   type CommandSpec,
   type DecryptedMessage,
   type Embed,
   type MessageEnvelope,
+  type ToyEvent,
+  type ToyId,
 } from "./models.ts";
 
 export interface BotContext {
@@ -29,6 +33,11 @@ export interface BotContext {
     quote?: boolean,
     options?: { useLatestEpoch?: boolean; epoch?: number },
   ): Promise<Record<string, unknown>>;
+  sendToyEvent(
+    toyEvent: ToyEvent,
+    quote?: boolean,
+    options?: { useLatestEpoch?: boolean; epoch?: number },
+  ): Promise<Record<string, unknown>>;
 }
 
 export type CommandHandler = (ctx: BotContext, inv: BotCommandInvocation) => void | Promise<void>;
@@ -36,6 +45,11 @@ export type MessageHandler = (ctx: BotContext, msg: DecryptedMessage) => void | 
 export type InteractionHandler = (
   ctx: BotContext,
   interaction: BotInteraction,
+) => void | Promise<void>;
+export type ToyEventHandler = (
+  ctx: BotContext,
+  msg: DecryptedMessage,
+  toyEvent: ToyEvent,
 ) => void | Promise<void>;
 
 export function parseSlashText(text: string): { command: string; rawArgs: string } | null {
@@ -109,6 +123,13 @@ function createContext(
         replyToId: quote ? replyToId : null,
       });
     },
+    sendToyEvent(toyEvent, quote = false, options = {}) {
+      const targetEpoch = options.useLatestEpoch ? undefined : (options.epoch ?? epoch);
+      return client.sendToyEvent(channelId, toyEvent, {
+        epoch: targetEpoch,
+        replyToId: quote ? replyToId : null,
+      });
+    },
   };
 }
 
@@ -117,6 +138,7 @@ export class CampfireBot {
   private readonly commands = new Map<string, { spec: CommandSpec; handler: CommandHandler }>();
   private readonly messageHandlers: MessageHandler[] = [];
   private readonly interactionHandlers: Array<{ prefix: string; handler: InteractionHandler }> = [];
+  private readonly toyEventHandlers: Array<{ toyId: ToyId | null; handler: ToyEventHandler }> = [];
   private stopped = false;
   private activeWs: WebSocket | null = null;
 
@@ -147,6 +169,14 @@ export class CampfireBot {
     return this;
   }
 
+  onToyEvent(toyId: ToyId | null | undefined, handler: ToyEventHandler): this {
+    if (toyId != null) {
+      validateToyId(toyId);
+    }
+    this.toyEventHandlers.push({ toyId: toyId ?? null, handler });
+    return this;
+  }
+
   stop(): void {
     this.stopped = true;
     this.activeWs?.close();
@@ -167,6 +197,7 @@ export class CampfireBot {
   }
 
   async handleEvent(event: Record<string, any>): Promise<void> {
+    this.client.handleWsCacheEvent(event);
     const type = event.type;
     const payload = event.payload;
     if (!payload || typeof payload !== "object") return;
@@ -177,7 +208,7 @@ export class CampfireBot {
       try {
         msg = await this.client.decryptMessagePayload(payload);
       } catch (err) {
-        if (err instanceof MissingChannelKeyError) return;
+        if (err instanceof MissingChannelKeyError || err instanceof CampfireCryptoError) return;
         throw err;
       }
       if (msg.signature_valid !== true) {
@@ -219,6 +250,16 @@ export class CampfireBot {
             return;
           }
         }
+      }
+      if (msg.envelope.kind === "toy_event" && msg.envelope.toy) {
+        let matched = false;
+        for (const { toyId, handler } of this.toyEventHandlers) {
+          if (toyId === null || toyId === msg.envelope.toy.toy_id) {
+            matched = true;
+            await handler(ctx, msg, msg.envelope.toy);
+          }
+        }
+        if (matched) return;
       }
       if (msg.envelope.kind === "command" && msg.envelope.command) {
         const entry = this.commands.get(msg.envelope.command.toLowerCase());
@@ -304,8 +345,13 @@ export class CampfireBot {
           await handler(ctx, interaction);
         }
       }
-    } else if (type === "cek_envelope_created" && typeof payload.channel_id === "string") {
-      await this.client.fetchAndUnwrapEnvelopes(payload.channel_id);
+    } else if (
+      (type === "cek_envelope_available" || type === "cek_envelope_created") &&
+      typeof payload.channel_id === "string"
+    ) {
+      const latest = this.client.getLatestChannelCek(payload.channel_id);
+      const sinceEpoch = latest ? latest.epoch + 1 : 1;
+      await this.client.fetchAndUnwrapEnvelopes(payload.channel_id, sinceEpoch);
     }
   }
 
