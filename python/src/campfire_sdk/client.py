@@ -24,11 +24,14 @@ import websockets
 
 from campfire_sdk import crypto
 from campfire_sdk.models import (
+    VALID_POSTURES,
     VALID_PRESENCE_STATES,
     VALID_PUSH_TRANSPORTS,
     VALID_TRACE_KINDS,
     AvatarPreset,
     AvatarResult,
+    BoothKeyEnvelope,
+    BoothState,
     BridgeBadge,
     BridgedAuthor,
     CekEnvelope,
@@ -65,6 +68,7 @@ from campfire_sdk.models import (
     NexusDirectoryResponse,
     NexusEdge,
     NotificationPreferences,
+    PresencePosture,
     PresenceStatus,
     PushSubscription,
     PushTransport,
@@ -3915,3 +3919,184 @@ class CampfireClient:
         if ws is None:
             raise CampfireClientError("No active WebSocket connection")
         await ws.send(json.dumps({"type": "ping"}))
+
+    async def send_ws_posture(self, channel_id: str, posture: PresencePosture) -> None:
+        """Send a ``set_posture`` control frame on the active WebSocket."""
+        if posture not in VALID_POSTURES:
+            raise ValueError(
+                f"Invalid posture {posture!r}; expected one of {sorted(VALID_POSTURES)}"
+            )
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(
+            json.dumps({"type": "set_posture", "channel_id": norm_cid, "posture": posture})
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 11 Wave 1: Spatial Booths & Graduated Presence Postures
+    # ------------------------------------------------------------------
+
+    async def enter_booth(
+        self,
+        channel_id: str,
+        booth_id: str,
+        *,
+        position: Sequence[float] | None = None,
+    ) -> BoothState:
+        """Enter a spatial booth in a channel and return the server booth state."""
+        norm_cid = channel_id.strip().lower()
+        clean_bid = booth_id.strip()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if not clean_bid or "|" in clean_bid:
+            raise ValueError("booth_id must be non-empty and must not contain '|'")
+        payload: dict[str, Any] = {}
+        if position is not None:
+            if len(position) != 3 or not all(
+                not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+                for v in position
+            ):
+                raise ValueError("position must be a 3-element sequence of finite numbers")
+            payload["position"] = [float(v) for v in position]
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/booths/{quote(clean_bid, safe='')}/enter",
+            json_body=payload,
+        )
+        data = resp.json() if resp.content else {}
+        return BoothState.from_dict(data, channel_id=norm_cid)
+
+    async def leave_booth(self, channel_id: str) -> BoothState:
+        """Leave the active spatial booth in a channel."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/booths/leave",
+            json_body={},
+        )
+        data = resp.json() if resp.content else {}
+        return BoothState.from_dict(data, channel_id=norm_cid)
+
+    async def upload_booth_envelopes(
+        self,
+        channel_id: str,
+        booth_id: str,
+        booth_epoch: int,
+        envelopes: Sequence[BoothKeyEnvelope | Mapping[str, Any]],
+        *,
+        sender_device_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload PQ-wrapped booth sub-key envelopes for recipients in a booth epoch."""
+        norm_cid = channel_id.strip().lower()
+        clean_bid = booth_id.strip()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if not clean_bid or "|" in clean_bid:
+            raise ValueError("booth_id must be non-empty and must not contain '|'")
+        _validate_positive_int("booth_epoch", booth_epoch)
+        resolved_sender = (sender_device_id or self.device_id or "").strip().lower()
+        if not resolved_sender:
+            raise CampfireClientError("sender_device_id is required to upload booth envelopes")
+        serialized: list[dict[str, str]] = []
+        for env in envelopes:
+            if isinstance(env, BoothKeyEnvelope):
+                serialized.append(env.to_wire_dict())
+            else:
+                serialized.append(
+                    {
+                        "recipient_device_id": str(env["recipient_device_id"]),
+                        "kem_ciphertext": str(env["kem_ciphertext"]),
+                        "wrapped_booth_key": str(env["wrapped_booth_key"]),
+                        "sender_sig": str(env["sender_sig"]),
+                    }
+                )
+        path = (
+            f"/api/v1/channels/{quote(norm_cid, safe='')}"
+            f"/booths/{quote(clean_bid, safe='')}/envelopes"
+        )
+        resp = await self._request(
+            "POST",
+            path,
+            json_body={
+                "booth_epoch": booth_epoch,
+                "sender_device_id": resolved_sender,
+                "envelopes": serialized,
+            },
+            retry_on_429=True,
+        )
+        return dict(resp.json()) if resp.content else {}
+
+    async def get_booth_envelopes(
+        self,
+        channel_id: str,
+        booth_id: str,
+        *,
+        epoch: int,
+        device_id: str | None = None,
+    ) -> list[BoothKeyEnvelope]:
+        """Fetch PQ-wrapped booth sub-key envelopes addressed to a device for a booth epoch."""
+        norm_cid = channel_id.strip().lower()
+        clean_bid = booth_id.strip()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if not clean_bid or "|" in clean_bid:
+            raise ValueError("booth_id must be non-empty and must not contain '|'")
+        _validate_positive_int("epoch", epoch)
+        resolved_device = (device_id or self.device_id or "").strip().lower()
+        if not resolved_device:
+            raise CampfireClientError("device_id is required to fetch booth envelopes")
+        path = (
+            f"/api/v1/channels/{quote(norm_cid, safe='')}"
+            f"/booths/{quote(clean_bid, safe='')}/envelopes"
+        )
+        resp = await self._request(
+            "GET",
+            path,
+            params={"epoch": epoch, "device_id": resolved_device},
+        )
+        payload = resp.json() if resp.content else []
+        rows = payload.get("envelopes", []) if isinstance(payload, Mapping) else payload
+        if not isinstance(rows, list):
+            raise CampfireClientError("Unexpected booth envelopes response format")
+        return [
+            BoothKeyEnvelope.from_dict(
+                row,
+                channel_id=norm_cid,
+                booth_id=clean_bid,
+                booth_epoch=epoch,
+            )
+            for row in rows
+            if isinstance(row, Mapping)
+        ]
+
+    async def set_room_posture(
+        self,
+        channel_id: str,
+        posture: PresencePosture,
+    ) -> dict[str, Any]:
+        """Set the user's graduated presence posture in a channel."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if posture not in VALID_POSTURES:
+            raise ValueError(
+                f"Invalid posture {posture!r}; expected one of {sorted(VALID_POSTURES)}"
+            )
+        resp = await self._request(
+            "PUT",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/posture",
+            json_body={"posture": posture},
+        )
+        return (
+            dict(resp.json())
+            if resp.content
+            else {"channel_id": norm_cid, "posture": posture}
+        )

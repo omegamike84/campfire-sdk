@@ -97,6 +97,9 @@ export const EMOJI_BLOB_AAD_PREFIX = Buffer.from("campfire-emoji-blob-aad-v1|", 
 export const EMOJI_FEK_AAD_PREFIX = Buffer.from("campfire-emoji-fek-aad-v1|", "utf8");
 export const EMOJI_SIG_DOMAIN = Buffer.from("campfire-emoji-sig-v1|", "utf8");
 export const MEK_INFO_PREFIX = Buffer.from("campfire-livekit-e2ee-v1|", "utf8");
+export const BOOTH_KEY_AAD_PREFIX = Buffer.from("campfire-booth-key-v1|", "utf8");
+export const BOOTH_KEY_SIG_DOMAIN = Buffer.from("campfire-booth-key-sig-v1|", "utf8");
+export const BOOTH_MEK_INFO_PREFIX = Buffer.from("campfire-booth-mek-v1|", "utf8");
 export const AUTH_SECRET_INFO = Buffer.from("campfire-auth-v1", "utf8");
 export const VAULT_KEY_INFO = Buffer.from("campfire-vault-v1", "utf8");
 export const VAULT_AAD_PASSWORD = Buffer.from("campfire-vault-wrap-v1|password", "utf8");
@@ -241,6 +244,13 @@ export interface WrappedCekEnvelope {
   kemCiphertext: Buffer;
   wrappedCek: Buffer;
   senderSig: Buffer;
+  aad: Buffer;
+}
+
+export interface WrappedBoothKeyEnvelope {
+  kemCiphertext: Buffer; // 1120 B
+  wrappedBoothKey: Buffer; // 12 B nonce || 32 B booth_secret || 16 B tag (60 B)
+  senderSig: Buffer; // 3373 B
   aad: Buffer;
 }
 
@@ -1024,6 +1034,151 @@ export function deriveMek(cek: Uint8Array, channelId: string, epoch: number): Bu
     Buffer.concat([MEK_INFO_PREFIX, ch, PIPE_BYTE, Buffer.from(String(epoch), "ascii")]),
     AES256GCM_KEY_LEN,
   );
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Phase 11 Wave 1: Spatial Booth Sub-Key Exchange & MEK_booth Derivation
+// ---------------------------------------------------------------------------
+
+function normBoothUuid(value: string | Uint8Array, fieldName: string): string {
+  const raw = toUtf8NoPipe(value, fieldName);
+  const norm = raw.toString("utf8").trim().toLowerCase();
+  if (!norm) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return norm;
+}
+
+function normBoothId(value: string | Uint8Array, fieldName = "booth_id"): string {
+  const raw = toUtf8NoPipe(value, fieldName);
+  const norm = raw.toString("utf8").trim();
+  if (!norm) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return norm;
+}
+
+export function buildBoothKeyAad(
+  channelId: string | Uint8Array,
+  boothId: string | Uint8Array,
+  boothEpoch: number,
+  senderDeviceId: string | Uint8Array,
+  recipientDeviceId: string | Uint8Array,
+): Buffer {
+  if (!Number.isInteger(boothEpoch) || boothEpoch < 1) {
+    throw new Error(`booth_epoch must be an integer >= 1, got ${String(boothEpoch)}`);
+  }
+  const cid = normBoothUuid(channelId, "channel_id");
+  const bid = normBoothId(boothId, "booth_id");
+  const senderDev = normBoothUuid(senderDeviceId, "sender_device_id");
+  const recipDev = normBoothUuid(recipientDeviceId, "recipient_device_id");
+  return Buffer.concat([
+    BOOTH_KEY_AAD_PREFIX,
+    Buffer.from(`${cid}|${bid}|${boothEpoch}|${senderDev}|${recipDev}`, "utf8"),
+  ]);
+}
+
+export function deriveBoothMek(
+  boothSecret: Uint8Array,
+  channelId: string | Uint8Array,
+  boothId: string | Uint8Array,
+  boothEpoch: number,
+): Buffer {
+  if (boothSecret.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`booth_secret must be ${AES256GCM_KEY_LEN} B, got ${boothSecret.length}`);
+  }
+  if (!Number.isInteger(boothEpoch) || boothEpoch < 1) {
+    throw new Error(`booth_epoch must be an integer >= 1, got ${String(boothEpoch)}`);
+  }
+  const cid = normBoothUuid(channelId, "channel_id");
+  const bid = normBoothId(boothId, "booth_id");
+  const info = Buffer.concat([
+    BOOTH_MEK_INFO_PREFIX,
+    Buffer.from(`${cid}|${bid}|${boothEpoch}`, "utf8"),
+  ]);
+  return hkdfSha384(boothSecret, Buffer.alloc(0), info, AES256GCM_KEY_LEN);
+}
+
+export function wrapBoothKey(params: {
+  boothSecret: Uint8Array;
+  channelId: string | Uint8Array;
+  boothId: string | Uint8Array;
+  boothEpoch: number;
+  senderDeviceId: string | Uint8Array;
+  recipientDeviceId: string | Uint8Array;
+  recipientDkKemPub: Uint8Array;
+  senderIkSigPriv: Uint8Array;
+  wrapNonce?: Uint8Array;
+}): WrappedBoothKeyEnvelope {
+  if (params.boothSecret.length !== AES256GCM_KEY_LEN) {
+    throw new Error(
+      `booth_secret must be ${AES256GCM_KEY_LEN} B, got ${params.boothSecret.length}`,
+    );
+  }
+  const aad = buildBoothKeyAad(
+    params.channelId,
+    params.boothId,
+    params.boothEpoch,
+    params.senderDeviceId,
+    params.recipientDeviceId,
+  );
+  const { kemCiphertext, sharedSecret } = kemEncapsulate(params.recipientDkKemPub);
+  const nonce = params.wrapNonce
+    ? Buffer.from(params.wrapNonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  const wrappedBoothKey = Buffer.concat([
+    nonce,
+    aeadEncrypt(sharedSecret, nonce, params.boothSecret, aad),
+  ]);
+  const sigPayload = Buffer.concat([aad, PIPE_BYTE, kemCiphertext, wrappedBoothKey]);
+  const senderSig = sigSign(params.senderIkSigPriv, sigPayload, BOOTH_KEY_SIG_DOMAIN);
+  return { kemCiphertext, wrappedBoothKey, senderSig, aad };
+}
+
+export function unwrapBoothKey(params: {
+  channelId: string | Uint8Array;
+  boothId: string | Uint8Array;
+  boothEpoch: number;
+  senderDeviceId: string | Uint8Array;
+  recipientDeviceId: string | Uint8Array;
+  recipientDkKemPriv: Uint8Array;
+  senderIkSigPub: Uint8Array;
+  kemCiphertext: Uint8Array;
+  wrappedBoothKey: Uint8Array;
+  senderSig: Uint8Array;
+  recipientDkKemPub?: Uint8Array;
+}): Buffer {
+  if (params.wrappedBoothKey.length < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+    throw new DecryptionError("wrapped_booth_key shorter than nonce + GCM tag");
+  }
+  const aad = buildBoothKeyAad(
+    params.channelId,
+    params.boothId,
+    params.boothEpoch,
+    params.senderDeviceId,
+    params.recipientDeviceId,
+  );
+  const sigPayload = Buffer.concat([
+    aad,
+    PIPE_BYTE,
+    params.kemCiphertext,
+    params.wrappedBoothKey,
+  ]);
+  if (!sigVerify(params.senderIkSigPub, sigPayload, params.senderSig, BOOTH_KEY_SIG_DOMAIN)) {
+    throw new DecryptionError("Booth key envelope hybrid signature verification failed");
+  }
+  const ss = kemDecapsulate(
+    params.recipientDkKemPriv,
+    params.kemCiphertext,
+    params.recipientDkKemPub,
+  );
+  const nonce = params.wrappedBoothKey.subarray(0, AES256GCM_NONCE_LEN);
+  const ct = params.wrappedBoothKey.subarray(AES256GCM_NONCE_LEN);
+  const boothSecret = aeadDecrypt(ss, nonce, ct, aad);
+  if (boothSecret.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`Unexpected unwrapped booth_secret length: ${boothSecret.length}`);
+  }
+  return boothSecret;
 }
 
 // ---------------------------------------------------------------------------

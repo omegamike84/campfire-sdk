@@ -1831,3 +1831,79 @@ export function parseChannelTracesResponse(
       : [],
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 11 Wave 1: Spatial Booth Sub-Key Exchange & Presence Postures
+// ---------------------------------------------------------------------------
+
+export type PresencePosture = "open" | "listening" | "heads_down";
+export const VALID_POSTURES: ReadonlySet<string> = new Set([
+  "open",
+  "listening",
+  "heads_down",
+]);
+
+export interface BoothState {
+  channel_id: string;
+  booth_id: string | null;
+  booth_epoch: number;
+  members: string[];
+}
+
+export interface BoothKeyEnvelope {
+  recipient_device_id: string;
+  kem_ciphertext: string;
+  wrapped_booth_key: string;
+  sender_sig: string;
+  channel_id?: string;
+  booth_id?: string;
+  booth_epoch?: number;
+  sender_user_id?: string;
+  sender_device_id?: string;
+  sender_ik_sig_pub?: string | null;
+  sender_dk_kem_pub?: string | null;
+  sender_device_self_sig?: string | null;
+}
+
+export function parseBoothState(raw: Record<string, any>, fallbackChannelId = ""): BoothState {
+  const rawBid = "booth_id" in raw ? raw.booth_id : raw.active_booth_id;
+  const rawEpoch = "booth_epoch" in raw ? raw.booth_epoch : raw.epoch;
+  const rawMembers = raw.members ?? raw.member_ids ?? raw.user_ids ?? [];
+  return {
+    channel_id: String(raw.channel_id ?? fallbackChannelId),
+    booth_id: rawBid !== null && rawBid !== undefined ? String(rawBid) : null,
+    booth_epoch: rawEpoch !== null && rawEpoch !== undefined ? Number(rawEpoch) : 0,
+    members: Array.isArray(rawMembers) ? rawMembers.map((m) => String(m)) : [],
+  };
+}
+
+export function parseBoothKeyEnvelope(
+  raw: Record<string, any>,
+  defaults: { channelId?: string; boothId?: string; boothEpoch?: number } = {},
+): BoothKeyEnvelope {
+  const rawEpoch = "booth_epoch" in raw ? raw.booth_epoch : raw.epoch;
+  return {
+    recipient_device_id: String(raw.recipient_device_id),
+    kem_ciphertext: String(raw.kem_ciphertext),
+    wrapped_booth_key: String(raw.wrapped_booth_key),
+    sender_sig: String(raw.sender_sig),
+    channel_id: String(raw.channel_id ?? defaults.channelId ?? ""),
+    booth_id: String(raw.booth_id ?? defaults.boothId ?? ""),
+    booth_epoch:
+      rawEpoch !== null && rawEpoch !== undefined ? Number(rawEpoch) : (defaults.boothEpoch ?? 0),
+    sender_user_id: String(raw.sender_user_id ?? ""),
+    sender_device_id: String(raw.sender_device_id ?? ""),
+    sender_ik_sig_pub:
+      raw.sender_ik_sig_pub !== null && raw.sender_ik_sig_pub !== undefined
+        ? String(raw.sender_ik_sig_pub)
+        : null,
+    sender_dk_kem_pub:
+      raw.sender_dk_kem_pub !== null && raw.sender_dk_kem_pub !== undefined
+        ? String(raw.sender_dk_kem_pub)
+        : null,
+    sender_device_self_sig:
+      raw.sender_device_self_sig !== null && raw.sender_device_self_sig !== undefined
+        ? String(raw.sender_device_self_sig)
+        : null,
+  };
+}

@@ -2088,3 +2088,89 @@ class ChannelTracesResponse:
                 if isinstance(t, Mapping)
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 11 Wave 1: Spatial Booth Sub-Key Exchange & Presence Postures
+# ---------------------------------------------------------------------------
+
+PresencePosture = Literal["open", "listening", "heads_down"]
+VALID_POSTURES: frozenset[str] = frozenset({"open", "listening", "heads_down"})
+
+
+@dataclass(frozen=True, slots=True)
+class BoothState:
+    """Server-authoritative spatial booth membership and epoch snapshot."""
+
+    channel_id: str
+    booth_id: str | None = None
+    booth_epoch: int = 0
+    members: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, channel_id: str = "") -> BoothState:
+        raw_bid = data.get("booth_id") if "booth_id" in data else data.get("active_booth_id")
+        raw_epoch = data.get("booth_epoch") if "booth_epoch" in data else data.get("epoch")
+        raw_members = data.get("members")
+        if raw_members is None:
+            raw_members = data.get("member_ids") or data.get("user_ids") or ()
+        return cls(
+            channel_id=str(data.get("channel_id") or channel_id),
+            booth_id=str(raw_bid) if raw_bid is not None else None,
+            booth_epoch=int(raw_epoch) if raw_epoch is not None else 0,
+            members=tuple(str(m) for m in raw_members),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BoothKeyEnvelope:
+    """Wire-format PQ-wrapped spatial booth sub-key envelope (base64 fields)."""
+
+    recipient_device_id: str
+    kem_ciphertext: str
+    wrapped_booth_key: str
+    sender_sig: str
+    channel_id: str = ""
+    booth_id: str = ""
+    booth_epoch: int = 0
+    sender_user_id: str = ""
+    sender_device_id: str = ""
+    sender_ik_sig_pub: str | None = None
+    sender_dk_kem_pub: str | None = None
+    sender_device_self_sig: str | None = None
+
+    def to_wire_dict(self) -> dict[str, str]:
+        return {
+            "recipient_device_id": self.recipient_device_id,
+            "kem_ciphertext": self.kem_ciphertext,
+            "wrapped_booth_key": self.wrapped_booth_key,
+            "sender_sig": self.sender_sig,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        channel_id: str = "",
+        booth_id: str = "",
+        booth_epoch: int = 0,
+    ) -> BoothKeyEnvelope:
+        raw_epoch = data.get("booth_epoch") if "booth_epoch" in data else data.get("epoch")
+        raw_ik = data.get("sender_ik_sig_pub")
+        raw_dk = data.get("sender_dk_kem_pub")
+        raw_self_sig = data.get("sender_device_self_sig")
+        return cls(
+            recipient_device_id=str(data["recipient_device_id"]),
+            kem_ciphertext=str(data["kem_ciphertext"]),
+            wrapped_booth_key=str(data["wrapped_booth_key"]),
+            sender_sig=str(data["sender_sig"]),
+            channel_id=str(data.get("channel_id") or channel_id),
+            booth_id=str(data.get("booth_id") or booth_id),
+            booth_epoch=int(raw_epoch) if raw_epoch is not None else booth_epoch,
+            sender_user_id=str(data.get("sender_user_id") or ""),
+            sender_device_id=str(data.get("sender_device_id") or ""),
+            sender_ik_sig_pub=str(raw_ik) if raw_ik is not None else None,
+            sender_dk_kem_pub=str(raw_dk) if raw_dk is not None else None,
+            sender_device_self_sig=str(raw_self_sig) if raw_self_sig is not None else None,
+        )

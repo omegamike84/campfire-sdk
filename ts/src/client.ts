@@ -20,6 +20,8 @@ import {
   buildTextEnvelope,
   buildToyEventEnvelope,
   encodeEnvelope,
+  parseBoothKeyEnvelope,
+  parseBoothState,
   parseChannelTracesResponse,
   parseHearthSpark,
   parseHearthStatus,
@@ -31,12 +33,15 @@ import {
   resolveArchivedOrigin,
   resolveBridgedAuthor,
   validateBridgedAuthor,
+  VALID_POSTURES,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
   VALID_TRACE_KINDS,
   type ArchivedOrigin,
   type ArchiveSource,
   type AvatarResult,
+  type BoothKeyEnvelope,
+  type BoothState,
   type BridgeBadge,
   type BridgedAuthor,
   type Channel,
@@ -76,6 +81,7 @@ import {
   type NexusDirectoryResponse,
   type NexusEdge,
   type NotificationPreferences,
+  type PresencePosture,
   type PresenceStatus,
   type PushSubscription,
   type PushTransport,
@@ -3972,5 +3978,169 @@ export class CampfireClient {
   /** Send a `ping` control frame on an open WebSocket. */
   sendWsPing(ws?: WebSocket): void {
     this.requireOpenWs(ws).send(JSON.stringify({ type: "ping" }));
+  }
+
+  /** Send a `set_posture` control frame on an open WebSocket. */
+  sendWsPosture(channelId: string, posture: PresencePosture, ws?: WebSocket): void {
+    if (!VALID_POSTURES.has(posture)) {
+      throw new Error(
+        `Invalid posture '${String(posture)}'; expected one of ${[...VALID_POSTURES].sort().join(", ")}`,
+      );
+    }
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) {
+      throw new Error("channelId must be non-empty");
+    }
+    this.requireOpenWs(ws).send(
+      JSON.stringify({ type: "set_posture", channel_id: normCid, posture }),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 11 Wave 1: Spatial Booths & Graduated Presence Postures
+  // ------------------------------------------------------------------
+
+  async enterBooth(
+    channelId: string,
+    boothId: string,
+    options: { position?: readonly [number, number, number] } = {},
+  ): Promise<BoothState> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanBid = boothId.trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanBid || cleanBid.includes("|")) {
+      throw new Error("boothId must be non-empty and must not contain '|'");
+    }
+    const body: Record<string, unknown> = {};
+    if (options.position !== undefined) {
+      if (
+        !Array.isArray(options.position) ||
+        options.position.length !== 3 ||
+        !options.position.every((v) => typeof v === "number" && Number.isFinite(v))
+      ) {
+        throw new Error("position must be a 3-element tuple of finite numbers");
+      }
+      body.position = [...options.position];
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/booths/${encodeURIComponent(cleanBid)}/enter`,
+      { body },
+    );
+    return parseBoothState(raw ?? {}, normCid);
+  }
+
+  async leaveBooth(channelId: string): Promise<BoothState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/booths/leave`,
+      { body: {} },
+    );
+    return parseBoothState(raw ?? {}, normCid);
+  }
+
+  async uploadBoothEnvelopes(
+    channelId: string,
+    boothId: string,
+    boothEpoch: number,
+    envelopes: ReadonlyArray<
+      Pick<
+        BoothKeyEnvelope,
+        "recipient_device_id" | "kem_ciphertext" | "wrapped_booth_key" | "sender_sig"
+      >
+    >,
+    options: { senderDeviceId?: string } = {},
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanBid = boothId.trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanBid || cleanBid.includes("|")) {
+      throw new Error("boothId must be non-empty and must not contain '|'");
+    }
+    validatePositiveInt("boothEpoch", boothEpoch);
+    const senderDeviceId = (options.senderDeviceId ?? this.deviceId ?? "").trim().toLowerCase();
+    if (!senderDeviceId) {
+      throw new CampfireClientError("senderDeviceId is required to upload booth envelopes");
+    }
+    const serialized = envelopes.map((env) => ({
+      recipient_device_id: env.recipient_device_id,
+      kem_ciphertext: env.kem_ciphertext,
+      wrapped_booth_key: env.wrapped_booth_key,
+      sender_sig: env.sender_sig,
+    }));
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/booths/${encodeURIComponent(cleanBid)}/envelopes`,
+      {
+        body: {
+          booth_epoch: boothEpoch,
+          sender_device_id: senderDeviceId,
+          envelopes: serialized,
+        },
+        retryOn429: true,
+      },
+    );
+    return raw ?? {};
+  }
+
+  async getBoothEnvelopes(
+    channelId: string,
+    boothId: string,
+    options: { epoch: number; deviceId?: string },
+  ): Promise<BoothKeyEnvelope[]> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanBid = boothId.trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanBid || cleanBid.includes("|")) {
+      throw new Error("boothId must be non-empty and must not contain '|'");
+    }
+    validatePositiveInt("epoch", options.epoch);
+    const deviceId = (options.deviceId ?? this.deviceId ?? "").trim().toLowerCase();
+    if (!deviceId) {
+      throw new CampfireClientError("deviceId is required to fetch booth envelopes");
+    }
+    const qs = new URLSearchParams({ epoch: String(options.epoch), device_id: deviceId });
+    const raw = await this.request<unknown>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/booths/${encodeURIComponent(cleanBid)}/envelopes?${qs.toString()}`,
+    );
+    const rows = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).envelopes)
+        ? ((raw as Record<string, unknown>).envelopes as unknown[])
+        : null;
+    if (!rows) {
+      throw new CampfireClientError("Unexpected booth envelopes response format");
+    }
+    return rows
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((row) =>
+        parseBoothKeyEnvelope(row, {
+          channelId: normCid,
+          boothId: cleanBid,
+          boothEpoch: options.epoch,
+        }),
+      );
+  }
+
+  async setRoomPosture(
+    channelId: string,
+    posture: PresencePosture,
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!VALID_POSTURES.has(posture)) {
+      throw new Error(
+        `Invalid posture '${String(posture)}'; expected one of ${[...VALID_POSTURES].sort().join(", ")}`,
+      );
+    }
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/posture`,
+      { body: { posture } },
+    );
+    return raw ?? { channel_id: normCid, posture };
   }
 }

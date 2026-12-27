@@ -126,6 +126,9 @@ EMOJI_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-emoji-blob-aad-v1|"
 EMOJI_FEK_AAD_PREFIX: Final[bytes] = b"campfire-emoji-fek-aad-v1|"
 EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
+BOOTH_KEY_AAD_PREFIX: Final[bytes] = b"campfire-booth-key-v1|"
+BOOTH_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-booth-key-sig-v1|"
+BOOTH_MEK_INFO_PREFIX: Final[bytes] = b"campfire-booth-mek-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
 VAULT_AAD_PASSWORD: Final[bytes] = b"campfire-vault-wrap-v1|password"
@@ -259,6 +262,16 @@ class WrappedCekEnvelope:
 
     kem_ciphertext: bytes  # 1120 B
     wrapped_cek: bytes  # 12 B nonce || 32 B cek || 16 B tag (60 B)
+    sender_sig: bytes  # 3373 B
+    aad: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class WrappedBoothKeyEnvelope:
+    """PQ-wrapped and hybrid-signed 32-byte booth sub-key secret envelope."""
+
+    kem_ciphertext: bytes  # 1120 B
+    wrapped_booth_key: bytes  # 12 B nonce || 32 B booth_secret || 16 B tag (60 B)
     sender_sig: bytes  # 3373 B
     aad: bytes
 
@@ -1648,6 +1661,200 @@ def derive_mek(cek: bytes, channel_id: str | bytes, epoch: int) -> bytes:
         salt=b"",
         info=MEK_INFO_PREFIX + ch + b"|" + str(epoch).encode("ascii"),
         length=AES256GCM_KEY_LEN,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4b. Phase 11 Wave 1: Spatial Booth Sub-Key Exchange & MEK_booth Derivation
+# ---------------------------------------------------------------------------
+
+
+def _norm_booth_uuid(value: str | bytes, field_name: str) -> str:
+    raw = _to_utf8_no_pipe(value, field_name)
+    norm = raw.decode("utf-8").strip().lower()
+    if not norm:
+        raise ValueError(f"{field_name} must be non-empty")
+    return norm
+
+
+def _norm_booth_id(value: str | bytes, field_name: str = "booth_id") -> str:
+    raw = _to_utf8_no_pipe(value, field_name)
+    norm = raw.decode("utf-8").strip()
+    if not norm:
+        raise ValueError(f"{field_name} must be non-empty")
+    return norm
+
+
+def build_booth_key_aad(
+    channel_id: str | bytes,
+    booth_id: str | bytes,
+    booth_epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+) -> bytes:
+    """Build canonical AAD for a wrapped spatial booth sub-key envelope.
+
+    Format:
+    ``campfire-booth-key-v1|<channel_id>|<booth_id>|<booth_epoch>|<sender_device_id>|<recipient_device_id>``
+    with lowercase UUIDs, exact-case trimmed ``booth_id``, no ``|``, and ``booth_epoch >= 1``.
+    """
+    if isinstance(booth_epoch, bool) or not isinstance(booth_epoch, int) or booth_epoch < 1:
+        raise ValueError(f"booth_epoch must be an integer >= 1, got {booth_epoch!r}")
+    cid = _norm_booth_uuid(channel_id, "channel_id")
+    bid = _norm_booth_id(booth_id, "booth_id")
+    sender_dev = _norm_booth_uuid(sender_device_id, "sender_device_id")
+    recip_dev = _norm_booth_uuid(recipient_device_id, "recipient_device_id")
+    return BOOTH_KEY_AAD_PREFIX + f"{cid}|{bid}|{booth_epoch}|{sender_dev}|{recip_dev}".encode()
+
+
+def derive_booth_mek(
+    booth_secret: bytes,
+    channel_id: str | bytes,
+    booth_id: str | bytes,
+    booth_epoch: int,
+) -> bytes:
+    """Derive a 32-byte LiveKit SFrame Media Epoch Key scoped to a spatial booth."""
+    if len(booth_secret) != AES256GCM_KEY_LEN:
+        raise ValueError(
+            f"booth_secret must be {AES256GCM_KEY_LEN} bytes, got {len(booth_secret)}"
+        )
+    if isinstance(booth_epoch, bool) or not isinstance(booth_epoch, int) or booth_epoch < 1:
+        raise ValueError(f"booth_epoch must be an integer >= 1, got {booth_epoch!r}")
+    cid = _norm_booth_uuid(channel_id, "channel_id")
+    bid = _norm_booth_id(booth_id, "booth_id")
+    info = BOOTH_MEK_INFO_PREFIX + f"{cid}|{bid}|{booth_epoch}".encode()
+    return hkdf_sha384(
+        ikm=booth_secret,
+        salt=b"",
+        info=info,
+        length=AES256GCM_KEY_LEN,
+    )
+
+
+def wrap_booth_key(
+    *,
+    booth_secret: bytes,
+    channel_id: str | bytes,
+    booth_id: str | bytes,
+    booth_epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+    recipient_dk_kem_pub: bytes,
+    sender_ik_sig_priv: bytes,
+    wrap_nonce: bytes | None = None,
+) -> WrappedBoothKeyEnvelope:
+    """PQ-wrap and hybrid-sign a 32-byte CSPRNG ``booth_secret`` for a booth member device."""
+    if len(booth_secret) != AES256GCM_KEY_LEN:
+        raise ValueError(
+            f"booth_secret must be {AES256GCM_KEY_LEN} bytes, got {len(booth_secret)}"
+        )
+    aad = build_booth_key_aad(
+        channel_id, booth_id, booth_epoch, sender_device_id, recipient_device_id
+    )
+    kem_ct, ss = kem_encapsulate(recipient_dk_kem_pub)
+    nonce = os.urandom(AES256GCM_NONCE_LEN) if wrap_nonce is None else wrap_nonce
+    wrapped_booth_key = nonce + aead_encrypt(ss, nonce, booth_secret, aad)
+    sig_payload = aad + b"|" + kem_ct + wrapped_booth_key
+    sender_sig = sig_sign(sender_ik_sig_priv, sig_payload, domain_prefix=BOOTH_KEY_SIG_DOMAIN)
+    return WrappedBoothKeyEnvelope(
+        kem_ciphertext=kem_ct,
+        wrapped_booth_key=wrapped_booth_key,
+        sender_sig=sender_sig,
+        aad=aad,
+    )
+
+
+def unwrap_booth_key(
+    *,
+    channel_id: str | bytes,
+    booth_id: str | bytes,
+    booth_epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+    recipient_dk_kem_priv: bytes,
+    sender_ik_sig_pub: bytes,
+    kem_ciphertext: bytes,
+    wrapped_booth_key: bytes,
+    sender_sig: bytes,
+    recipient_dk_kem_pub: bytes | None = None,
+) -> bytes:
+    """Verify hybrid PQ signature BEFORE decapsulating and decrypting a booth secret."""
+    if len(wrapped_booth_key) < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN:
+        raise DecryptionError("wrapped_booth_key shorter than nonce + GCM tag")
+    aad = build_booth_key_aad(
+        channel_id, booth_id, booth_epoch, sender_device_id, recipient_device_id
+    )
+    sig_payload = aad + b"|" + kem_ciphertext + wrapped_booth_key
+    if not sig_verify(
+        sender_ik_sig_pub, sig_payload, sender_sig, domain_prefix=BOOTH_KEY_SIG_DOMAIN
+    ):
+        raise DecryptionError("Booth key envelope hybrid signature verification failed")
+    ss = kem_decapsulate(recipient_dk_kem_priv, kem_ciphertext, recipient_dk_kem_pub)
+    nonce = wrapped_booth_key[:AES256GCM_NONCE_LEN]
+    ct = wrapped_booth_key[AES256GCM_NONCE_LEN:]
+    booth_secret = aead_decrypt(ss, nonce, ct, aad)
+    if len(booth_secret) != AES256GCM_KEY_LEN:
+        raise DecryptionError(
+            f"Unwrapped booth_secret has unexpected length: {len(booth_secret)}"
+        )
+    return booth_secret
+
+
+async def wrap_booth_key_async(
+    *,
+    booth_secret: bytes,
+    channel_id: str | bytes,
+    booth_id: str | bytes,
+    booth_epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+    recipient_dk_kem_pub: bytes,
+    sender_ik_sig_priv: bytes,
+    wrap_nonce: bytes | None = None,
+) -> WrappedBoothKeyEnvelope:
+    """Async thread-offloaded wrapper for :func:`wrap_booth_key`."""
+    return await asyncio.to_thread(
+        wrap_booth_key,
+        booth_secret=booth_secret,
+        channel_id=channel_id,
+        booth_id=booth_id,
+        booth_epoch=booth_epoch,
+        sender_device_id=sender_device_id,
+        recipient_device_id=recipient_device_id,
+        recipient_dk_kem_pub=recipient_dk_kem_pub,
+        sender_ik_sig_priv=sender_ik_sig_priv,
+        wrap_nonce=wrap_nonce,
+    )
+
+
+async def unwrap_booth_key_async(
+    *,
+    channel_id: str | bytes,
+    booth_id: str | bytes,
+    booth_epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+    recipient_dk_kem_priv: bytes,
+    sender_ik_sig_pub: bytes,
+    kem_ciphertext: bytes,
+    wrapped_booth_key: bytes,
+    sender_sig: bytes,
+    recipient_dk_kem_pub: bytes | None = None,
+) -> bytes:
+    """Async thread-offloaded wrapper for :func:`unwrap_booth_key`."""
+    return await asyncio.to_thread(
+        unwrap_booth_key,
+        channel_id=channel_id,
+        booth_id=booth_id,
+        booth_epoch=booth_epoch,
+        sender_device_id=sender_device_id,
+        recipient_device_id=recipient_device_id,
+        recipient_dk_kem_priv=recipient_dk_kem_priv,
+        sender_ik_sig_pub=sender_ik_sig_pub,
+        kem_ciphertext=kem_ciphertext,
+        wrapped_booth_key=wrapped_booth_key,
+        sender_sig=sender_sig,
+        recipient_dk_kem_pub=recipient_dk_kem_pub,
     )
 
 
