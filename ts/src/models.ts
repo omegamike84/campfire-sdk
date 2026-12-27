@@ -569,6 +569,33 @@ export interface ReadState {
   updated_at: string;
 }
 
+export interface UserDirectoryEntry {
+  id: string;
+  username: string;
+  home_domain: string;
+  handle: string;
+  display_name: string;
+  role: string;
+  is_bot: boolean;
+  is_remote: boolean;
+  has_avatar: boolean;
+  avatar_sha256: string | null;
+  presence: string | null;
+}
+
+export interface UserDirectoryPage {
+  items: UserDirectoryEntry[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+export interface AvatarResult {
+  notModified: boolean;
+  data: Uint8Array | null;
+  mimeType: string | null;
+  etag: string | null;
+}
+
 export interface FriendEntry {
   id: string;
   peer_user_id: string | null;

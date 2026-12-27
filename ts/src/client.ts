@@ -21,6 +21,7 @@ import {
   encodeEnvelope,
   parseMessageEnvelope,
   VALID_PRESENCE_STATES,
+  type AvatarResult,
   type Channel,
   type CommandSpec,
   type DecryptedMessage,
@@ -51,6 +52,8 @@ import {
   type ServerCard,
   type ServerInfo,
   type ToyEvent,
+  type UserDirectoryEntry,
+  type UserDirectoryPage,
   type VerifiedServerCard,
   type WellKnownServerInfo,
 } from "./models.ts";
@@ -2229,6 +2232,73 @@ export class CampfireClient {
     }
     if (typeof data.device_id === "string") this.deviceId = data.device_id;
     return data;
+  }
+
+  async listUsers(options: { paginated?: false }): Promise<UserDirectoryEntry[]>;
+  async listUsers(options: {
+    paginated: true;
+    limit?: number;
+    afterId?: string | null;
+  }): Promise<UserDirectoryPage>;
+  async listUsers(
+    options: { paginated?: boolean; limit?: number; afterId?: string | null } = {},
+  ): Promise<UserDirectoryEntry[] | UserDirectoryPage> {
+    if (options.paginated) {
+      const q = new URLSearchParams({
+        paginated: "true",
+        limit: String(Math.max(1, Math.min(200, options.limit ?? 200))),
+      });
+      if (options.afterId) q.set("after_id", options.afterId);
+      const page = await this.request<UserDirectoryPage>("GET", `/api/v1/users?${q.toString()}`);
+      return {
+        items: Array.isArray(page.items) ? page.items : [],
+        has_more: Boolean(page.has_more),
+        next_cursor: page.next_cursor ?? null,
+      };
+    }
+    return this.request<UserDirectoryEntry[]>("GET", "/api/v1/users");
+  }
+
+  async getUserAvatar(
+    userId: string,
+    options: { ifNoneMatch?: string | null; maxBytes?: number } = {},
+  ): Promise<AvatarResult> {
+    const headers: Record<string, string> = {};
+    if (this.accessToken) headers.authorization = `Bearer ${this.accessToken}`;
+    if (options.ifNoneMatch) headers["If-None-Match"] = options.ifNoneMatch;
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/users/${encodeURIComponent(userId)}/avatar`,
+      { method: "GET", headers },
+    );
+    const etag = resp.headers.get("etag");
+    if (resp.status === 304) {
+      return { notModified: true, data: null, mimeType: null, etag };
+    }
+    if (!resp.ok) {
+      if (resp.body) await resp.body.cancel().catch(() => {});
+      const err = new CampfireClientError(
+        `HTTP ${resp.status} for GET /api/v1/users/${userId}/avatar`,
+      ) as CampfireClientError & { status?: number };
+      err.status = resp.status;
+      throw err;
+    }
+    const bytes = await readResponseBytesCapped(resp, options.maxBytes ?? 512 * 1024);
+    return {
+      notModified: false,
+      data: new Uint8Array(bytes),
+      mimeType: resp.headers.get("content-type") ?? "image/png",
+      etag,
+    };
+  }
+
+  async uploadAvatar(imageBytes: Uint8Array): Promise<UserDirectoryEntry> {
+    return this.request<UserDirectoryEntry>("PUT", "/api/v1/users/me/avatar", {
+      body: { image_b64: Buffer.from(imageBytes).toString("base64") },
+    });
+  }
+
+  async deleteAvatar(): Promise<UserDirectoryEntry> {
+    return this.request<UserDirectoryEntry>("DELETE", "/api/v1/users/me/avatar");
   }
 
   async ensureBotDeviceRegistered(

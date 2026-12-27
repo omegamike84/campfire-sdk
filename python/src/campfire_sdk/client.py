@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import math
@@ -25,6 +26,7 @@ from campfire_sdk import crypto
 from campfire_sdk.models import (
     VALID_PRESENCE_STATES,
     AvatarPreset,
+    AvatarResult,
     CekEnvelope,
     Channel,
     CommandSpec,
@@ -57,6 +59,8 @@ from campfire_sdk.models import (
     ServerCard,
     ServerInfo,
     ToyEvent,
+    UserDirectoryEntry,
+    UserDirectoryPage,
     UserPublic,
     VerifiedServerCard,
     WellKnownServerInfo,
@@ -1245,6 +1249,72 @@ class CampfireClient:
         if isinstance(data.get("device_id"), str):
             self.device_id = data["device_id"]
         return data
+
+    async def list_users(
+        self,
+        *,
+        paginated: bool = False,
+        limit: int = 200,
+        after_id: str | None = None,
+    ) -> list[UserDirectoryEntry] | UserDirectoryPage:
+        """List active local users on this server with live presence."""
+        if paginated:
+            params: dict[str, Any] = {"paginated": "true", "limit": max(1, min(200, limit))}
+            if after_id:
+                params["after_id"] = after_id
+            data = (await self._request("GET", "/api/v1/users", params=params)).json()
+            return UserDirectoryPage(
+                items=tuple(UserDirectoryEntry.from_dict(r) for r in data.get("items", [])),
+                has_more=bool(data.get("has_more", False)),
+                next_cursor=data.get("next_cursor"),
+            )
+        rows = (await self._request("GET", "/api/v1/users")).json()
+        return [UserDirectoryEntry.from_dict(r) for r in rows]
+
+    async def get_user_avatar(
+        self,
+        user_id: str,
+        *,
+        if_none_match: str | None = None,
+        max_bytes: int = 512 * 1024,
+    ) -> AvatarResult:
+        """Fetch a user's profile avatar with optional ETag / HTTP 304 caching."""
+        headers = self._auth_headers()
+        if if_none_match:
+            headers["If-None-Match"] = if_none_match
+        resp = await _stream_request_capped(
+            self._http,
+            "GET",
+            f"/api/v1/users/{quote(user_id, safe='')}/avatar",
+            headers=headers,
+            max_bytes=max_bytes,
+        )
+        etag = resp.headers.get("etag")
+        if resp.status_code == 304:
+            return AvatarResult(not_modified=True, etag=etag)
+        resp.raise_for_status()
+        return AvatarResult(
+            not_modified=False,
+            data=resp.content,
+            mime_type=resp.headers.get("content-type", "image/png"),
+            etag=etag,
+        )
+
+    async def upload_avatar(self, image_bytes: bytes) -> UserDirectoryEntry:
+        """Upload or replace the caller's profile avatar (PNG/WebP, 16..256 px, <= 256 KiB)."""
+        data = (
+            await self._request(
+                "PUT",
+                "/api/v1/users/me/avatar",
+                json_body={"image_b64": base64.b64encode(image_bytes).decode("ascii")},
+            )
+        ).json()
+        return UserDirectoryEntry.from_dict(data)
+
+    async def delete_avatar(self) -> UserDirectoryEntry:
+        """Clear the caller's profile avatar."""
+        data = (await self._request("DELETE", "/api/v1/users/me/avatar")).json()
+        return UserDirectoryEntry.from_dict(data)
 
     async def ensure_bot_device_registered(
         self,

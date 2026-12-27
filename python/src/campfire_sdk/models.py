@@ -927,6 +927,60 @@ class ReadState:
 
 
 @dataclass(frozen=True, slots=True)
+class UserDirectoryEntry:
+    """Public profile summary returned by ``GET /api/v1/users`` and avatar endpoints."""
+
+    id: str
+    username: str
+    home_domain: str
+    handle: str
+    display_name: str
+    role: str
+    is_bot: bool = False
+    is_remote: bool = False
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
+    presence: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UserDirectoryEntry:
+        return cls(
+            id=str(data["id"]),
+            username=str(data["username"]),
+            home_domain=str(data.get("home_domain", "")),
+            handle=str(data.get("handle", data["username"])),
+            display_name=str(data.get("display_name", data["username"])),
+            role=str(data.get("role", "member")),
+            is_bot=bool(data.get("is_bot", False)),
+            is_remote=bool(data.get("is_remote", False)),
+            has_avatar=bool(data.get("has_avatar", False)),
+            avatar_sha256=(
+                str(data["avatar_sha256"]) if data.get("avatar_sha256") is not None else None
+            ),
+            presence=(str(data["presence"]) if data.get("presence") is not None else None),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class UserDirectoryPage:
+    """Cursor-paginated user directory envelope returned by ``GET /api/v1/users?paginated=true``."""
+
+    items: tuple[UserDirectoryEntry, ...]
+    has_more: bool
+    next_cursor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AvatarResult:
+    """Binary avatar fetch response with ETag / HTTP 304 support."""
+
+    not_modified: bool
+    data: bytes | None = None
+    mime_type: str | None = None
+    etag: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FriendEntry:
     id: str
     peer_user_id: str | None

@@ -13,6 +13,7 @@ import {
   encodeEnvelope,
   parseMessageEnvelope,
   VALID_PRESENCE_STATES,
+  type AvatarResult,
   type Channel,
   type DecryptedMessage,
   type DeviceKey,
@@ -30,6 +31,8 @@ import {
   type PresenceStatus,
   type ReadState,
   type ServerInfo,
+  type UserDirectoryEntry,
+  type UserDirectoryPage,
 } from "./models.ts";
 import {
   AES256GCM_NONCE_LEN,
@@ -648,6 +651,78 @@ export class CampfirePortableClient {
     const data = await this.requestJson<Record<string, any>>("GET", "/api/v1/users/me");
     if (typeof data.id === "string") this.userId = data.id;
     return data;
+  }
+
+  async listUsers(options: { paginated?: false }): Promise<UserDirectoryEntry[]>;
+  async listUsers(options: {
+    paginated: true;
+    limit?: number;
+    afterId?: string | null;
+  }): Promise<UserDirectoryPage>;
+  async listUsers(
+    options: { paginated?: boolean; limit?: number; afterId?: string | null } = {},
+  ): Promise<UserDirectoryEntry[] | UserDirectoryPage> {
+    if (options.paginated) {
+      const q = new URLSearchParams({
+        paginated: "true",
+        limit: String(Math.max(1, Math.min(200, options.limit ?? 200))),
+      });
+      if (options.afterId) q.set("after_id", options.afterId);
+      const page = await this.requestJson<UserDirectoryPage>(
+        "GET",
+        `/api/v1/users?${q.toString()}`,
+      );
+      return {
+        items: Array.isArray(page.items) ? page.items : [],
+        has_more: Boolean(page.has_more),
+        next_cursor: page.next_cursor ?? null,
+      };
+    }
+    return this.requestJson<UserDirectoryEntry[]>("GET", "/api/v1/users");
+  }
+
+  async getUserAvatar(
+    userId: string,
+    options: { ifNoneMatch?: string | null; maxBytes?: number } = {},
+  ): Promise<AvatarResult> {
+    const headers: Record<string, string> = {};
+    if (this.accessToken) headers.authorization = `Bearer ${this.accessToken}`;
+    if (options.ifNoneMatch) headers["If-None-Match"] = options.ifNoneMatch;
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/users/${encodeURIComponent(userId)}/avatar`,
+      { method: "GET", headers },
+    );
+    const etag = resp.headers.get("etag");
+    if (resp.status === 304) {
+      return { notModified: true, data: null, mimeType: null, etag };
+    }
+    if (!resp.ok) {
+      throw new PortableClientError(
+        `HTTP ${resp.status} for GET /api/v1/users/${userId}/avatar`,
+        resp.status,
+      );
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    const maxBytes = options.maxBytes ?? 512 * 1024;
+    if (buf.byteLength > maxBytes) {
+      throw new PortableClientError(`Avatar response exceeded cap of ${maxBytes} bytes`);
+    }
+    return {
+      notModified: false,
+      data: buf,
+      mimeType: resp.headers.get("content-type") ?? "image/png",
+      etag,
+    };
+  }
+
+  async uploadAvatar(imageBytes: Uint8Array): Promise<UserDirectoryEntry> {
+    return this.requestJson<UserDirectoryEntry>("PUT", "/api/v1/users/me/avatar", {
+      body: { image_b64: b64Encode(imageBytes) },
+    });
+  }
+
+  async deleteAvatar(): Promise<UserDirectoryEntry> {
+    return this.requestJson<UserDirectoryEntry>("DELETE", "/api/v1/users/me/avatar");
   }
 
   // ------------------------------------------------------------------
