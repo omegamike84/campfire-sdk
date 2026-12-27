@@ -156,6 +156,41 @@ export interface ClaimAccountParams {
   deviceLabel?: string;
 }
 
+async function deriveObjectKeyPortable(
+  cek: Uint8Array,
+  nonce: Uint8Array,
+  objUuid: string,
+): Promise<Uint8Array> {
+  const cekCopy = new Uint8Array(cek.byteLength);
+  cekCopy.set(cek);
+  const nonceCopy = new Uint8Array(nonce.byteLength);
+  nonceCopy.set(nonce);
+  const info = utf8Encode(`campfire-obj-key-v1:${objUuid}`);
+  const infoCopy = new Uint8Array(info.byteLength);
+  infoCopy.set(info);
+  const key = await globalThis.crypto.subtle.importKey("raw", cekCopy, "HKDF", false, [
+    "deriveBits",
+  ]);
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-384", salt: nonceCopy, info: infoCopy },
+    key,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
 export class CampfirePortableClient {
   readonly baseUrl: string;
   readonly crypto: CampfireCryptoProvider;
@@ -1153,19 +1188,18 @@ export class CampfirePortableClient {
       typeof bodyOrEnvelope === "string"
         ? { v: 1, kind: "text", body: bodyOrEnvelope }
         : bodyOrEnvelope;
-    const enc = await this.crypto.encryptMessage({
-      cek,
-      channelId,
-      objUuid: messageId,
-      authorId: this.userId,
-      epoch,
-      plaintext: encodeEnvelope(env),
-    });
-    const sig = await this.crypto.signMessage(
+    const nonce = await this.crypto.randomBytes(AES256GCM_NONCE_LEN);
+    const kObj = await deriveObjectKeyPortable(cek, nonce, messageId);
+    const aad = utf8Encode(
+      `campfire-msg-edit-aad-v1|${channelId}|${messageId}|${this.userId}|${epoch}`,
+    );
+    const ciphertext = await this.crypto.aeadEncrypt(kObj, nonce, encodeEnvelope(env), aad);
+    kObj.fill(0);
+    const sigPayload = concatBytes(aad, utf8Encode("|"), nonce, ciphertext);
+    const sig = await this.crypto.hybridSign(
       this.sigKeypair.privateKey,
-      enc.aad,
-      enc.nonce,
-      enc.ciphertext,
+      utf8Encode("campfire-msg-edit-sig-v1|"),
+      sigPayload,
     );
     return this.requestJson(
       "PATCH",
@@ -1173,8 +1207,9 @@ export class CampfirePortableClient {
       {
         body: {
           sender_device_id: this.deviceId,
-          nonce: b64Encode(enc.nonce),
-          ciphertext: b64Encode(enc.ciphertext),
+          epoch,
+          nonce: b64Encode(nonce),
+          ciphertext: b64Encode(ciphertext),
           sender_sig: b64Encode(sig),
         },
       },
@@ -1212,30 +1247,49 @@ export class CampfirePortableClient {
     const nonce = b64Decode(String(payload.nonce));
     const ciphertext = b64Decode(String(payload.ciphertext));
     const senderSig = b64Decode(String(payload.sender_sig));
-    const aadPrefix = utf8Encode(
-      `campfire-msg-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}|${replyToId ?? ""}`,
-    );
-    const sigOk = await this.crypto.verifyMessageSignature(
-      dk.ik_sig_pub,
-      aadPrefix,
-      nonce,
-      ciphertext,
-      senderSig,
-    );
-    if (!sigOk) {
-      throw new PortableClientError(`Invalid Hybrid PQ message signature for ${msgId}`);
+    let plaintext: Uint8Array;
+    if (payload.edited_at) {
+      const editAad = utf8Encode(
+        `campfire-msg-edit-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}`,
+      );
+      const sigPayload = concatBytes(editAad, utf8Encode("|"), nonce, ciphertext);
+      const sigOk = await this.crypto.hybridVerify(
+        dk.ik_sig_pub,
+        utf8Encode("campfire-msg-edit-sig-v1|"),
+        sigPayload,
+        senderSig,
+      );
+      if (!sigOk) {
+        throw new PortableClientError(`Invalid Hybrid PQ edit signature for ${msgId}`);
+      }
+      const kObj = await deriveObjectKeyPortable(cek, nonce, msgId);
+      plaintext = await this.crypto.aeadDecrypt(kObj, nonce, ciphertext, editAad);
+      kObj.fill(0);
+    } else {
+      const aadPrefix = utf8Encode(
+        `campfire-msg-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}|${replyToId ?? ""}`,
+      );
+      const sigOk = await this.crypto.verifyMessageSignature(
+        dk.ik_sig_pub,
+        aadPrefix,
+        nonce,
+        ciphertext,
+        senderSig,
+      );
+      if (!sigOk) {
+        throw new PortableClientError(`Invalid Hybrid PQ message signature for ${msgId}`);
+      }
+      plaintext = await this.crypto.decryptMessage({
+        cek,
+        channelId,
+        objUuid: msgId,
+        authorId,
+        epoch,
+        nonce,
+        ciphertext,
+        replyToId,
+      });
     }
-
-    const plaintext = await this.crypto.decryptMessage({
-      cek,
-      channelId,
-      objUuid: msgId,
-      authorId,
-      epoch,
-      nonce,
-      ciphertext,
-      replyToId,
-    });
     return {
       id: msgId,
       channel_id: channelId,
@@ -1273,15 +1327,17 @@ export class CampfirePortableClient {
     ciphertext: Uint8Array,
     attachmentId?: string,
   ): Promise<Record<string, any>> {
-    const aid = attachmentId ?? randomUuid();
+    const aid = attachmentId?.trim() || randomUuid();
+    const headers: Record<string, string> = {
+      ...(this.accessToken ? { authorization: `Bearer ${this.accessToken}` } : {}),
+      "content-type": "application/octet-stream",
+      "x-attachment-id": aid,
+    };
     const res = await this.fetchImpl(
-      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(channelId)}/attachments/${encodeURIComponent(aid)}`,
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(channelId)}/attachments`,
       {
         method: "POST",
-        headers: {
-          ...(this.accessToken ? { authorization: `Bearer ${this.accessToken}` } : {}),
-          "content-type": "application/octet-stream",
-        },
+        headers,
         body: ciphertext as BodyInit,
       },
     );
