@@ -12,6 +12,14 @@ from typing import Any, Literal
 MessageKind = Literal["text", "embed", "command", "interactive", "toy_event"]
 ArchiveSource = Literal["discord", "matrix"]
 VALID_ARCHIVE_SOURCES: frozenset[str] = frozenset({"discord", "matrix"})
+BridgeNetwork = Literal["matrix", "xmpp", "discord", "irc"]
+VALID_BRIDGE_NETWORKS: frozenset[str] = frozenset({"matrix", "xmpp", "discord", "irc"})
+MAX_BRIDGED_HANDLE_LEN = 128
+MAX_BRIDGED_DISPLAY_NAME_LEN = 64
+MAX_BRIDGED_EXTERNAL_MSG_ID_LEN = 128
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MATRIX_HANDLE_RE = re.compile(r"^@[^:\s]+:[^:\s]+$")
+_XMPP_JID_RE = re.compile(r"^[^@\s]+@[^@\s/]+(?:/[^\s]+)?$")
 PresenceStatus = Literal["online", "idle", "dnd"]
 VALID_PRESENCE_STATES: frozenset[str] = frozenset({"online", "idle", "dnd"})
 ButtonStyle = Literal["accent", "default", "danger", "primary", "secondary", "success"]
@@ -612,6 +620,256 @@ class ArchivedOrigin:
         )
 
 
+def _sanitize_bridge_text(value: str) -> str:
+    return _CONTROL_CHAR_RE.sub("", value).strip()
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeBadge:
+    """Public channel-level badge advertising an authorized bridge bot."""
+
+    bot_user_id: str
+    username: str
+    display_name: str
+    network: BridgeNetwork
+    network_label: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bot_user_id, str) or not self.bot_user_id.strip():
+            raise ValueError("BridgeBadge.bot_user_id must be a non-empty string")
+        if not isinstance(self.network, str) or self.network not in VALID_BRIDGE_NETWORKS:
+            raise ValueError(
+                f"Invalid BridgeBadge.network: {self.network!r}; "
+                f"expected one of {sorted(VALID_BRIDGE_NETWORKS)}"
+            )
+        clean_user_id = _sanitize_bridge_text(self.bot_user_id)
+        clean_username = _sanitize_bridge_text(self.username)
+        clean_display = _sanitize_bridge_text(self.display_name)
+        clean_label = _sanitize_bridge_text(self.network_label) or self.network.capitalize()
+        if not clean_user_id:
+            raise ValueError("BridgeBadge.bot_user_id must be non-empty after sanitization")
+        object.__setattr__(self, "bot_user_id", clean_user_id)
+        object.__setattr__(self, "username", clean_username)
+        object.__setattr__(self, "display_name", clean_display)
+        object.__setattr__(self, "network_label", clean_label)
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "bot_user_id": self.bot_user_id,
+            "username": self.username,
+            "display_name": self.display_name,
+            "network": self.network,
+            "network_label": self.network_label,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BridgeBadge:
+        bot_user_id = data.get("bot_user_id")
+        network = data.get("network")
+        if not isinstance(bot_user_id, str) or not isinstance(network, str):
+            raise ValueError("BridgeBadge requires string 'bot_user_id' and 'network'")
+        username = data.get("username", "")
+        display_name = data.get("display_name", "")
+        network_label = data.get("network_label", "")
+        return cls(
+            bot_user_id=bot_user_id,
+            username=username if isinstance(username, str) else "",
+            display_name=display_name if isinstance(display_name, str) else "",
+            network=network,  # type: ignore[arg-type]
+            network_label=network_label if isinstance(network_label, str) else "",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BridgedAuthor:
+    """External sender provenance stored strictly inside AES-256-GCM ciphertext.
+
+    **Anti-spoofing invariant:** Callers and UIs MUST pass decrypted
+    ``bridged_author`` claims through :func:`resolve_bridged_author` before
+    displaying external attribution.
+    """
+
+    external_network: BridgeNetwork
+    external_handle: str
+    display_name: str
+    external_message_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.external_network, str)
+            or self.external_network not in VALID_BRIDGE_NETWORKS
+        ):
+            raise ValueError(
+                f"Invalid BridgedAuthor.external_network: {self.external_network!r}; "
+                f"expected one of {sorted(VALID_BRIDGE_NETWORKS)}"
+            )
+        if not isinstance(self.external_handle, str):
+            raise ValueError("BridgedAuthor.external_handle must be a string")
+        if not isinstance(self.display_name, str):
+            raise ValueError("BridgedAuthor.display_name must be a string")
+        handle = _sanitize_bridge_text(self.external_handle)
+        display = _sanitize_bridge_text(self.display_name)
+        if not (1 <= len(handle) <= MAX_BRIDGED_HANDLE_LEN):
+            raise ValueError(
+                f"BridgedAuthor.external_handle must be 1..{MAX_BRIDGED_HANDLE_LEN} chars"
+            )
+        if not (1 <= len(display) <= MAX_BRIDGED_DISPLAY_NAME_LEN):
+            raise ValueError(
+                f"BridgedAuthor.display_name must be 1..{MAX_BRIDGED_DISPLAY_NAME_LEN} chars"
+            )
+        msg_id: str | None = None
+        if self.external_message_id is not None:
+            if not isinstance(self.external_message_id, str):
+                raise ValueError("BridgedAuthor.external_message_id must be a string or None")
+            cleaned_id = _sanitize_bridge_text(self.external_message_id)
+            if len(cleaned_id) > MAX_BRIDGED_EXTERNAL_MSG_ID_LEN:
+                raise ValueError(
+                    "BridgedAuthor.external_message_id must be "
+                    f"<= {MAX_BRIDGED_EXTERNAL_MSG_ID_LEN} chars"
+                )
+            msg_id = cleaned_id if cleaned_id else None
+        object.__setattr__(self, "external_handle", handle)
+        object.__setattr__(self, "display_name", display)
+        object.__setattr__(self, "external_message_id", msg_id)
+
+    def to_dict(self) -> dict[str, str]:
+        payload: dict[str, str] = {
+            "external_network": self.external_network,
+            "external_handle": self.external_handle,
+            "display_name": self.display_name,
+        }
+        if self.external_message_id is not None:
+            payload["external_message_id"] = self.external_message_id
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BridgedAuthor:
+        network = data.get("external_network")
+        handle = data.get("external_handle")
+        display_name = data.get("display_name")
+        if (
+            not isinstance(network, str)
+            or not isinstance(handle, str)
+            or not isinstance(display_name, str)
+        ):
+            raise ValueError(
+                "BridgedAuthor requires string 'external_network', "
+                "'external_handle', and 'display_name'"
+            )
+        raw_msg_id = data.get("external_message_id")
+        if raw_msg_id is not None and not isinstance(raw_msg_id, str):
+            raise ValueError("BridgedAuthor.external_message_id must be a string or None")
+        return cls(
+            external_network=network,  # type: ignore[arg-type]
+            external_handle=handle,
+            display_name=display_name,
+            external_message_id=raw_msg_id,
+        )
+
+
+def resolve_bridged_author(
+    author_id: str,
+    raw_bridged_author: BridgedAuthor | Mapping[str, Any] | None,
+    *,
+    active_bridges: tuple[BridgeBadge | Mapping[str, Any], ...]
+    | list[BridgeBadge | Mapping[str, Any]] = (),
+    known_campfire_handles: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+    local_home_domain: str | None = None,
+) -> BridgedAuthor | None:
+    """Enforce the canonical Phase 10 Wave 5 bridge anti-spoofing invariant.
+
+    Returns a sanitized :class:`BridgedAuthor` ONLY when ALL checks pass:
+    1. ``author_id`` (lowercased) matches an entry ``b`` in ``active_bridges``.
+    2. ``raw_bridged_author`` passes structural/bounds validation AND
+       ``external_network == b.network``.
+    3. Network handle format matches Matrix (``@user:domain``) or XMPP
+       (``user@domain[/resource]``) rules.
+    4. Candidate handle, bare JID, Matrix-to-Campfire equivalent handle, and
+       display name do not collide with ``known_campfire_handles`` or end with
+       ``@<local_home_domain>`` / ``:<local_home_domain>``.
+    """
+    if raw_bridged_author is None or not isinstance(author_id, str):
+        return None
+    norm_author_id = author_id.strip().lower()
+    if not norm_author_id or not active_bridges:
+        return None
+
+    matched_badge: BridgeBadge | None = None
+    for entry in active_bridges:
+        if isinstance(entry, BridgeBadge):
+            badge = entry
+        elif isinstance(entry, Mapping):
+            try:
+                badge = BridgeBadge.from_dict(entry)
+            except (KeyError, ValueError, TypeError):
+                continue
+        else:
+            continue
+        if badge.bot_user_id.lower() == norm_author_id:
+            matched_badge = badge
+            break
+
+    if matched_badge is None:
+        return None
+
+    if isinstance(raw_bridged_author, BridgedAuthor):
+        try:
+            ba = BridgedAuthor(
+                external_network=raw_bridged_author.external_network,
+                external_handle=raw_bridged_author.external_handle,
+                display_name=raw_bridged_author.display_name,
+                external_message_id=raw_bridged_author.external_message_id,
+            )
+        except (KeyError, ValueError, TypeError):
+            return None
+    elif isinstance(raw_bridged_author, Mapping):
+        try:
+            ba = BridgedAuthor.from_dict(raw_bridged_author)
+        except (KeyError, ValueError, TypeError):
+            return None
+    else:
+        return None
+
+    if ba.external_network != matched_badge.network:
+        return None
+
+    if ba.external_network == "matrix":
+        if not _MATRIX_HANDLE_RE.fullmatch(ba.external_handle):
+            return None
+    elif ba.external_network == "xmpp" and not _XMPP_JID_RE.fullmatch(ba.external_handle):
+        return None
+
+    candidate_handle = ba.external_handle.lstrip("@").lower()
+    candidate_name = ba.display_name.lstrip("@").lower()
+    candidates = {candidate_handle, candidate_name}
+    if ba.external_network == "xmpp":
+        candidates.add(candidate_handle.split("/", 1)[0])
+    if ba.external_network == "matrix":
+        candidates.add(candidate_handle.replace(":", "@", 1))
+
+    norm_known = {
+        h.strip().lstrip("@").lower()
+        for h in known_campfire_handles
+        if isinstance(h, str) and h.strip()
+    }
+    if norm_known and any(c in norm_known for c in candidates):
+        return None
+
+    norm_home = (
+        local_home_domain.strip().lstrip("@").lower()
+        if isinstance(local_home_domain, str)
+        else ""
+    )
+    if norm_home:
+        at_suffix = f"@{norm_home}"
+        colon_suffix = f":{norm_home}"
+        for c in candidates:
+            if c.endswith(at_suffix) or c.endswith(colon_suffix):
+                return None
+
+    return ba
+
+
 @dataclass(frozen=True, slots=True)
 class MessageEnvelope:
     """Versioned client-side JSON envelope decrypted from message ciphertext."""
@@ -626,6 +884,7 @@ class MessageEnvelope:
     interaction: dict[str, Any] | None = None
     toy: ToyEvent | None = None
     archived_origin: ArchivedOrigin | None = None
+    bridged_author: BridgedAuthor | None = None
     attachments: tuple[dict[str, Any], ...] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -647,6 +906,8 @@ class MessageEnvelope:
             obj["toy"] = self.toy.to_dict()
         if self.archived_origin is not None:
             obj["archived_origin"] = self.archived_origin.to_dict()
+        if self.bridged_author is not None:
+            obj["bridged_author"] = self.bridged_author.to_dict()
         if self.attachments is not None:
             obj["attachments"] = [dict(a) for a in self.attachments]
         return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -656,6 +917,7 @@ def build_text_envelope(
     body: str,
     *,
     archived_origin: ArchivedOrigin | None = None,
+    bridged_author: BridgedAuthor | None = None,
     attachments: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> MessageEnvelope:
     att_tuple = tuple(dict(a) for a in attachments) if attachments is not None else None
@@ -664,6 +926,7 @@ def build_text_envelope(
         kind="text",
         body=body,
         archived_origin=archived_origin,
+        bridged_author=bridged_author,
         attachments=att_tuple,
     )
 
@@ -790,6 +1053,13 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
             archived_origin = ArchivedOrigin.from_dict(raw_origin)
         except (KeyError, ValueError, TypeError):
             archived_origin = None
+    bridged_author: BridgedAuthor | None = None
+    raw_bridged = data.get("bridged_author")
+    if isinstance(raw_bridged, Mapping):
+        try:
+            bridged_author = BridgedAuthor.from_dict(raw_bridged)
+        except (KeyError, ValueError, TypeError):
+            bridged_author = None
     attachments: tuple[dict[str, Any], ...] | None = None
     raw_attachments = data.get("attachments")
     if isinstance(raw_attachments, list):
@@ -805,6 +1075,7 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
         interaction=interaction,
         toy=toy,
         archived_origin=archived_origin,
+        bridged_author=bridged_author,
         attachments=attachments,
         raw=data,
     )
@@ -942,9 +1213,21 @@ class Channel:
     theme_tag: str | None = None
     is_listed: bool = False
     is_archived: bool = False
+    active_bridges: tuple[BridgeBadge, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Channel:
+        raw_bridges = data.get("active_bridges") or ()
+        parsed_bridges: list[BridgeBadge] = []
+        if isinstance(raw_bridges, (list, tuple)):
+            for entry in raw_bridges:
+                if isinstance(entry, BridgeBadge):
+                    parsed_bridges.append(entry)
+                elif isinstance(entry, Mapping):
+                    try:
+                        parsed_bridges.append(BridgeBadge.from_dict(entry))
+                    except (KeyError, ValueError, TypeError):
+                        continue
         return cls(
             id=str(data["id"]),
             name=str(data["name"]),
@@ -958,6 +1241,7 @@ class Channel:
             theme_tag=str(data["theme_tag"]) if data.get("theme_tag") is not None else None,
             is_listed=bool(data.get("is_listed", False)),
             is_archived=bool(data.get("is_archived", False)),
+            active_bridges=tuple(parsed_bridges),
         )
 
 
@@ -988,6 +1272,7 @@ class DecryptedMessage:
     created_at: str | None = None
     edited_at: str | None = None
     archived_origin: ArchivedOrigin | None = None
+    bridged_author: BridgedAuthor | None = None
 
 
 def resolve_archived_origin(

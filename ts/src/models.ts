@@ -532,6 +532,239 @@ export function parseArchivedOrigin(raw: unknown): ArchivedOrigin | undefined {
   }
 }
 
+export type BridgeNetwork = "matrix" | "xmpp" | "discord" | "irc";
+export const VALID_BRIDGE_NETWORKS: ReadonlySet<string> = new Set([
+  "matrix",
+  "xmpp",
+  "discord",
+  "irc",
+]);
+export const MAX_BRIDGED_HANDLE_LEN = 128;
+export const MAX_BRIDGED_DISPLAY_NAME_LEN = 64;
+export const MAX_BRIDGED_EXTERNAL_MSG_ID_LEN = 128;
+
+// eslint-disable-next-line no-control-regex
+const BRIDGE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/g;
+const MATRIX_HANDLE_RE = /^@[^:\s]+:[^:\s]+$/;
+const XMPP_JID_RE = /^[^@\s]+@[^@\s/]+(?:\/[^\s]+)?$/;
+
+function sanitizeBridgeText(value: string): string {
+  return value.replace(BRIDGE_CONTROL_CHAR_RE, "").trim();
+}
+
+export interface BridgeBadge {
+  bot_user_id: string;
+  username: string;
+  display_name: string;
+  network: BridgeNetwork;
+  network_label: string;
+}
+
+export function validateBridgeBadge(badge: BridgeBadge): BridgeBadge {
+  if (typeof badge.bot_user_id !== "string" || !sanitizeBridgeText(badge.bot_user_id)) {
+    throw new Error("BridgeBadge.bot_user_id must be a non-empty string");
+  }
+  if (typeof badge.network !== "string" || !VALID_BRIDGE_NETWORKS.has(badge.network)) {
+    throw new Error(`Invalid BridgeBadge.network: ${String(badge.network)}`);
+  }
+  const cleanLabel =
+    typeof badge.network_label === "string" && sanitizeBridgeText(badge.network_label)
+      ? sanitizeBridgeText(badge.network_label)
+      : badge.network.charAt(0).toUpperCase() + badge.network.slice(1);
+  return {
+    bot_user_id: sanitizeBridgeText(badge.bot_user_id),
+    username: typeof badge.username === "string" ? sanitizeBridgeText(badge.username) : "",
+    display_name:
+      typeof badge.display_name === "string" ? sanitizeBridgeText(badge.display_name) : "",
+    network: badge.network,
+    network_label: cleanLabel,
+  };
+}
+
+export function parseBridgeBadge(raw: unknown): BridgeBadge | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.bot_user_id !== "string" || typeof obj.network !== "string") {
+    return undefined;
+  }
+  try {
+    return validateBridgeBadge({
+      bot_user_id: obj.bot_user_id,
+      username: typeof obj.username === "string" ? obj.username : "",
+      display_name: typeof obj.display_name === "string" ? obj.display_name : "",
+      network: obj.network as BridgeNetwork,
+      network_label: typeof obj.network_label === "string" ? obj.network_label : "",
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+export interface BridgedAuthor {
+  external_network: BridgeNetwork;
+  external_handle: string;
+  display_name: string;
+  external_message_id?: string | null;
+}
+
+export function validateBridgedAuthor(author: BridgedAuthor): BridgedAuthor {
+  if (
+    typeof author.external_network !== "string" ||
+    !VALID_BRIDGE_NETWORKS.has(author.external_network)
+  ) {
+    throw new Error(
+      `Invalid BridgedAuthor.external_network: ${String(author.external_network)}`,
+    );
+  }
+  if (typeof author.external_handle !== "string") {
+    throw new Error("BridgedAuthor.external_handle must be a string");
+  }
+  if (typeof author.display_name !== "string") {
+    throw new Error("BridgedAuthor.display_name must be a string");
+  }
+  const handle = sanitizeBridgeText(author.external_handle);
+  const displayName = sanitizeBridgeText(author.display_name);
+  if (handle.length < 1 || handle.length > MAX_BRIDGED_HANDLE_LEN) {
+    throw new Error(
+      `BridgedAuthor.external_handle must be 1..${MAX_BRIDGED_HANDLE_LEN} chars`,
+    );
+  }
+  if (displayName.length < 1 || displayName.length > MAX_BRIDGED_DISPLAY_NAME_LEN) {
+    throw new Error(
+      `BridgedAuthor.display_name must be 1..${MAX_BRIDGED_DISPLAY_NAME_LEN} chars`,
+    );
+  }
+  const out: BridgedAuthor = {
+    external_network: author.external_network,
+    external_handle: handle,
+    display_name: displayName,
+  };
+  if (author.external_message_id !== undefined && author.external_message_id !== null) {
+    if (typeof author.external_message_id !== "string") {
+      throw new Error("BridgedAuthor.external_message_id must be a string or null");
+    }
+    const cleanMsgId = sanitizeBridgeText(author.external_message_id);
+    if (cleanMsgId.length > MAX_BRIDGED_EXTERNAL_MSG_ID_LEN) {
+      throw new Error(
+        `BridgedAuthor.external_message_id must be <= ${MAX_BRIDGED_EXTERNAL_MSG_ID_LEN} chars`,
+      );
+    }
+    if (cleanMsgId.length > 0) {
+      out.external_message_id = cleanMsgId;
+    }
+  }
+  return out;
+}
+
+export function parseBridgedAuthor(raw: unknown): BridgedAuthor | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.external_network !== "string" ||
+    typeof obj.external_handle !== "string" ||
+    typeof obj.display_name !== "string"
+  ) {
+    return undefined;
+  }
+  if (
+    obj.external_message_id !== undefined &&
+    obj.external_message_id !== null &&
+    typeof obj.external_message_id !== "string"
+  ) {
+    return undefined;
+  }
+  try {
+    return validateBridgedAuthor({
+      external_network: obj.external_network as BridgeNetwork,
+      external_handle: obj.external_handle,
+      display_name: obj.display_name,
+      external_message_id:
+        typeof obj.external_message_id === "string" ? obj.external_message_id : undefined,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ResolveBridgedAuthorOptions {
+  activeBridges?: readonly BridgeBadge[];
+  knownCampfireHandles?: Iterable<string>;
+  localHomeDomain?: string | null;
+}
+
+/**
+ * Enforce the canonical Phase 10 Wave 5 bridge anti-spoofing invariant.
+ * Returns a sanitized `BridgedAuthor` ONLY when ALL checks pass, else `null`.
+ */
+export function resolveBridgedAuthor(
+  authorId: string,
+  rawBridgedAuthor: unknown,
+  options: ResolveBridgedAuthorOptions = {},
+): BridgedAuthor | null {
+  if (!rawBridgedAuthor || typeof authorId !== "string") return null;
+  const normAuthorId = authorId.trim().toLowerCase();
+  const activeBridges = options.activeBridges ?? [];
+  if (!normAuthorId || activeBridges.length === 0) return null;
+
+  let matchedBadge: BridgeBadge | undefined;
+  for (const entry of activeBridges) {
+    const badge = parseBridgeBadge(entry);
+    if (badge && badge.bot_user_id.toLowerCase() === normAuthorId) {
+      matchedBadge = badge;
+      break;
+    }
+  }
+  if (!matchedBadge) return null;
+
+  const ba = parseBridgedAuthor(rawBridgedAuthor);
+  if (!ba) return null;
+  if (ba.external_network !== matchedBadge.network) return null;
+
+  if (ba.external_network === "matrix" && !MATRIX_HANDLE_RE.test(ba.external_handle)) {
+    return null;
+  }
+  if (ba.external_network === "xmpp" && !XMPP_JID_RE.test(ba.external_handle)) {
+    return null;
+  }
+
+  const candidateHandle = ba.external_handle.replace(/^@+/, "").toLowerCase();
+  const candidateName = ba.display_name.replace(/^@+/, "").toLowerCase();
+  const candidates = new Set<string>([candidateHandle, candidateName]);
+  if (ba.external_network === "xmpp") {
+    const slashIdx = candidateHandle.indexOf("/");
+    candidates.add(slashIdx >= 0 ? candidateHandle.slice(0, slashIdx) : candidateHandle);
+  }
+  if (ba.external_network === "matrix") {
+    candidates.add(candidateHandle.replace(":", "@"));
+  }
+
+  if (options.knownCampfireHandles) {
+    const normKnown = new Set<string>();
+    for (const h of options.knownCampfireHandles) {
+      if (typeof h === "string" && h.trim()) {
+        normKnown.add(h.trim().replace(/^@+/, "").toLowerCase());
+      }
+    }
+    for (const c of candidates) {
+      if (normKnown.has(c)) return null;
+    }
+  }
+
+  const normHome =
+    typeof options.localHomeDomain === "string"
+      ? options.localHomeDomain.trim().replace(/^@+/, "").toLowerCase()
+      : "";
+  if (normHome) {
+    const atSuffix = `@${normHome}`;
+    const colonSuffix = `:${normHome}`;
+    for (const c of candidates) {
+      if (c.endsWith(atSuffix) || c.endsWith(colonSuffix)) return null;
+    }
+  }
+
+  return ba;
+}
+
 export interface MessageEnvelope {
   v: number;
   kind: string;
@@ -543,6 +776,7 @@ export interface MessageEnvelope {
   interaction?: Record<string, unknown>;
   toy?: ToyEvent;
   archived_origin?: ArchivedOrigin;
+  bridged_author?: BridgedAuthor;
   attachments?: Record<string, unknown>[];
   raw?: Record<string, unknown>;
 }
@@ -724,6 +958,7 @@ export interface Channel {
   theme_tag: string | null;
   is_listed?: boolean;
   is_archived?: boolean;
+  active_bridges?: BridgeBadge[];
 }
 
 export interface CreateChannelOptions {
@@ -854,6 +1089,7 @@ export interface DecryptedMessage {
   created_at: string | null;
   edited_at: string | null;
   archived_origin?: ArchivedOrigin | null;
+  bridged_author?: BridgedAuthor | null;
 }
 
 /**
@@ -912,6 +1148,12 @@ export interface ListMessagesOptions {
   autoFetchEnvelopes?: boolean;
   /** Default false: anti-spoofing gate — only surface `archived_origin` when the channel is archived. */
   channelIsArchived?: boolean;
+  /** Authorized bridge bots for the channel (anti-spoofing gate for `bridged_author`). */
+  activeBridges?: readonly BridgeBadge[];
+  /** Known local/federated Campfire handles (`user@domain`) rejected as bridged authors. */
+  knownCampfireHandles?: Iterable<string>;
+  /** Local home domain rejected when used as `@<home>` or `:<home>` suffix on bridged authors. */
+  localHomeDomain?: string | null;
 }
 
 export interface DmParticipant {
@@ -997,6 +1239,7 @@ export function buildTextEnvelope(
   body: string,
   options?: {
     archived_origin?: ArchivedOrigin | null;
+    bridged_author?: BridgedAuthor | null;
     attachments?: Record<string, unknown>[] | null;
   },
 ): MessageEnvelope {
@@ -1004,6 +1247,9 @@ export function buildTextEnvelope(
   const env: MessageEnvelope = { v: 1, kind: "text", body };
   if (options?.archived_origin) {
     env.archived_origin = validateArchivedOrigin(options.archived_origin);
+  }
+  if (options?.bridged_author) {
+    env.bridged_author = validateBridgedAuthor(options.bridged_author);
   }
   if (options?.attachments !== undefined && options?.attachments !== null) {
     env.attachments = options.attachments.map((a) => ({ ...a }));
@@ -1109,6 +1355,9 @@ export function encodeEnvelope(envelope: MessageEnvelope): Uint8Array {
   if (envelope.archived_origin) {
     out.archived_origin = validateArchivedOrigin(envelope.archived_origin);
   }
+  if (envelope.bridged_author) {
+    out.bridged_author = validateBridgedAuthor(envelope.bridged_author);
+  }
   if (envelope.attachments !== undefined) {
     out.attachments = envelope.attachments.map((a) => ({ ...a }));
   }
@@ -1204,6 +1453,7 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
       }
     }
     const archivedOrigin = parseArchivedOrigin(obj.archived_origin);
+    const bridgedAuthor = parseBridgedAuthor(obj.bridged_author);
     const attachments = Array.isArray(obj.attachments)
       ? obj.attachments.filter(
           (a): a is Record<string, unknown> =>
@@ -1223,6 +1473,7 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
         : {}),
       ...(toy ? { toy } : {}),
       ...(archivedOrigin ? { archived_origin: archivedOrigin } : {}),
+      ...(bridgedAuthor ? { bridged_author: bridgedAuthor } : {}),
       ...(attachments !== undefined ? { attachments } : {}),
       raw: obj,
     };

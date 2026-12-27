@@ -24,6 +24,7 @@ dev = [
 
 [project.scripts]
 campfire-sdk = "campfire_sdk.cli:main"
+campfire-bridge = "campfire_sdk.bridge.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/campfire_sdk"]

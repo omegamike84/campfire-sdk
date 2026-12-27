@@ -29,6 +29,8 @@ from campfire_sdk.models import (
     VALID_TRACE_KINDS,
     AvatarPreset,
     AvatarResult,
+    BridgeBadge,
+    BridgedAuthor,
     CekEnvelope,
     Channel,
     ChannelTracesResponse,
@@ -82,6 +84,7 @@ from campfire_sdk.models import (
     build_toy_event_envelope,
     parse_message_envelope,
     resolve_archived_origin,
+    resolve_bridged_author,
 )
 
 logger = logging.getLogger("campfire_sdk.client")
@@ -1822,6 +1825,8 @@ class CampfireClient:
         reply_to_id: str | None = None,
         message_id: str | None = None,
         message_type: str = "default",
+        bridged_author: BridgedAuthor | Mapping[str, Any] | None = None,
+        attachments: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if self.sig_keypair is None:
             raise CampfireClientError("sig_keypair is required to sign messages")
@@ -1845,12 +1850,65 @@ class CampfireClient:
                 )
             cek = cek_opt
 
+        resolved_ba: BridgedAuthor | None = None
+        if bridged_author is not None:
+            resolved_ba = (
+                bridged_author
+                if isinstance(bridged_author, BridgedAuthor)
+                else BridgedAuthor.from_dict(bridged_author)
+            )
+        att_list = [dict(a) for a in attachments] if attachments is not None else None
+
         if isinstance(content, str):
-            env = build_text_envelope(content)
+            env = build_text_envelope(
+                content,
+                bridged_author=resolved_ba,
+                attachments=att_list,
+            )
         elif isinstance(content, Embed):
             env = build_embed_envelope(content)
+            if resolved_ba is not None or att_list is not None:
+                env = MessageEnvelope(
+                    v=env.v,
+                    kind=env.kind,
+                    body=env.body,
+                    embed=env.embed,
+                    buttons=env.buttons,
+                    command=env.command,
+                    args=env.args,
+                    interaction=env.interaction,
+                    toy=env.toy,
+                    archived_origin=env.archived_origin,
+                    bridged_author=(
+                        resolved_ba if resolved_ba is not None else env.bridged_author
+                    ),
+                    attachments=(
+                        tuple(att_list) if att_list is not None else env.attachments
+                    ),
+                    raw=env.raw,
+                )
         else:
             env = content
+            if resolved_ba is not None or att_list is not None:
+                env = MessageEnvelope(
+                    v=env.v,
+                    kind=env.kind,
+                    body=env.body,
+                    embed=env.embed,
+                    buttons=env.buttons,
+                    command=env.command,
+                    args=env.args,
+                    interaction=env.interaction,
+                    toy=env.toy,
+                    archived_origin=env.archived_origin,
+                    bridged_author=(
+                        resolved_ba if resolved_ba is not None else env.bridged_author
+                    ),
+                    attachments=(
+                        tuple(att_list) if att_list is not None else env.attachments
+                    ),
+                    raw=env.raw,
+                )
 
         msg_id = message_id or str(uuid4())
         encrypted = crypto.encrypt_message(
@@ -2093,6 +2151,9 @@ class CampfireClient:
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
         channel_is_archived: bool = False,
+        active_bridges: Sequence[BridgeBadge | Mapping[str, Any]] = (),
+        known_campfire_handles: Sequence[str] | set[str] | frozenset[str] = (),
+        local_home_domain: str | None = None,
     ) -> MessageHistoryPage:
         clamped_limit = max(1, min(100, int(limit)))
         params: dict[str, Any] = {"paginated": "true", "limit": clamped_limit}
@@ -2165,6 +2226,9 @@ class CampfireClient:
                         r,
                         require_valid_signature=require_valid_signature,
                         channel_is_archived=channel_is_archived,
+                        active_bridges=active_bridges,
+                        known_campfire_handles=known_campfire_handles,
+                        local_home_domain=local_home_domain,
                     )
                 )
             except TofuKeyMismatchError:
@@ -2218,6 +2282,9 @@ class CampfireClient:
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
         channel_is_archived: bool = False,
+        active_bridges: Sequence[BridgeBadge | Mapping[str, Any]] = (),
+        known_campfire_handles: Sequence[str] | set[str] | frozenset[str] = (),
+        local_home_domain: str | None = None,
     ) -> list[DecryptedMessage]:
         page = await self.list_messages_page(
             channel_id,
@@ -2229,6 +2296,9 @@ class CampfireClient:
             skip_undecryptable=skip_undecryptable,
             auto_fetch_envelopes=auto_fetch_envelopes,
             channel_is_archived=channel_is_archived,
+            active_bridges=active_bridges,
+            known_campfire_handles=known_campfire_handles,
+            local_home_domain=local_home_domain,
         )
         return page.messages
 
@@ -2242,6 +2312,9 @@ class CampfireClient:
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
         channel_is_archived: bool = False,
+        active_bridges: Sequence[BridgeBadge | Mapping[str, Any]] = (),
+        known_campfire_handles: Sequence[str] | set[str] | frozenset[str] = (),
+        local_home_domain: str | None = None,
     ) -> AsyncIterator[DecryptedMessage]:
         """Yield decrypted messages from newest to oldest across paginated history."""
         if max_messages is not None and max_messages <= 0:
@@ -2264,6 +2337,9 @@ class CampfireClient:
                 skip_undecryptable=skip_undecryptable,
                 auto_fetch_envelopes=auto_fetch_envelopes,
                 channel_is_archived=channel_is_archived,
+                active_bridges=active_bridges,
+                known_campfire_handles=known_campfire_handles,
+                local_home_domain=local_home_domain,
             )
             for msg in page.messages:
                 yield msg
@@ -2287,6 +2363,9 @@ class CampfireClient:
         *,
         require_valid_signature: bool = True,
         channel_is_archived: bool = False,
+        active_bridges: Sequence[BridgeBadge | Mapping[str, Any]] = (),
+        known_campfire_handles: Sequence[str] | set[str] | frozenset[str] = (),
+        local_home_domain: str | None = None,
     ) -> DecryptedMessage:
         channel_id = str(row["channel_id"])
         epoch = int(row["epoch"])
@@ -2366,6 +2445,13 @@ class CampfireClient:
             edited_at=str(row["edited_at"]) if row.get("edited_at") else None,
             archived_origin=resolve_archived_origin(
                 env, channel_is_archived=channel_is_archived
+            ),
+            bridged_author=resolve_bridged_author(
+                author_id,
+                env.bridged_author,
+                active_bridges=tuple(active_bridges),
+                known_campfire_handles=known_campfire_handles,
+                local_home_domain=local_home_domain,
             ),
         )
 

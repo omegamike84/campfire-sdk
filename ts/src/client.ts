@@ -25,15 +25,20 @@ import {
   parseHearthStatus,
   parseHearthTrace,
   parseMessageEnvelope,
+  parseBridgeBadge,
   parseNotificationPreferences,
   parsePushSubscription,
   resolveArchivedOrigin,
+  resolveBridgedAuthor,
+  validateBridgedAuthor,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
   VALID_TRACE_KINDS,
   type ArchivedOrigin,
   type ArchiveSource,
   type AvatarResult,
+  type BridgeBadge,
+  type BridgedAuthor,
   type Channel,
   type ChannelTracesResponse,
   type CreateChannelOptions,
@@ -1637,7 +1642,13 @@ export class CampfireClient {
 
   async listChannels(): Promise<Channel[]> {
     const rows = await this.request<Channel[]>("GET", "/api/v1/channels");
-    return rows.map((r) => ({ ...r, is_archived: Boolean(r.is_archived ?? false) }));
+    return rows.map((r) => ({
+      ...r,
+      is_archived: Boolean(r.is_archived ?? false),
+      active_bridges: Array.isArray(r.active_bridges)
+        ? r.active_bridges.map(parseBridgeBadge).filter((b): b is BridgeBadge => Boolean(b))
+        : [],
+    }));
   }
 
   async createChannel(options: CreateChannelOptions): Promise<Channel> {
@@ -2561,7 +2572,13 @@ export class CampfireClient {
   async sendMessage(
     channelId: string,
     content: string | Embed | MessageEnvelope,
-    options: { epoch?: number; replyToId?: string | null; messageId?: string } = {},
+    options: {
+      epoch?: number;
+      replyToId?: string | null;
+      messageId?: string;
+      bridgedAuthor?: BridgedAuthor | null;
+      attachments?: Record<string, unknown>[] | null;
+    } = {},
   ): Promise<Record<string, unknown>> {
     if (!this.sigKeypair) {
       throw new CampfireClientError("sigKeypair is required to sign messages");
@@ -2581,12 +2598,32 @@ export class CampfireClient {
       }
     }
 
-    const env: MessageEnvelope =
+    const validatedBa = options.bridgedAuthor
+      ? validateBridgedAuthor(options.bridgedAuthor)
+      : undefined;
+    let env: MessageEnvelope =
       typeof content === "string"
-        ? buildTextEnvelope(content)
+        ? buildTextEnvelope(content, {
+            bridged_author: validatedBa,
+            attachments: options.attachments ?? undefined,
+          })
         : "kind" in content
           ? content
           : buildEmbedEnvelope(content);
+    if (typeof content !== "string" && (validatedBa || options.attachments !== undefined)) {
+      env = {
+        ...env,
+        ...(validatedBa ? { bridged_author: validatedBa } : {}),
+        ...(options.attachments !== undefined
+          ? {
+              attachments:
+                options.attachments === null
+                  ? undefined
+                  : options.attachments.map((a) => ({ ...a })),
+            }
+          : {}),
+      };
+    }
 
     const msgId = options.messageId ?? randomUUID();
     const encrypted = crypto.encryptMessage({
@@ -2791,7 +2828,13 @@ export class CampfireClient {
 
   async decryptMessagePayload(
     row: Record<string, any>,
-    options: { requireValidSignature?: boolean; channelIsArchived?: boolean } = {},
+    options: {
+      requireValidSignature?: boolean;
+      channelIsArchived?: boolean;
+      activeBridges?: readonly BridgeBadge[];
+      knownCampfireHandles?: Iterable<string>;
+      localHomeDomain?: string | null;
+    } = {},
   ): Promise<DecryptedMessage> {
     const requireValidSignature = options.requireValidSignature ?? true;
     const channelIsArchived = options.channelIsArchived ?? false;
@@ -2893,6 +2936,11 @@ export class CampfireClient {
       created_at: row.created_at ? String(row.created_at) : null,
       edited_at: row.edited_at ? String(row.edited_at) : null,
       archived_origin: resolveArchivedOrigin(env, channelIsArchived),
+      bridged_author: resolveBridgedAuthor(authorId, env.bridged_author, {
+        activeBridges: options.activeBridges,
+        knownCampfireHandles: options.knownCampfireHandles,
+        localHomeDomain: options.localHomeDomain,
+      }),
     };
   }
 
@@ -2969,7 +3017,13 @@ export class CampfireClient {
       }
       try {
         out.push(
-          await this.decryptMessagePayload(r, { requireValidSignature, channelIsArchived }),
+          await this.decryptMessagePayload(r, {
+            requireValidSignature,
+            channelIsArchived,
+            activeBridges: options.activeBridges,
+            knownCampfireHandles: options.knownCampfireHandles,
+            localHomeDomain: options.localHomeDomain,
+          }),
         );
       } catch (err) {
         if (err instanceof TofuKeyMismatchError) throw err;
@@ -3036,6 +3090,10 @@ export class CampfireClient {
       requireValidSignature?: boolean;
       skipUndecryptable?: boolean;
       autoFetchEnvelopes?: boolean;
+      channelIsArchived?: boolean;
+      activeBridges?: readonly BridgeBadge[];
+      knownCampfireHandles?: Iterable<string>;
+      localHomeDomain?: string | null;
     } = {},
   ): AsyncGenerator<DecryptedMessage> {
     const maxMessages = options.maxMessages;
@@ -3055,6 +3113,10 @@ export class CampfireClient {
         requireValidSignature: options.requireValidSignature,
         skipUndecryptable: options.skipUndecryptable,
         autoFetchEnvelopes: options.autoFetchEnvelopes,
+        channelIsArchived: options.channelIsArchived,
+        activeBridges: options.activeBridges,
+        knownCampfireHandles: options.knownCampfireHandles,
+        localHomeDomain: options.localHomeDomain,
       });
       for (const msg of page.messages) {
         yield msg;

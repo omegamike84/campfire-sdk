@@ -1,6 +1,6 @@
 """Campfire open-source E2EE Client & Bot SDK (Apache-2.0)."""
 
-from campfire_sdk import bip39, crypto
+from campfire_sdk import bip39, bridge, crypto
 from campfire_sdk.bot import BotContext, CampfireBot, parse_slash_text
 from campfire_sdk.client import (
     BotKeyBundle,
@@ -64,6 +64,7 @@ from campfire_sdk.models import (
     TOY_ACTIONS,
     TOY_IDS,
     VALID_ARCHIVE_SOURCES,
+    VALID_BRIDGE_NETWORKS,
     VALID_PRESENCE_STATES,
     VALID_PUSH_TRANSPORTS,
     VALID_TRACE_KINDS,
@@ -75,6 +76,9 @@ from campfire_sdk.models import (
     AvatarResult,
     BotCommandInvocation,
     BotInteraction,
+    BridgeBadge,
+    BridgedAuthor,
+    BridgeNetwork,
     CanonicalButtonStyle,
     CekEnvelope,
     Channel,
@@ -142,6 +146,7 @@ from campfire_sdk.models import (
     normalize_button_style,
     parse_message_envelope,
     resolve_archived_origin,
+    resolve_bridged_author,
 )
 
 __all__ = [
@@ -162,6 +167,7 @@ __all__ = [
     "TRACE_META_MIN_CIPHERTEXT_LEN",
     "TRACE_SIG_DOMAIN",
     "VALID_ARCHIVE_SOURCES",
+    "VALID_BRIDGE_NETWORKS",
     "VALID_PRESENCE_STATES",
     "VALID_PUSH_TRANSPORTS",
     "VALID_TRACE_KINDS",
@@ -176,6 +182,9 @@ __all__ = [
     "BotContext",
     "BotInteraction",
     "BotKeyBundle",
+    "BridgeBadge",
+    "BridgeNetwork",
+    "BridgedAuthor",
     "CampfireBot",
     "CampfireClient",
     "CampfireClientError",
@@ -249,6 +258,7 @@ __all__ = [
     "VerifiedServerCard",
     "WellKnownServerInfo",
     "bip39",
+    "bridge",
     "build_command_envelope",
     "build_embed_envelope",
     "build_interactive_envelope",
@@ -279,6 +289,7 @@ __all__ = [
     "parse_message_envelope",
     "parse_slash_text",
     "resolve_archived_origin",
+    "resolve_bridged_author",
     "sig_keygen_async",
     "sig_sign_async",
     "sig_verify_async",

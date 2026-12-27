@@ -12,6 +12,7 @@ from pathlib import Path
 
 from campfire_sdk import crypto
 from campfire_sdk.bot import CampfireBot
+from campfire_sdk.bridge.cli import run_bridge_from_config
 from campfire_sdk.client import CampfireClient
 from campfire_sdk.importers import (
     MAX_IMPORT_CHUNK_CHARS,
@@ -300,6 +301,13 @@ async def _cmd_import_archive(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_bridge_run(args: argparse.Namespace) -> int:
+    return await run_bridge_from_config(
+        args.config,
+        validate_only=bool(args.validate_only),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="campfire-sdk",
@@ -379,6 +387,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_token_args(p_imp)
 
+    p_br = sub.add_parser(
+        "bridge-run",
+        help="Run or validate the zero-knowledge external chat bridge sidecar",
+    )
+    p_br.add_argument("--config", required=True, help="Path to bridge JSON config file")
+    p_br.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Validate config JSON without connecting or requiring tokens",
+    )
+
     return parser
 
 
@@ -398,6 +417,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_bot_run(args))
     if args.command == "import-archive":
         return asyncio.run(_cmd_import_archive(args))
+    if args.command == "bridge-run":
+        return asyncio.run(_cmd_bridge_run(args))
     return 2
 
 
