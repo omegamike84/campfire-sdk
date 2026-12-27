@@ -20,8 +20,13 @@ import {
   buildTextEnvelope,
   buildToyEventEnvelope,
   encodeEnvelope,
+  parseHearthSpark,
+  parseHearthStatus,
   parseMessageEnvelope,
+  parseNotificationPreferences,
+  parsePushSubscription,
   VALID_PRESENCE_STATES,
+  VALID_PUSH_TRANSPORTS,
   type AvatarResult,
   type Channel,
   type CustomEmoji,
@@ -45,13 +50,19 @@ import {
   type GuestChannelLeaveResponse,
   type GuestExchangeResponse,
   type GuestPassportResponse,
+  type HearthSpark,
+  type HearthStatus,
   type IceServerConfig,
   type ListMessagesOptions,
+  type LitChannel,
   type MessageEnvelope,
   type MessageHistoryPage,
   type NexusDirectoryResponse,
   type NexusEdge,
+  type NotificationPreferences,
   type PresenceStatus,
+  type PushSubscription,
+  type PushTransport,
   type ReadState,
   type ServerCard,
   type ServerInfo,
@@ -3363,6 +3374,165 @@ export class CampfireClient {
       senderSig,
       senderIkSigPub: senderPub,
     });
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 10 Wave 2: Hearth Rituals & Push Wakeup
+  // ------------------------------------------------------------------
+
+  async getHearthStatus(): Promise<HearthStatus> {
+    const raw = await this.request<Record<string, any>>("GET", "/api/v1/hearth/status");
+    return parseHearthStatus(raw);
+  }
+
+  async lightSpark(
+    channelId: string,
+    options: {
+      ttlMinutes?: number;
+      sparkId?: string;
+      epoch?: number;
+      noteNonce?: string;
+      noteCiphertext?: string;
+      senderSig?: string;
+      senderDeviceId?: string;
+    } = {},
+  ): Promise<HearthSpark> {
+    const ttlMinutes = options.ttlMinutes ?? 20;
+    validatePositiveInt("ttlMinutes", ttlMinutes);
+    const body: Record<string, unknown> = {
+      channel_id: channelId,
+      ttl_minutes: ttlMinutes,
+    };
+    const noteFields = [options.noteNonce, options.noteCiphertext, options.senderSig];
+    if (noteFields.some((v) => v !== undefined)) {
+      if (!noteFields.every((v) => typeof v === "string" && v.length > 0)) {
+        throw new Error(
+          "noteNonce, noteCiphertext, and senderSig must all be provided together",
+        );
+      }
+      if (!options.sparkId) {
+        throw new Error("sparkId is required when attaching an encrypted spark note");
+      }
+      if (options.epoch === undefined) {
+        throw new Error("epoch is required when attaching an encrypted spark note");
+      }
+      validatePositiveInt("epoch", options.epoch);
+      body.spark_id = options.sparkId;
+      body.epoch = options.epoch;
+      body.note_nonce = options.noteNonce;
+      body.note_ciphertext = options.noteCiphertext;
+      body.sender_sig = options.senderSig;
+      const resolvedDeviceId = options.senderDeviceId ?? this.deviceId;
+      if (resolvedDeviceId) {
+        body.sender_device_id = resolvedDeviceId;
+      }
+    } else if (options.sparkId !== undefined) {
+      body.spark_id = options.sparkId;
+    }
+    const raw = await this.request<Record<string, any>>("POST", "/api/v1/hearth/sparks", {
+      body,
+    });
+    return parseHearthSpark(raw);
+  }
+
+  async extinguishSpark(): Promise<void> {
+    await this.request<void>("DELETE", "/api/v1/hearth/sparks/me");
+  }
+
+  async getVapidPublicKey(): Promise<string | null> {
+    const raw = await this.request<Record<string, any>>("GET", "/api/v1/push/vapid-public-key");
+    const key = raw.vapid_public_key ?? raw.public_key;
+    return key !== null && key !== undefined && String(key).length > 0 ? String(key) : null;
+  }
+
+  async getNotificationPreferences(): Promise<NotificationPreferences> {
+    const raw = await this.request<Record<string, any>>(
+      "GET",
+      "/api/v1/notifications/preferences",
+    );
+    return parseNotificationPreferences(raw);
+  }
+
+  async updateNotificationPreferences(prefs: {
+    pushEnabled?: boolean;
+    sparksEnabled?: boolean;
+    campfireLitEnabled?: boolean;
+    quietHoursStart?: string | null;
+    quietHoursEnd?: string | null;
+    timezone?: string;
+  }): Promise<NotificationPreferences> {
+    const body: Record<string, unknown> = {};
+    if (prefs.pushEnabled !== undefined) body.push_enabled = Boolean(prefs.pushEnabled);
+    if (prefs.sparksEnabled !== undefined) body.sparks_enabled = Boolean(prefs.sparksEnabled);
+    if (prefs.campfireLitEnabled !== undefined) {
+      body.campfire_lit_enabled = Boolean(prefs.campfireLitEnabled);
+    }
+    if (prefs.quietHoursStart !== undefined) body.quiet_hours_start = prefs.quietHoursStart;
+    if (prefs.quietHoursEnd !== undefined) body.quiet_hours_end = prefs.quietHoursEnd;
+    if (prefs.timezone !== undefined) body.timezone = prefs.timezone;
+    const raw = await this.request<Record<string, any>>(
+      "PATCH",
+      "/api/v1/notifications/preferences",
+      { body },
+    );
+    return parseNotificationPreferences(raw);
+  }
+
+  async listPushSubscriptions(): Promise<PushSubscription[]> {
+    const rows = await this.request<Record<string, any>[]>("GET", "/api/v1/push/subscriptions");
+    return rows.map(parsePushSubscription);
+  }
+
+  async registerPushSubscription(
+    endpoint: string,
+    options: {
+      transport?: PushTransport;
+      p256dh?: string | null;
+      auth?: string | null;
+      deviceId?: string | null;
+    } = {},
+  ): Promise<PushSubscription> {
+    const cleanedEndpoint = endpoint.trim();
+    if (!cleanedEndpoint) {
+      throw new Error("endpoint must be non-empty");
+    }
+    const transport = options.transport ?? "webpush";
+    if (!VALID_PUSH_TRANSPORTS.has(transport)) {
+      throw new Error(
+        `Invalid push transport '${String(transport)}'; expected one of ${[...VALID_PUSH_TRANSPORTS].sort().join(", ")}`,
+      );
+    }
+    const body: Record<string, unknown> = {
+      endpoint: cleanedEndpoint,
+      transport,
+    };
+    if (transport === "webpush") {
+      if (!options.p256dh || !options.auth) {
+        throw new Error("p256dh and auth are required for webpush subscriptions");
+      }
+      body.p256dh = options.p256dh;
+      body.auth = options.auth;
+    } else {
+      if (options.p256dh !== undefined && options.p256dh !== null) body.p256dh = options.p256dh;
+      if (options.auth !== undefined && options.auth !== null) body.auth = options.auth;
+    }
+    const resolvedDeviceId = options.deviceId !== undefined ? options.deviceId : this.deviceId;
+    if (resolvedDeviceId) {
+      body.device_id = resolvedDeviceId;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      "/api/v1/push/subscriptions",
+      { body },
+    );
+    return parsePushSubscription(raw);
+  }
+
+  async deletePushSubscription(subscriptionId: string): Promise<void> {
+    await this.request<void>(
+      "DELETE",
+      `/api/v1/push/subscriptions/${encodeURIComponent(subscriptionId)}`,
+    );
   }
 
   /** Connect to `WSS /api/v1/ws` using strict first-frame auth (never query-string). */

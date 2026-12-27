@@ -114,6 +114,8 @@ DEVICE_SELF_SIG_DOMAIN: Final[bytes] = b"campfire-device-sig-v1|"
 POLL_QUESTION_AAD_PREFIX: Final[bytes] = b"campfire-poll-q-aad-v1|"
 POLL_OPTION_AAD_PREFIX: Final[bytes] = b"campfire-poll-opt-aad-v1|"
 POLL_SIG_DOMAIN: Final[bytes] = b"campfire-poll-sig-v1|"
+SPARK_NOTE_AAD_PREFIX: Final[bytes] = b"campfire-spark-note-v1|"
+SPARK_SIG_DOMAIN: Final[bytes] = b"campfire-spark-sig-v1|"
 EMOJI_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-emoji-blob-aad-v1|"
 EMOJI_FEK_AAD_PREFIX: Final[bytes] = b"campfire-emoji-fek-aad-v1|"
 EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
@@ -2409,6 +2411,141 @@ class EncryptedP2pSignal:
     ciphertext: bytes  # 16..32768 B
     sender_sig: bytes  # 3373 B
     aad: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedSparkNote:
+    """AES-256-GCM encrypted and Hybrid PQ-signed Hearth spark status note."""
+
+    nonce: bytes  # 12 B
+    ciphertext: bytes  # plaintext_len + 16 B GCM tag
+    sender_sig: bytes  # 3373 B
+    aad: bytes
+
+
+def _norm_spark_id(value: str | bytes, field_name: str) -> str:
+    raw = _to_utf8_no_pipe(value, field_name)
+    norm = raw.decode("utf-8").lower()
+    if not norm:
+        raise ValueError(f"{field_name} must be non-empty")
+    return norm
+
+
+def build_spark_note_aad(
+    channel_id: str | bytes,
+    spark_id: str | bytes,
+    user_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AAD for a Hearth spark note.
+
+    Format: ``campfire-spark-note-v1|<channel_id>|<spark_id>|<user_id>|<epoch>``
+    with lowercase UUIDs, no ``|`` in any field, and ``epoch >= 1``.
+    """
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
+    ch = _norm_spark_id(channel_id, "channel_id").encode("utf-8")
+    sid = _norm_spark_id(spark_id, "spark_id").encode("utf-8")
+    uid = _norm_spark_id(user_id, "user_id").encode("utf-8")
+    return (
+        SPARK_NOTE_AAD_PREFIX
+        + ch
+        + b"|"
+        + sid
+        + b"|"
+        + uid
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def encrypt_spark_note(
+    *,
+    cek: bytes,
+    channel_id: str | bytes,
+    spark_id: str | bytes,
+    user_id: str | bytes,
+    epoch: int,
+    note_text: str,
+    sender_ik_sig_priv: bytes,
+    nonce: bytes | None = None,
+) -> EncryptedSparkNote:
+    """Encrypt and Hybrid PQ-sign a Hearth spark status note."""
+    if not isinstance(note_text, str):
+        raise TypeError(f"note_text must be str, got {type(note_text).__name__}")
+    iv = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    norm_spark_id = _norm_spark_id(spark_id, "spark_id")
+    aad = build_spark_note_aad(channel_id, norm_spark_id, user_id, epoch)
+    plaintext = json.dumps(
+        {"v": 1, "note": note_text},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    k_obj = derive_object_key(cek, iv, norm_spark_id)
+    ct = aead_encrypt(k_obj, iv, plaintext, aad)
+    sender_sig = sig_sign(
+        sender_ik_sig_priv,
+        aad + b"|" + iv + ct,
+        domain_prefix=SPARK_SIG_DOMAIN,
+    )
+    return EncryptedSparkNote(nonce=iv, ciphertext=ct, sender_sig=sender_sig, aad=aad)
+
+
+def decrypt_spark_note(
+    *,
+    cek: bytes,
+    channel_id: str | bytes,
+    spark_id: str | bytes,
+    user_id: str | bytes,
+    epoch: int,
+    nonce: bytes,
+    ciphertext: bytes,
+    sender_sig: bytes,
+    sender_ik_sig_pub: bytes,
+) -> str:
+    """Verify Hybrid PQ ``sender_sig`` BEFORE decrypting a Hearth spark note (fail-closed)."""
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise DecryptionError(
+            f"spark note nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(nonce)}"
+        )
+    if len(ciphertext) < AES256GCM_TAG_LEN:
+        raise DecryptionError("spark note ciphertext shorter than 16-byte GCM tag")
+    if len(sender_sig) != HYBRID_SIG_LEN:
+        raise DecryptionError(
+            f"spark note sender_sig must be {HYBRID_SIG_LEN} bytes, got {len(sender_sig)}"
+        )
+    if len(sender_ik_sig_pub) != HYBRID_SIG_PUB_LEN:
+        raise DecryptionError(
+            f"sender_ik_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes, got {len(sender_ik_sig_pub)}"
+        )
+    try:
+        norm_spark_id = _norm_spark_id(spark_id, "spark_id")
+        aad = build_spark_note_aad(channel_id, norm_spark_id, user_id, epoch)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise DecryptionError(str(exc)) from exc
+    if not sig_verify(
+        sender_ik_sig_pub,
+        aad + b"|" + nonce + ciphertext,
+        sender_sig,
+        domain_prefix=SPARK_SIG_DOMAIN,
+    ):
+        raise DecryptionError("Invalid hybrid sender_sig over spark note")
+    k_obj = derive_object_key(cek, nonce, norm_spark_id)
+    plaintext = aead_decrypt(k_obj, nonce, ciphertext, aad)
+    try:
+        payload = json.loads(plaintext.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DecryptionError("spark note plaintext is not valid UTF-8 JSON") from exc
+    if (
+        not isinstance(payload, dict)
+        or isinstance(payload.get("v"), bool)
+        or payload.get("v") != 1
+        or not isinstance(payload.get("note"), str)
+    ):
+        raise DecryptionError("spark note payload must be a v=1 JSON object with string 'note'")
+    return payload["note"]
 
 
 def build_attachment_aad(

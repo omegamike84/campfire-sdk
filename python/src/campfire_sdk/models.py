@@ -1419,3 +1419,162 @@ class P2pFileOffer:
             mime=str(data.get("mime", "application/octet-stream")),
             chunk_size=int(data.get("chunk_size", 65536)),
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 Wave 2: Hearth Rituals & Push Wakeup Models
+# ---------------------------------------------------------------------------
+
+PushTransport = Literal["webpush", "unifiedpush"]
+VALID_PUSH_TRANSPORTS: frozenset[str] = frozenset({"webpush", "unifiedpush"})
+
+
+@dataclass(frozen=True, slots=True)
+class HearthSpark:
+    """A time-bounded 'Light a Spark' gathering signal with optional E2EE note."""
+
+    spark_id: str
+    user_id: str
+    channel_id: str
+    sender_device_id: str | None = None
+    epoch: int | None = None
+    note_nonce: str | None = None
+    note_ciphertext: str | None = None
+    sender_sig: str | None = None
+    expires_at: str = ""
+    created_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HearthSpark:
+        raw_epoch = data.get("epoch")
+        return cls(
+            spark_id=str(data["spark_id"]),
+            user_id=str(data["user_id"]),
+            channel_id=str(data["channel_id"]),
+            sender_device_id=(
+                str(data["sender_device_id"])
+                if data.get("sender_device_id") is not None
+                else None
+            ),
+            epoch=int(raw_epoch) if raw_epoch is not None else None,
+            note_nonce=(
+                str(data["note_nonce"]) if data.get("note_nonce") is not None else None
+            ),
+            note_ciphertext=(
+                str(data["note_ciphertext"]) if data.get("note_ciphertext") is not None else None
+            ),
+            sender_sig=(
+                str(data["sender_sig"]) if data.get("sender_sig") is not None else None
+            ),
+            expires_at=str(data.get("expires_at", "")),
+            created_at=str(data.get("created_at", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LitChannel:
+    """Coarse Hearth activity summary for a channel."""
+
+    channel_id: str
+    spark_count: int = 0
+    participant_count: int = 0
+    is_lit: bool = False
+    ember_warmth: float = 0.0
+    lit_since: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LitChannel:
+        return cls(
+            channel_id=str(data["channel_id"]),
+            spark_count=int(data.get("spark_count", 0)),
+            participant_count=int(data.get("participant_count", 0)),
+            is_lit=bool(data.get("is_lit", False)),
+            ember_warmth=float(data.get("ember_warmth", 0.0)),
+            lit_since=str(data["lit_since"]) if data.get("lit_since") is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HearthStatus:
+    """Snapshot returned by ``GET /api/v1/hearth/status``."""
+
+    sparks: tuple[HearthSpark, ...] = ()
+    lit_channels: tuple[LitChannel, ...] = ()
+    lit_threshold: int = 2
+    my_spark: HearthSpark | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HearthStatus:
+        raw_my = data.get("my_spark")
+        return cls(
+            sparks=tuple(
+                HearthSpark.from_dict(s)
+                for s in data.get("sparks", ())
+                if isinstance(s, Mapping)
+            ),
+            lit_channels=tuple(
+                LitChannel.from_dict(c)
+                for c in data.get("lit_channels", ())
+                if isinstance(c, Mapping)
+            ),
+            lit_threshold=int(data.get("lit_threshold", 2)),
+            my_spark=HearthSpark.from_dict(raw_my) if isinstance(raw_my, Mapping) else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationPreferences:
+    """Per-user push wakeup opt-in and quiet-hours settings."""
+
+    push_enabled: bool = False
+    sparks_enabled: bool = True
+    campfire_lit_enabled: bool = True
+    quiet_hours_start: str | None = None
+    quiet_hours_end: str | None = None
+    timezone: str = "UTC"
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NotificationPreferences:
+        return cls(
+            push_enabled=bool(data.get("push_enabled", False)),
+            sparks_enabled=bool(data.get("sparks_enabled", True)),
+            campfire_lit_enabled=bool(data.get("campfire_lit_enabled", True)),
+            quiet_hours_start=(
+                str(data["quiet_hours_start"])
+                if data.get("quiet_hours_start") is not None
+                else None
+            ),
+            quiet_hours_end=(
+                str(data["quiet_hours_end"])
+                if data.get("quiet_hours_end") is not None
+                else None
+            ),
+            timezone=str(data.get("timezone", "UTC")),
+            updated_at=str(data.get("updated_at", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PushSubscription:
+    """Registered WebPush (RFC 8291/8292) or UnifiedPush wakeup endpoint."""
+
+    subscription_id: str
+    endpoint: str
+    transport: str = "webpush"
+    device_id: str | None = None
+    created_at: str = ""
+    last_used_at: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PushSubscription:
+        return cls(
+            subscription_id=str(data["subscription_id"]),
+            endpoint=str(data["endpoint"]),
+            transport=str(data.get("transport", "webpush")),
+            device_id=str(data["device_id"]) if data.get("device_id") is not None else None,
+            created_at=str(data.get("created_at", "")),
+            last_used_at=(
+                str(data["last_used_at"]) if data.get("last_used_at") is not None else None
+            ),
+        )

@@ -25,6 +25,7 @@ import websockets
 from campfire_sdk import crypto
 from campfire_sdk.models import (
     VALID_PRESENCE_STATES,
+    VALID_PUSH_TRANSPORTS,
     AvatarPreset,
     AvatarResult,
     CekEnvelope,
@@ -51,12 +52,17 @@ from campfire_sdk.models import (
     GuestChannelSummary,
     GuestExchangeResponse,
     GuestPassportResponse,
+    HearthSpark,
+    HearthStatus,
     IceServerConfig,
     MessageEnvelope,
     MessageHistoryPage,
     NexusDirectoryResponse,
     NexusEdge,
+    NotificationPreferences,
     PresenceStatus,
+    PushSubscription,
+    PushTransport,
     ReadState,
     ServerCard,
     ServerInfo,
@@ -95,6 +101,7 @@ DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE = 2048
 _GLOBAL_CEK_ROTATION_REASONS = frozenset(
     {"device_revoked", "ban", "member_deleted", "identity_reset"}
 )
+_UNSET: Any = object()
 
 
 def _validate_positive_int(name: str, value: int) -> int:
@@ -3234,6 +3241,163 @@ class CampfireClient:
             ciphertext=ciphertext,
             sender_sig=sender_sig,
             sender_ik_sig_pub=resolved_pub,
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 10 Wave 2: Hearth Rituals & Push Wakeup
+    # ------------------------------------------------------------------
+
+    async def get_hearth_status(self) -> HearthStatus:
+        """Return active Hearth sparks and lit-channel ember status."""
+        data = (await self._request("GET", "/api/v1/hearth/status")).json()
+        return HearthStatus.from_dict(data)
+
+    async def light_spark(
+        self,
+        channel_id: str,
+        *,
+        ttl_minutes: int = 20,
+        spark_id: str | None = None,
+        epoch: int | None = None,
+        note_nonce: str | None = None,
+        note_ciphertext: str | None = None,
+        sender_sig: str | None = None,
+        sender_device_id: str | None = None,
+    ) -> HearthSpark:
+        """Light or refresh the caller's Spark gathering signal.
+
+        When supplying an E2EE status note, pass pre-encrypted fields produced by
+        ``crypto.encrypt_spark_note(...)`` (``spark_id``, ``epoch``, ``note_nonce``,
+        ``note_ciphertext``, ``sender_sig``). Plaintext notes never leave the client.
+        """
+        _validate_positive_int("ttl_minutes", ttl_minutes)
+        body: dict[str, Any] = {
+            "channel_id": channel_id,
+            "ttl_minutes": ttl_minutes,
+        }
+        note_fields = (note_nonce, note_ciphertext, sender_sig)
+        if any(f is not None for f in note_fields):
+            if not all(isinstance(f, str) and f for f in note_fields):
+                raise ValueError(
+                    "note_nonce, note_ciphertext, and sender_sig must all be provided together"
+                )
+            if not spark_id:
+                raise ValueError("spark_id is required when attaching an encrypted spark note")
+            if epoch is None:
+                raise ValueError("epoch is required when attaching an encrypted spark note")
+            _validate_positive_int("epoch", epoch)
+            resolved_device_id = sender_device_id or self.device_id
+            body["spark_id"] = spark_id
+            body["epoch"] = epoch
+            body["note_nonce"] = note_nonce
+            body["note_ciphertext"] = note_ciphertext
+            body["sender_sig"] = sender_sig
+            if resolved_device_id:
+                body["sender_device_id"] = resolved_device_id
+        elif spark_id is not None:
+            body["spark_id"] = spark_id
+        data = (
+            await self._request("POST", "/api/v1/hearth/sparks", json_body=body)
+        ).json()
+        return HearthSpark.from_dict(data)
+
+    async def extinguish_spark(self) -> None:
+        """Extinguish the caller's active Spark gathering signal."""
+        await self._request("DELETE", "/api/v1/hearth/sparks/me")
+
+    async def get_vapid_public_key(self) -> str | None:
+        """Return the server's VAPID public key (base64url) if WebPush is configured."""
+        data = (await self._request("GET", "/api/v1/push/vapid-public-key")).json()
+        raw = data.get("vapid_public_key")
+        if raw is None:
+            raw = data.get("public_key")
+        return str(raw) if raw is not None and str(raw) else None
+
+    async def get_notification_preferences(self) -> NotificationPreferences:
+        """Return the caller's push wakeup and quiet-hours preferences."""
+        data = (await self._request("GET", "/api/v1/notifications/preferences")).json()
+        return NotificationPreferences.from_dict(data)
+
+    async def update_notification_preferences(
+        self,
+        *,
+        push_enabled: bool | None = _UNSET,
+        sparks_enabled: bool | None = _UNSET,
+        campfire_lit_enabled: bool | None = _UNSET,
+        quiet_hours_start: str | None = _UNSET,
+        quiet_hours_end: str | None = _UNSET,
+        timezone: str | None = _UNSET,
+    ) -> NotificationPreferences:
+        """Update one or more notification preference fields (zero-metadata push)."""
+        body: dict[str, Any] = {}
+        if push_enabled is not _UNSET and push_enabled is not None:
+            body["push_enabled"] = bool(push_enabled)
+        if sparks_enabled is not _UNSET and sparks_enabled is not None:
+            body["sparks_enabled"] = bool(sparks_enabled)
+        if campfire_lit_enabled is not _UNSET and campfire_lit_enabled is not None:
+            body["campfire_lit_enabled"] = bool(campfire_lit_enabled)
+        if quiet_hours_start is not _UNSET:
+            body["quiet_hours_start"] = quiet_hours_start
+        if quiet_hours_end is not _UNSET:
+            body["quiet_hours_end"] = quiet_hours_end
+        if timezone is not _UNSET and timezone is not None:
+            body["timezone"] = timezone
+        data = (
+            await self._request(
+                "PATCH", "/api/v1/notifications/preferences", json_body=body
+            )
+        ).json()
+        return NotificationPreferences.from_dict(data)
+
+    async def list_push_subscriptions(self) -> list[PushSubscription]:
+        """List push wakeup subscriptions registered for the caller."""
+        rows = (await self._request("GET", "/api/v1/push/subscriptions")).json()
+        return [PushSubscription.from_dict(r) for r in rows]
+
+    async def register_push_subscription(
+        self,
+        endpoint: str,
+        *,
+        transport: PushTransport = "webpush",
+        p256dh: str | None = None,
+        auth: str | None = None,
+        device_id: str | None = None,
+    ) -> PushSubscription:
+        """Register a WebPush (RFC 8291/8292) or UnifiedPush wakeup endpoint."""
+        cleaned_endpoint = endpoint.strip()
+        if not cleaned_endpoint:
+            raise ValueError("endpoint must be non-empty")
+        if transport not in VALID_PUSH_TRANSPORTS:
+            raise ValueError(
+                f"Invalid push transport {transport!r}; "
+                f"expected one of {sorted(VALID_PUSH_TRANSPORTS)}"
+            )
+        body: dict[str, Any] = {
+            "endpoint": cleaned_endpoint,
+            "transport": transport,
+        }
+        if transport == "webpush":
+            if not p256dh or not auth:
+                raise ValueError("p256dh and auth are required for webpush subscriptions")
+            body["p256dh"] = p256dh
+            body["auth"] = auth
+        else:
+            if p256dh is not None:
+                body["p256dh"] = p256dh
+            if auth is not None:
+                body["auth"] = auth
+        resolved_device_id = device_id if device_id is not None else self.device_id
+        if resolved_device_id:
+            body["device_id"] = resolved_device_id
+        data = (
+            await self._request("POST", "/api/v1/push/subscriptions", json_body=body)
+        ).json()
+        return PushSubscription.from_dict(data)
+
+    async def delete_push_subscription(self, subscription_id: str) -> None:
+        """Remove a registered push wakeup subscription."""
+        await self._request(
+            "DELETE", f"/api/v1/push/subscriptions/{quote(subscription_id, safe='')}"
         )
 
     # ------------------------------------------------------------------

@@ -85,6 +85,8 @@ export const DEVICE_SELF_SIG_DOMAIN = Buffer.from("campfire-device-sig-v1|", "ut
 export const POLL_QUESTION_AAD_PREFIX = Buffer.from("campfire-poll-q-aad-v1|", "utf8");
 export const POLL_OPTION_AAD_PREFIX = Buffer.from("campfire-poll-opt-aad-v1|", "utf8");
 export const POLL_SIG_DOMAIN = Buffer.from("campfire-poll-sig-v1|", "utf8");
+export const SPARK_NOTE_AAD_PREFIX = Buffer.from("campfire-spark-note-v1|", "utf8");
+export const SPARK_SIG_DOMAIN = Buffer.from("campfire-spark-sig-v1|", "utf8");
 export const EMOJI_BLOB_AAD_PREFIX = Buffer.from("campfire-emoji-blob-aad-v1|", "utf8");
 export const EMOJI_FEK_AAD_PREFIX = Buffer.from("campfire-emoji-fek-aad-v1|", "utf8");
 export const EMOJI_SIG_DOMAIN = Buffer.from("campfire-emoji-sig-v1|", "utf8");
@@ -1966,6 +1968,145 @@ export interface EncryptedP2pSignal {
   ciphertext: Buffer;
   senderSig: Buffer;
   aad: Buffer;
+}
+
+export interface EncryptedSparkNote {
+  nonce: Buffer;
+  ciphertext: Buffer;
+  senderSig: Buffer;
+  aad: Buffer;
+}
+
+function normSparkId(value: string | Uint8Array, fieldName: string): string {
+  const buf = toUtf8NoPipe(value, fieldName);
+  const norm = buf.toString("utf8").toLowerCase();
+  if (!norm) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return norm;
+}
+
+export function buildSparkNoteAad(
+  channelId: string | Uint8Array,
+  sparkId: string | Uint8Array,
+  userId: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be an integer >= 1, got ${String(epoch)}`);
+  }
+  const ch = Buffer.from(normSparkId(channelId, "channel_id"), "utf8");
+  const sid = Buffer.from(normSparkId(sparkId, "spark_id"), "utf8");
+  const uid = Buffer.from(normSparkId(userId, "user_id"), "utf8");
+  return Buffer.concat([
+    SPARK_NOTE_AAD_PREFIX,
+    ch,
+    PIPE_BYTE,
+    sid,
+    PIPE_BYTE,
+    uid,
+    PIPE_BYTE,
+    Buffer.from(String(epoch), "ascii"),
+  ]);
+}
+
+export function encryptSparkNote(params: {
+  cek: Uint8Array;
+  channelId: string | Uint8Array;
+  sparkId: string | Uint8Array;
+  userId: string | Uint8Array;
+  epoch: number;
+  noteText: string;
+  senderIkSigPriv: Uint8Array;
+  nonce?: Uint8Array;
+}): EncryptedSparkNote {
+  if (typeof params.noteText !== "string") {
+    throw new TypeError(`noteText must be string, got ${typeof params.noteText}`);
+  }
+  const nonce = params.nonce
+    ? Buffer.from(params.nonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
+  }
+  const normSid = normSparkId(params.sparkId, "spark_id");
+  const aad = buildSparkNoteAad(params.channelId, normSid, params.userId, params.epoch);
+  const plaintext = Buffer.from(JSON.stringify({ v: 1, note: params.noteText }), "utf8");
+  const kObj = deriveObjectKey(params.cek, nonce, normSid);
+  const ciphertext = aeadEncrypt(kObj, nonce, plaintext, aad);
+  const senderSig = sigSign(
+    params.senderIkSigPriv,
+    Buffer.concat([aad, PIPE_BYTE, nonce, ciphertext]),
+    SPARK_SIG_DOMAIN,
+  );
+  return { nonce, ciphertext, senderSig, aad };
+}
+
+export function decryptSparkNote(params: {
+  cek: Uint8Array;
+  channelId: string | Uint8Array;
+  sparkId: string | Uint8Array;
+  userId: string | Uint8Array;
+  epoch: number;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
+  senderSig: Uint8Array;
+  senderIkSigPub: Uint8Array;
+}): string {
+  if (params.nonce.length !== AES256GCM_NONCE_LEN) {
+    throw new DecryptionError(
+      `spark note nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${params.nonce.length}`,
+    );
+  }
+  if (params.ciphertext.length < AES256GCM_TAG_LEN) {
+    throw new DecryptionError("spark note ciphertext shorter than 16-byte GCM tag");
+  }
+  if (params.senderSig.length !== HYBRID_SIG_LEN) {
+    throw new DecryptionError(
+      `spark note senderSig must be ${HYBRID_SIG_LEN} bytes, got ${params.senderSig.length}`,
+    );
+  }
+  if (params.senderIkSigPub.length !== HYBRID_SIG_PUB_LEN) {
+    throw new DecryptionError(
+      `senderIkSigPub must be ${HYBRID_SIG_PUB_LEN} bytes, got ${params.senderIkSigPub.length}`,
+    );
+  }
+  let normSid: string;
+  let aad: Buffer;
+  try {
+    normSid = normSparkId(params.sparkId, "spark_id");
+    aad = buildSparkNoteAad(params.channelId, normSid, params.userId, params.epoch);
+  } catch (err) {
+    throw new DecryptionError(err instanceof Error ? err.message : String(err));
+  }
+  if (
+    !sigVerify(
+      params.senderIkSigPub,
+      Buffer.concat([aad, PIPE_BYTE, params.nonce, params.ciphertext]),
+      params.senderSig,
+      SPARK_SIG_DOMAIN,
+    )
+  ) {
+    throw new DecryptionError("Invalid hybrid sender_sig over spark note");
+  }
+  const kObj = deriveObjectKey(params.cek, params.nonce, normSid);
+  const plaintext = aeadDecrypt(kObj, params.nonce, params.ciphertext, aad);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(plaintext.toString("utf8"));
+  } catch {
+    throw new DecryptionError("spark note plaintext is not valid UTF-8 JSON");
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    (parsed as Record<string, unknown>).v !== 1 ||
+    typeof (parsed as Record<string, unknown>).note !== "string"
+  ) {
+    throw new DecryptionError("spark note payload must be a v=1 JSON object with string 'note'");
+  }
+  return (parsed as { v: number; note: string }).note;
 }
 
 export function buildEmojiBlobAad(

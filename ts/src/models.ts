@@ -1180,3 +1180,153 @@ export function validateP2pFileOffer(offer: P2pFileOffer): void {
     throw new Error("P2pFileOffer.file_key_b64 must be non-empty");
   }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 10 Wave 2: Hearth Rituals & Push Wakeup Models
+// ---------------------------------------------------------------------------
+
+export type PushTransport = "webpush" | "unifiedpush";
+export const VALID_PUSH_TRANSPORTS: ReadonlySet<string> = new Set(["webpush", "unifiedpush"]);
+
+export interface HearthSpark {
+  spark_id: string;
+  user_id: string;
+  channel_id: string;
+  sender_device_id: string | null;
+  epoch: number | null;
+  note_nonce: string | null;
+  note_ciphertext: string | null;
+  sender_sig: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface LitChannel {
+  channel_id: string;
+  spark_count: number;
+  participant_count: number;
+  is_lit: boolean;
+  ember_warmth: number;
+  lit_since: string | null;
+}
+
+export interface HearthStatus {
+  sparks: HearthSpark[];
+  lit_channels: LitChannel[];
+  lit_threshold: number;
+  my_spark: HearthSpark | null;
+}
+
+export interface NotificationPreferences {
+  push_enabled: boolean;
+  sparks_enabled: boolean;
+  campfire_lit_enabled: boolean;
+  quiet_hours_start: string | null;
+  quiet_hours_end: string | null;
+  timezone: string;
+  updated_at: string;
+}
+
+export interface PushSubscription {
+  subscription_id: string;
+  endpoint: string;
+  transport: string;
+  device_id: string | null;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export function parseHearthSpark(raw: Record<string, any>): HearthSpark {
+  return {
+    spark_id: String(raw.spark_id),
+    user_id: String(raw.user_id),
+    channel_id: String(raw.channel_id),
+    sender_device_id:
+      raw.sender_device_id !== null && raw.sender_device_id !== undefined
+        ? String(raw.sender_device_id)
+        : null,
+    epoch:
+      raw.epoch !== null && raw.epoch !== undefined ? Number(raw.epoch) : null,
+    note_nonce:
+      raw.note_nonce !== null && raw.note_nonce !== undefined
+        ? String(raw.note_nonce)
+        : null,
+    note_ciphertext:
+      raw.note_ciphertext !== null && raw.note_ciphertext !== undefined
+        ? String(raw.note_ciphertext)
+        : null,
+    sender_sig:
+      raw.sender_sig !== null && raw.sender_sig !== undefined
+        ? String(raw.sender_sig)
+        : null,
+    expires_at: String(raw.expires_at ?? ""),
+    created_at: String(raw.created_at ?? ""),
+  };
+}
+
+export function parseLitChannel(raw: Record<string, any>): LitChannel {
+  return {
+    channel_id: String(raw.channel_id),
+    spark_count: Number(raw.spark_count ?? 0),
+    participant_count: Number(raw.participant_count ?? 0),
+    is_lit: Boolean(raw.is_lit ?? false),
+    ember_warmth: Number(raw.ember_warmth ?? 0),
+    lit_since:
+      raw.lit_since !== null && raw.lit_since !== undefined ? String(raw.lit_since) : null,
+  };
+}
+
+export function parseHearthStatus(raw: Record<string, any>): HearthStatus {
+  return {
+    sparks: Array.isArray(raw.sparks)
+      ? raw.sparks
+          .filter((s: unknown): s is Record<string, any> => Boolean(s && typeof s === "object"))
+          .map(parseHearthSpark)
+      : [],
+    lit_channels: Array.isArray(raw.lit_channels)
+      ? raw.lit_channels
+          .filter((c: unknown): c is Record<string, any> => Boolean(c && typeof c === "object"))
+          .map(parseLitChannel)
+      : [],
+    lit_threshold: Number(raw.lit_threshold ?? 2),
+    my_spark:
+      raw.my_spark && typeof raw.my_spark === "object"
+        ? parseHearthSpark(raw.my_spark as Record<string, any>)
+        : null,
+  };
+}
+
+export function parseNotificationPreferences(
+  raw: Record<string, any>,
+): NotificationPreferences {
+  return {
+    push_enabled: Boolean(raw.push_enabled ?? false),
+    sparks_enabled: Boolean(raw.sparks_enabled ?? true),
+    campfire_lit_enabled: Boolean(raw.campfire_lit_enabled ?? true),
+    quiet_hours_start:
+      raw.quiet_hours_start !== null && raw.quiet_hours_start !== undefined
+        ? String(raw.quiet_hours_start)
+        : null,
+    quiet_hours_end:
+      raw.quiet_hours_end !== null && raw.quiet_hours_end !== undefined
+        ? String(raw.quiet_hours_end)
+        : null,
+    timezone: String(raw.timezone ?? "UTC"),
+    updated_at: String(raw.updated_at ?? ""),
+  };
+}
+
+export function parsePushSubscription(raw: Record<string, any>): PushSubscription {
+  return {
+    subscription_id: String(raw.subscription_id),
+    endpoint: String(raw.endpoint),
+    transport: String(raw.transport ?? "webpush"),
+    device_id:
+      raw.device_id !== null && raw.device_id !== undefined ? String(raw.device_id) : null,
+    created_at: String(raw.created_at ?? ""),
+    last_used_at:
+      raw.last_used_at !== null && raw.last_used_at !== undefined
+        ? String(raw.last_used_at)
+        : null,
+  };
+}
