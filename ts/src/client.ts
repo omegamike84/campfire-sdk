@@ -3417,7 +3417,7 @@ export class CampfireClient {
         throw new Error("epoch is required when attaching an encrypted spark note");
       }
       validatePositiveInt("epoch", options.epoch);
-      body.spark_id = options.sparkId;
+      body.id = options.sparkId;
       body.epoch = options.epoch;
       body.note_nonce = options.noteNonce;
       body.note_ciphertext = options.noteCiphertext;
@@ -3427,34 +3427,42 @@ export class CampfireClient {
         body.sender_device_id = resolvedDeviceId;
       }
     } else if (options.sparkId !== undefined) {
-      body.spark_id = options.sparkId;
+      body.id = options.sparkId;
     }
-    const raw = await this.request<Record<string, any>>("POST", "/api/v1/hearth/sparks", {
+    const raw = await this.request<Record<string, any>>("POST", "/api/v1/sparks", {
       body,
     });
     return parseHearthSpark(raw);
   }
 
   async extinguishSpark(): Promise<void> {
-    await this.request<void>("DELETE", "/api/v1/hearth/sparks/me");
+    await this.request<void>("DELETE", "/api/v1/sparks/me");
   }
 
   async getVapidPublicKey(): Promise<string | null> {
     const raw = await this.request<Record<string, any>>("GET", "/api/v1/push/vapid-public-key");
-    const key = raw.vapid_public_key ?? raw.public_key;
+    const key = raw.public_key_b64url ?? raw.vapid_public_key ?? raw.public_key;
     return key !== null && key !== undefined && String(key).length > 0 ? String(key) : null;
   }
 
   async getNotificationPreferences(): Promise<NotificationPreferences> {
     const raw = await this.request<Record<string, any>>(
       "GET",
-      "/api/v1/notifications/preferences",
+      "/api/v1/push/preferences",
     );
     return parseNotificationPreferences(raw);
   }
 
   async updateNotificationPreferences(prefs: {
     pushEnabled?: boolean;
+    notifySparks?: boolean;
+    notifyCampfireLit?: boolean;
+    notifyDmMessages?: boolean;
+    notifyDmCalls?: boolean;
+    campfireLitThreshold?: number;
+    quietHoursEnabled?: boolean;
+    quietHoursStartMin?: number;
+    quietHoursEndMin?: number;
     sparksEnabled?: boolean;
     campfireLitEnabled?: boolean;
     quietHoursStart?: string | null;
@@ -3463,16 +3471,33 @@ export class CampfireClient {
   }): Promise<NotificationPreferences> {
     const body: Record<string, unknown> = {};
     if (prefs.pushEnabled !== undefined) body.push_enabled = Boolean(prefs.pushEnabled);
-    if (prefs.sparksEnabled !== undefined) body.sparks_enabled = Boolean(prefs.sparksEnabled);
-    if (prefs.campfireLitEnabled !== undefined) {
-      body.campfire_lit_enabled = Boolean(prefs.campfireLitEnabled);
+    const effSparks = prefs.notifySparks ?? prefs.sparksEnabled;
+    if (effSparks !== undefined) body.notify_sparks = Boolean(effSparks);
+    const effLit = prefs.notifyCampfireLit ?? prefs.campfireLitEnabled;
+    if (effLit !== undefined) body.notify_campfire_lit = Boolean(effLit);
+    if (prefs.notifyDmMessages !== undefined) body.notify_dm_messages = Boolean(prefs.notifyDmMessages);
+    if (prefs.notifyDmCalls !== undefined) body.notify_dm_calls = Boolean(prefs.notifyDmCalls);
+    if (prefs.campfireLitThreshold !== undefined) {
+      body.campfire_lit_threshold = Math.trunc(prefs.campfireLitThreshold);
     }
-    if (prefs.quietHoursStart !== undefined) body.quiet_hours_start = prefs.quietHoursStart;
-    if (prefs.quietHoursEnd !== undefined) body.quiet_hours_end = prefs.quietHoursEnd;
-    if (prefs.timezone !== undefined) body.timezone = prefs.timezone;
+    if (prefs.quietHoursEnabled !== undefined) {
+      body.quiet_hours_enabled = Boolean(prefs.quietHoursEnabled);
+    }
+    if (prefs.quietHoursStartMin !== undefined) {
+      body.quiet_hours_start_min = Math.trunc(prefs.quietHoursStartMin);
+    } else if (typeof prefs.quietHoursStart === "string" && prefs.quietHoursStart.includes(":")) {
+      const [hh, mm] = prefs.quietHoursStart.split(":");
+      body.quiet_hours_start_min = Number.parseInt(hh, 10) * 60 + Number.parseInt(mm, 10);
+    }
+    if (prefs.quietHoursEndMin !== undefined) {
+      body.quiet_hours_end_min = Math.trunc(prefs.quietHoursEndMin);
+    } else if (typeof prefs.quietHoursEnd === "string" && prefs.quietHoursEnd.includes(":")) {
+      const [hh, mm] = prefs.quietHoursEnd.split(":");
+      body.quiet_hours_end_min = Number.parseInt(hh, 10) * 60 + Number.parseInt(mm, 10);
+    }
     const raw = await this.request<Record<string, any>>(
-      "PATCH",
-      "/api/v1/notifications/preferences",
+      "PUT",
+      "/api/v1/push/preferences",
       { body },
     );
     return parseNotificationPreferences(raw);
@@ -3503,18 +3528,18 @@ export class CampfireClient {
       );
     }
     const body: Record<string, unknown> = {
-      endpoint: cleanedEndpoint,
-      transport,
+      endpoint_url: cleanedEndpoint,
+      kind: transport,
     };
     if (transport === "webpush") {
       if (!options.p256dh || !options.auth) {
         throw new Error("p256dh and auth are required for webpush subscriptions");
       }
-      body.p256dh = options.p256dh;
-      body.auth = options.auth;
+      body.p256dh_b64 = options.p256dh;
+      body.auth_b64 = options.auth;
     } else {
-      if (options.p256dh !== undefined && options.p256dh !== null) body.p256dh = options.p256dh;
-      if (options.auth !== undefined && options.auth !== null) body.auth = options.auth;
+      if (options.p256dh !== undefined && options.p256dh !== null) body.p256dh_b64 = options.p256dh;
+      if (options.auth !== undefined && options.auth !== null) body.auth_b64 = options.auth;
     }
     const resolvedDeviceId = options.deviceId !== undefined ? options.deviceId : this.deviceId;
     if (resolvedDeviceId) {

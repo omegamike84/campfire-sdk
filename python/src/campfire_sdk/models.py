@@ -1447,10 +1447,11 @@ class HearthSpark:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HearthSpark:
         raw_epoch = data.get("epoch")
+        raw_id = data.get("id") if data.get("id") is not None else data.get("spark_id")
         return cls(
-            spark_id=str(data["spark_id"]),
+            spark_id=str(raw_id),
             user_id=str(data["user_id"]),
-            channel_id=str(data["channel_id"]),
+            channel_id=str(data.get("channel_id") or ""),
             sender_device_id=(
                 str(data["sender_device_id"])
                 if data.get("sender_device_id") is not None
@@ -1536,20 +1537,22 @@ class NotificationPreferences:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NotificationPreferences:
+        raw_sparks = data.get("notify_sparks", data.get("sparks_enabled", True))
+        raw_lit = data.get("notify_campfire_lit", data.get("campfire_lit_enabled", True))
+        q_start = data.get("quiet_hours_start")
+        if q_start is None and data.get("quiet_hours_start_min") is not None:
+            m = max(0, min(1439, int(data["quiet_hours_start_min"])))
+            q_start = f"{m // 60:02d}:{m % 60:02d}"
+        q_end = data.get("quiet_hours_end")
+        if q_end is None and data.get("quiet_hours_end_min") is not None:
+            m = max(0, min(1439, int(data["quiet_hours_end_min"])))
+            q_end = f"{m // 60:02d}:{m % 60:02d}"
         return cls(
             push_enabled=bool(data.get("push_enabled", False)),
-            sparks_enabled=bool(data.get("sparks_enabled", True)),
-            campfire_lit_enabled=bool(data.get("campfire_lit_enabled", True)),
-            quiet_hours_start=(
-                str(data["quiet_hours_start"])
-                if data.get("quiet_hours_start") is not None
-                else None
-            ),
-            quiet_hours_end=(
-                str(data["quiet_hours_end"])
-                if data.get("quiet_hours_end") is not None
-                else None
-            ),
+            sparks_enabled=bool(raw_sparks),
+            campfire_lit_enabled=bool(raw_lit),
+            quiet_hours_start=str(q_start) if q_start is not None else None,
+            quiet_hours_end=str(q_end) if q_end is not None else None,
             timezone=str(data.get("timezone", "UTC")),
             updated_at=str(data.get("updated_at", "")),
         )
@@ -1568,10 +1571,18 @@ class PushSubscription:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PushSubscription:
+        raw_id = data.get("id") if data.get("id") is not None else data.get("subscription_id")
+        raw_ep = (
+            data.get("endpoint_url")
+            or data.get("endpoint_origin")
+            or data.get("endpoint")
+            or ""
+        )
+        raw_transport = data.get("kind") or data.get("transport") or "webpush"
         return cls(
-            subscription_id=str(data["subscription_id"]),
-            endpoint=str(data["endpoint"]),
-            transport=str(data.get("transport", "webpush")),
+            subscription_id=str(raw_id),
+            endpoint=str(raw_ep),
+            transport=str(raw_transport),
             device_id=str(data["device_id"]) if data.get("device_id") is not None else None,
             created_at=str(data.get("created_at", "")),
             last_used_at=(

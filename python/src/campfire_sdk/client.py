@@ -3287,7 +3287,7 @@ class CampfireClient:
                 raise ValueError("epoch is required when attaching an encrypted spark note")
             _validate_positive_int("epoch", epoch)
             resolved_device_id = sender_device_id or self.device_id
-            body["spark_id"] = spark_id
+            body["id"] = spark_id
             body["epoch"] = epoch
             body["note_nonce"] = note_nonce
             body["note_ciphertext"] = note_ciphertext
@@ -3295,33 +3295,43 @@ class CampfireClient:
             if resolved_device_id:
                 body["sender_device_id"] = resolved_device_id
         elif spark_id is not None:
-            body["spark_id"] = spark_id
+            body["id"] = spark_id
         data = (
-            await self._request("POST", "/api/v1/hearth/sparks", json_body=body)
+            await self._request("POST", "/api/v1/sparks", json_body=body)
         ).json()
         return HearthSpark.from_dict(data)
 
     async def extinguish_spark(self) -> None:
         """Extinguish the caller's active Spark gathering signal."""
-        await self._request("DELETE", "/api/v1/hearth/sparks/me")
+        await self._request("DELETE", "/api/v1/sparks/me")
 
     async def get_vapid_public_key(self) -> str | None:
         """Return the server's VAPID public key (base64url) if WebPush is configured."""
         data = (await self._request("GET", "/api/v1/push/vapid-public-key")).json()
-        raw = data.get("vapid_public_key")
+        raw = data.get("public_key_b64url")
+        if raw is None:
+            raw = data.get("vapid_public_key")
         if raw is None:
             raw = data.get("public_key")
         return str(raw) if raw is not None and str(raw) else None
 
     async def get_notification_preferences(self) -> NotificationPreferences:
         """Return the caller's push wakeup and quiet-hours preferences."""
-        data = (await self._request("GET", "/api/v1/notifications/preferences")).json()
+        data = (await self._request("GET", "/api/v1/push/preferences")).json()
         return NotificationPreferences.from_dict(data)
 
     async def update_notification_preferences(
         self,
         *,
         push_enabled: bool | None = _UNSET,
+        notify_sparks: bool | None = _UNSET,
+        notify_campfire_lit: bool | None = _UNSET,
+        notify_dm_messages: bool | None = _UNSET,
+        notify_dm_calls: bool | None = _UNSET,
+        campfire_lit_threshold: int | None = _UNSET,
+        quiet_hours_enabled: bool | None = _UNSET,
+        quiet_hours_start_min: int | None = _UNSET,
+        quiet_hours_end_min: int | None = _UNSET,
         sparks_enabled: bool | None = _UNSET,
         campfire_lit_enabled: bool | None = _UNSET,
         quiet_hours_start: str | None = _UNSET,
@@ -3332,19 +3342,42 @@ class CampfireClient:
         body: dict[str, Any] = {}
         if push_enabled is not _UNSET and push_enabled is not None:
             body["push_enabled"] = bool(push_enabled)
-        if sparks_enabled is not _UNSET and sparks_enabled is not None:
-            body["sparks_enabled"] = bool(sparks_enabled)
-        if campfire_lit_enabled is not _UNSET and campfire_lit_enabled is not None:
-            body["campfire_lit_enabled"] = bool(campfire_lit_enabled)
-        if quiet_hours_start is not _UNSET:
-            body["quiet_hours_start"] = quiet_hours_start
-        if quiet_hours_end is not _UNSET:
-            body["quiet_hours_end"] = quiet_hours_end
-        if timezone is not _UNSET and timezone is not None:
-            body["timezone"] = timezone
+        eff_sparks = notify_sparks if notify_sparks is not _UNSET else sparks_enabled
+        if eff_sparks is not _UNSET and eff_sparks is not None:
+            body["notify_sparks"] = bool(eff_sparks)
+        eff_lit = notify_campfire_lit if notify_campfire_lit is not _UNSET else campfire_lit_enabled
+        if eff_lit is not _UNSET and eff_lit is not None:
+            body["notify_campfire_lit"] = bool(eff_lit)
+        if notify_dm_messages is not _UNSET and notify_dm_messages is not None:
+            body["notify_dm_messages"] = bool(notify_dm_messages)
+        if notify_dm_calls is not _UNSET and notify_dm_calls is not None:
+            body["notify_dm_calls"] = bool(notify_dm_calls)
+        if campfire_lit_threshold is not _UNSET and campfire_lit_threshold is not None:
+            body["campfire_lit_threshold"] = int(campfire_lit_threshold)
+        if quiet_hours_enabled is not _UNSET and quiet_hours_enabled is not None:
+            body["quiet_hours_enabled"] = bool(quiet_hours_enabled)
+        if quiet_hours_start_min is not _UNSET and quiet_hours_start_min is not None:
+            body["quiet_hours_start_min"] = int(quiet_hours_start_min)
+        elif (
+            quiet_hours_start is not _UNSET
+            and isinstance(quiet_hours_start, str)
+            and ":" in quiet_hours_start
+        ):
+            hh, mm = quiet_hours_start.split(":", 1)
+            body["quiet_hours_start_min"] = int(hh) * 60 + int(mm)
+        if quiet_hours_end_min is not _UNSET and quiet_hours_end_min is not None:
+            body["quiet_hours_end_min"] = int(quiet_hours_end_min)
+        elif (
+            quiet_hours_end is not _UNSET
+            and isinstance(quiet_hours_end, str)
+            and ":" in quiet_hours_end
+        ):
+            hh, mm = quiet_hours_end.split(":", 1)
+            body["quiet_hours_end_min"] = int(hh) * 60 + int(mm)
+        _ = timezone  # retained as no-op kwarg for backwards compatibility (server uses UTC mins)
         data = (
             await self._request(
-                "PATCH", "/api/v1/notifications/preferences", json_body=body
+                "PUT", "/api/v1/push/preferences", json_body=body
             )
         ).json()
         return NotificationPreferences.from_dict(data)
@@ -3373,19 +3406,19 @@ class CampfireClient:
                 f"expected one of {sorted(VALID_PUSH_TRANSPORTS)}"
             )
         body: dict[str, Any] = {
-            "endpoint": cleaned_endpoint,
-            "transport": transport,
+            "endpoint_url": cleaned_endpoint,
+            "kind": transport,
         }
         if transport == "webpush":
             if not p256dh or not auth:
                 raise ValueError("p256dh and auth are required for webpush subscriptions")
-            body["p256dh"] = p256dh
-            body["auth"] = auth
+            body["p256dh_b64"] = p256dh
+            body["auth_b64"] = auth
         else:
             if p256dh is not None:
-                body["p256dh"] = p256dh
+                body["p256dh_b64"] = p256dh
             if auth is not None:
-                body["auth"] = auth
+                body["auth_b64"] = auth
         resolved_device_id = device_id if device_id is not None else self.device_id
         if resolved_device_id:
             body["device_id"] = resolved_device_id

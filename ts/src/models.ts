@@ -1238,9 +1238,9 @@ export interface PushSubscription {
 
 export function parseHearthSpark(raw: Record<string, any>): HearthSpark {
   return {
-    spark_id: String(raw.spark_id),
+    spark_id: String(raw.id ?? raw.spark_id),
     user_id: String(raw.user_id),
-    channel_id: String(raw.channel_id),
+    channel_id: String(raw.channel_id ?? ""),
     sender_device_id:
       raw.sender_device_id !== null && raw.sender_device_id !== undefined
         ? String(raw.sender_device_id)
@@ -1299,18 +1299,23 @@ export function parseHearthStatus(raw: Record<string, any>): HearthStatus {
 export function parseNotificationPreferences(
   raw: Record<string, any>,
 ): NotificationPreferences {
+  const fmtMin = (v: unknown): string | null => {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return null;
+    const m = Math.min(1439, Math.max(0, Math.round(Number(v))));
+    return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  };
   return {
     push_enabled: Boolean(raw.push_enabled ?? false),
-    sparks_enabled: Boolean(raw.sparks_enabled ?? true),
-    campfire_lit_enabled: Boolean(raw.campfire_lit_enabled ?? true),
+    sparks_enabled: Boolean(raw.notify_sparks ?? raw.sparks_enabled ?? true),
+    campfire_lit_enabled: Boolean(raw.notify_campfire_lit ?? raw.campfire_lit_enabled ?? true),
     quiet_hours_start:
       raw.quiet_hours_start !== null && raw.quiet_hours_start !== undefined
         ? String(raw.quiet_hours_start)
-        : null,
+        : fmtMin(raw.quiet_hours_start_min),
     quiet_hours_end:
       raw.quiet_hours_end !== null && raw.quiet_hours_end !== undefined
         ? String(raw.quiet_hours_end)
-        : null,
+        : fmtMin(raw.quiet_hours_end_min),
     timezone: String(raw.timezone ?? "UTC"),
     updated_at: String(raw.updated_at ?? ""),
   };
@@ -1318,9 +1323,9 @@ export function parseNotificationPreferences(
 
 export function parsePushSubscription(raw: Record<string, any>): PushSubscription {
   return {
-    subscription_id: String(raw.subscription_id),
-    endpoint: String(raw.endpoint),
-    transport: String(raw.transport ?? "webpush"),
+    subscription_id: String(raw.id ?? raw.subscription_id),
+    endpoint: String(raw.endpoint_url ?? raw.endpoint_origin ?? raw.endpoint ?? ""),
+    transport: String(raw.kind ?? raw.transport ?? "webpush"),
     device_id:
       raw.device_id !== null && raw.device_id !== undefined ? String(raw.device_id) : null,
     created_at: String(raw.created_at ?? ""),

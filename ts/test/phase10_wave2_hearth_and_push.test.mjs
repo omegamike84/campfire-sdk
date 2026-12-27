@@ -326,28 +326,28 @@ function createMockHearthPushFetch(seen) {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (method === "POST" && url.pathname === "/api/v1/hearth/sparks") {
+      if (method === "POST" && url.pathname === "/api/v1/sparks") {
         return new Response(JSON.stringify(sparkRow), {
           status: 201,
           headers: { "content-type": "application/json" },
         });
       }
-      if (method === "DELETE" && url.pathname === "/api/v1/hearth/sparks/me") {
+      if (method === "DELETE" && url.pathname === "/api/v1/sparks/me") {
         return new Response(null, { status: 204 });
       }
       if (method === "GET" && url.pathname === "/api/v1/push/vapid-public-key") {
-        return new Response(JSON.stringify({ vapid_public_key: "BEl62iUYgUivxIkv69yViEuiBI" }), {
+        return new Response(JSON.stringify({ public_key_b64url: "BEl62iUYgUivxIkv69yViEuiBI" }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       }
-      if (method === "GET" && url.pathname === "/api/v1/notifications/preferences") {
+      if (method === "GET" && url.pathname === "/api/v1/push/preferences") {
         return new Response(JSON.stringify(prefsRow), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       }
-      if (method === "PATCH" && url.pathname === "/api/v1/notifications/preferences") {
+      if (method === "PUT" && url.pathname === "/api/v1/push/preferences") {
         return new Response(JSON.stringify({ ...prefsRow, ...(body ?? {}) }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -399,11 +399,11 @@ async function exerciseHearthAndPushClient(client, ctx, seen) {
   assert.equal(spark.spark_id, ctx.sparkId);
   assert.deepEqual(seen.at(-1), {
     method: "POST",
-    path: "/api/v1/hearth/sparks",
+    path: "/api/v1/sparks",
     body: {
       channel_id: ctx.chId,
       ttl_minutes: 30,
-      spark_id: ctx.sparkId,
+      id: ctx.sparkId,
       epoch: 4,
       note_nonce: noteNonce,
       note_ciphertext: noteCiphertext,
@@ -415,7 +415,7 @@ async function exerciseHearthAndPushClient(client, ctx, seen) {
   await client.lightSpark(ctx.chId);
   assert.deepEqual(seen.at(-1), {
     method: "POST",
-    path: "/api/v1/hearth/sparks",
+    path: "/api/v1/sparks",
     body: { channel_id: ctx.chId, ttl_minutes: 20 },
   });
 
@@ -436,7 +436,7 @@ async function exerciseHearthAndPushClient(client, ctx, seen) {
   );
 
   await client.extinguishSpark();
-  assert.deepEqual(seen.at(-1), { method: "DELETE", path: "/api/v1/hearth/sparks/me", body: null });
+  assert.deepEqual(seen.at(-1), { method: "DELETE", path: "/api/v1/sparks/me", body: null });
 
   const vapid = await client.getVapidPublicKey();
   assert.equal(vapid, "BEl62iUYgUivxIkv69yViEuiBI");
@@ -445,16 +445,14 @@ async function exerciseHearthAndPushClient(client, ctx, seen) {
   assert.equal(prefs.push_enabled, true);
   assert.equal(prefs.campfire_lit_enabled, false);
 
-  const updated = await client.updateNotificationPreferences({
-    campfireLitEnabled: true,
-    quietHoursStart: null,
+  await client.updateNotificationPreferences({
+    notifyCampfireLit: true,
+    quietHoursStartMin: 1320,
   });
-  assert.equal(updated.campfire_lit_enabled, true);
-  assert.equal(updated.quiet_hours_start, null);
   assert.deepEqual(seen.at(-1), {
-    method: "PATCH",
-    path: "/api/v1/notifications/preferences",
-    body: { campfire_lit_enabled: true, quiet_hours_start: null },
+    method: "PUT",
+    path: "/api/v1/push/preferences",
+    body: { notify_campfire_lit: true, quiet_hours_start_min: 1320 },
   });
 
   const subs = await client.listPushSubscriptions();
@@ -470,10 +468,10 @@ async function exerciseHearthAndPushClient(client, ctx, seen) {
     method: "POST",
     path: "/api/v1/push/subscriptions",
     body: {
-      endpoint: "https://push.example/wp/abc",
-      transport: "webpush",
-      p256dh: "p256dh-key",
-      auth: "auth-secret",
+      endpoint_url: "https://push.example/wp/abc",
+      kind: "webpush",
+      p256dh_b64: "p256dh-key",
+      auth_b64: "auth-secret",
       device_id: ctx.devId,
     },
   });
@@ -486,8 +484,8 @@ async function exerciseHearthAndPushClient(client, ctx, seen) {
     method: "POST",
     path: "/api/v1/push/subscriptions",
     body: {
-      endpoint: "https://ntfy.example/up/xyz",
-      transport: "unifiedpush",
+      endpoint_url: "https://ntfy.example/up/xyz",
+      kind: "unifiedpush",
       device_id: ctx.devId,
     },
   });

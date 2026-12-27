@@ -362,15 +362,15 @@ async def test_hearth_and_push_rest_methods() -> None:
                     "my_spark": spark_row,
                 },
             )
-        if request.method == "POST" and path == "/api/v1/hearth/sparks":
+        if request.method == "POST" and path == "/api/v1/sparks":
             return httpx.Response(201, json=spark_row)
-        if request.method == "DELETE" and path == "/api/v1/hearth/sparks/me":
+        if request.method == "DELETE" and path == "/api/v1/sparks/me":
             return httpx.Response(204)
         if request.method == "GET" and path == "/api/v1/push/vapid-public-key":
-            return httpx.Response(200, json={"vapid_public_key": "BEl62iUYgUivxIkv69yViEuiBI"})
-        if request.method == "GET" and path == "/api/v1/notifications/preferences":
+            return httpx.Response(200, json={"public_key_b64url": "BEl62iUYgUivxIkv69yViEuiBI"})
+        if request.method == "GET" and path == "/api/v1/push/preferences":
             return httpx.Response(200, json=prefs_row)
-        if request.method == "PATCH" and path == "/api/v1/notifications/preferences":
+        if request.method == "PUT" and path == "/api/v1/push/preferences":
             return httpx.Response(200, json={**prefs_row, **(body or {})})
         if request.method == "GET" and path == "/api/v1/push/subscriptions":
             return httpx.Response(200, json=[sub_row])
@@ -417,11 +417,11 @@ async def test_hearth_and_push_rest_methods() -> None:
         assert spark.spark_id == spark_id
         assert seen[-1] == (
             "POST",
-            "/api/v1/hearth/sparks",
+            "/api/v1/sparks",
             {
                 "channel_id": ch_id,
                 "ttl_minutes": 30,
-                "spark_id": spark_id,
+                "id": spark_id,
                 "epoch": 4,
                 "note_nonce": _b64(b"\x01" * 12),
                 "note_ciphertext": _b64(b"\x02" * 24),
@@ -433,7 +433,7 @@ async def test_hearth_and_push_rest_methods() -> None:
         await client.light_spark(ch_id)
         assert seen[-1] == (
             "POST",
-            "/api/v1/hearth/sparks",
+            "/api/v1/sparks",
             {"channel_id": ch_id, "ttl_minutes": 20},
         )
 
@@ -457,7 +457,7 @@ async def test_hearth_and_push_rest_methods() -> None:
             )
 
         await client.extinguish_spark()
-        assert seen[-1] == ("DELETE", "/api/v1/hearth/sparks/me", None)
+        assert seen[-1] == ("DELETE", "/api/v1/sparks/me", None)
 
         vapid = await client.get_vapid_public_key()
         assert vapid == "BEl62iUYgUivxIkv69yViEuiBI"
@@ -467,16 +467,14 @@ async def test_hearth_and_push_rest_methods() -> None:
         assert prefs.push_enabled is True
         assert prefs.campfire_lit_enabled is False
 
-        updated = await client.update_notification_preferences(
-            campfire_lit_enabled=True,
-            quiet_hours_start=None,
+        await client.update_notification_preferences(
+            notify_campfire_lit=True,
+            quiet_hours_start_min=1320,
         )
-        assert updated.campfire_lit_enabled is True
-        assert updated.quiet_hours_start is None
         assert seen[-1] == (
-            "PATCH",
-            "/api/v1/notifications/preferences",
-            {"campfire_lit_enabled": True, "quiet_hours_start": None},
+            "PUT",
+            "/api/v1/push/preferences",
+            {"notify_campfire_lit": True, "quiet_hours_start_min": 1320},
         )
 
         subs = await client.list_push_subscriptions()
@@ -493,10 +491,10 @@ async def test_hearth_and_push_rest_methods() -> None:
             "POST",
             "/api/v1/push/subscriptions",
             {
-                "endpoint": "https://push.example/wp/abc",
-                "transport": "webpush",
-                "p256dh": "p256dh-key",
-                "auth": "auth-secret",
+                "endpoint_url": "https://push.example/wp/abc",
+                "kind": "webpush",
+                "p256dh_b64": "p256dh-key",
+                "auth_b64": "auth-secret",
                 "device_id": dev_id,
             },
         )
@@ -510,8 +508,8 @@ async def test_hearth_and_push_rest_methods() -> None:
             "POST",
             "/api/v1/push/subscriptions",
             {
-                "endpoint": "https://ntfy.example/up/xyz",
-                "transport": "unifiedpush",
+                "endpoint_url": "https://ntfy.example/up/xyz",
+                "kind": "unifiedpush",
                 "device_id": dev_id,
             },
         )
