@@ -1213,6 +1213,7 @@ class Channel:
     theme_tag: str | None = None
     is_listed: bool = False
     is_archived: bool = False
+    federation_access: str = "local_only"
     active_bridges: tuple[BridgeBadge, ...] = ()
 
     @classmethod
@@ -1241,6 +1242,7 @@ class Channel:
             theme_tag=str(data["theme_tag"]) if data.get("theme_tag") is not None else None,
             is_listed=bool(data.get("is_listed", False)),
             is_archived=bool(data.get("is_archived", False)),
+            federation_access=str(data.get("federation_access") or "local_only"),
             active_bridges=tuple(parsed_bridges),
         )
 
@@ -2914,4 +2916,367 @@ def parse_tabletop_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
         "type": "table_private_slice",
         "channel_id": channel_id,
         "slice": TablePrivateSlice.from_dict(payload, channel_id=channel_id),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 14: Diegetic Portals, Travel Parties, Contact Cards & Visit Keys
+# ---------------------------------------------------------------------------
+
+Phase14WsEventType = Literal[
+    "portal_updated",
+    "party_updated",
+    "party_whisper_envelope",
+    "visit_key_available",
+]
+PHASE14_WS_EVENTS: frozenset[str] = frozenset(
+    {
+        "portal_updated",
+        "party_updated",
+        "party_whisper_envelope",
+        "visit_key_available",
+    }
+)
+
+ReachabilityTier = Literal[
+    "friends_only",
+    "peered_servers",
+    "message_requests",
+    "contact_card_only",
+]
+VALID_REACHABILITY_TIERS: frozenset[str] = frozenset(
+    {
+        "friends_only",
+        "peered_servers",
+        "message_requests",
+        "contact_card_only",
+    }
+)
+
+FederationAccess = Literal["local_only", "peered_only", "open_guests"]
+VALID_FEDERATION_ACCESS_VALUES: frozenset[str] = frozenset(
+    {
+        "local_only",
+        "peered_only",
+        "open_guests",
+    }
+)
+
+MAX_PARTY_SIZE = 6
+MIN_PARTY_SIZE = 2
+
+
+def _validate_portal_id(value: str, field_name: str = "portal_id") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if "|" in value or _TABLE_MODEL_CONTROL_RE.search(value):
+        raise ValueError(f"{field_name} must not contain '|' or control characters")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must be non-empty")
+    return cleaned
+
+
+def _validate_party_size(max_size: int) -> int:
+    if not _is_strict_int(max_size) or not (MIN_PARTY_SIZE <= max_size <= MAX_PARTY_SIZE):
+        raise ValueError(
+            f"max_size must be an integer in [{MIN_PARTY_SIZE}, {MAX_PARTY_SIZE}], got {max_size!r}"
+        )
+    return max_size
+
+
+@dataclass(frozen=True, slots=True)
+class PortalBinding:
+    """In-world ``Portal_<id>`` doorway binding to a peered server & optional room."""
+
+    portal_id: str
+    channel_id: str
+    target_domain: str
+    target_channel_id: str | None = None
+    label: str | None = None
+    active: bool = True
+    updated_at: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "portal_id", _validate_portal_id(self.portal_id, "portal_id"))
+        if not isinstance(self.channel_id, str) or not self.channel_id.strip():
+            raise ValueError("channel_id must be a non-empty string")
+        object.__setattr__(self, "channel_id", self.channel_id.strip().lower())
+        if not isinstance(self.target_domain, str) or not self.target_domain.strip():
+            raise ValueError("target_domain must be a non-empty string")
+        object.__setattr__(self, "target_domain", self.target_domain.strip().lower())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "portal_id": self.portal_id,
+            "channel_id": self.channel_id,
+            "target_domain": self.target_domain,
+            "target_channel_id": self.target_channel_id,
+            "label": self.label,
+            "active": self.active,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PortalBinding:
+        return cls(
+            portal_id=str(data["portal_id"]),
+            channel_id=str(data["channel_id"]),
+            target_domain=str(data["target_domain"]),
+            target_channel_id=(
+                str(data["target_channel_id"])
+                if data.get("target_channel_id") is not None
+                else None
+            ),
+            label=str(data["label"]) if data.get("label") is not None else None,
+            active=bool(data.get("active", True)),
+            updated_at=str(data["updated_at"]) if data.get("updated_at") is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PartyState:
+    """State of a 2–6 friend Travel Party linked to a Portal doorway."""
+
+    party_id: str
+    leader_user_id: str
+    member_user_ids: tuple[str, ...] = ()
+    channel_id: str | None = None
+    portal_id: str | None = None
+    max_size: int = MAX_PARTY_SIZE
+    status: str = "gathering"
+    destination_domain: str | None = None
+    destination_channel_id: str | None = None
+    party_epoch: int = 1
+    updated_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.party_id, str) or not self.party_id.strip():
+            raise ValueError("party_id must be a non-empty string")
+        object.__setattr__(self, "party_id", self.party_id.strip().lower())
+        if not isinstance(self.leader_user_id, str) or not self.leader_user_id.strip():
+            raise ValueError("leader_user_id must be a non-empty string")
+        object.__setattr__(self, "leader_user_id", self.leader_user_id.strip().lower())
+        if self.portal_id is not None:
+            object.__setattr__(self, "portal_id", _validate_portal_id(self.portal_id, "portal_id"))
+        _validate_party_size(self.max_size)
+        if not _is_strict_int(self.party_epoch) or self.party_epoch < 1:
+            raise ValueError(f"party_epoch must be an integer >= 1, got {self.party_epoch!r}")
+        object.__setattr__(
+            self,
+            "member_user_ids",
+            tuple(str(uid).strip().lower() for uid in self.member_user_ids),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "party_id": self.party_id,
+            "leader_user_id": self.leader_user_id,
+            "member_user_ids": list(self.member_user_ids),
+            "channel_id": self.channel_id,
+            "portal_id": self.portal_id,
+            "max_size": self.max_size,
+            "status": self.status,
+            "destination_domain": self.destination_domain,
+            "destination_channel_id": self.destination_channel_id,
+            "party_epoch": self.party_epoch,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PartyState:
+        raw_members = data.get("member_user_ids")
+        members = (
+            tuple(str(m) for m in raw_members)
+            if isinstance(raw_members, (list, tuple))
+            else ()
+        )
+        raw_max = data.get("max_size", MAX_PARTY_SIZE)
+        raw_epoch = data.get("party_epoch", 1)
+        return cls(
+            party_id=str(data["party_id"]),
+            leader_user_id=str(data["leader_user_id"]),
+            member_user_ids=members,
+            channel_id=str(data["channel_id"]) if data.get("channel_id") is not None else None,
+            portal_id=str(data["portal_id"]) if data.get("portal_id") is not None else None,
+            max_size=raw_max if _is_strict_int(raw_max) else int(str(raw_max)),
+            status=str(data.get("status", "gathering")),
+            destination_domain=(
+                str(data["destination_domain"])
+                if data.get("destination_domain") is not None
+                else None
+            ),
+            destination_channel_id=(
+                str(data["destination_channel_id"])
+                if data.get("destination_channel_id") is not None
+                else None
+            ),
+            party_epoch=raw_epoch if _is_strict_int(raw_epoch) else int(str(raw_epoch)),
+            updated_at=str(data["updated_at"]) if data.get("updated_at") is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ContactCard:
+    """Shareable PQ Contact Card token backing ``campfire://contact/...`` URIs."""
+
+    id: str
+    handle: str
+    fp_sha384: str
+    intro_token: str
+    uri: str
+    label: str | None = None
+    max_uses: int | None = None
+    uses_count: int = 0
+    expires_at: str | None = None
+    created_at: str | None = None
+    revoked: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("id must be a non-empty string")
+        object.__setattr__(self, "fp_sha384", _validate_table_sha384(self.fp_sha384, "fp_sha384"))
+        if not _is_strict_int(self.uses_count) or self.uses_count < 0:
+            raise ValueError(f"uses_count must be an integer >= 0, got {self.uses_count!r}")
+        if self.max_uses is not None and (not _is_strict_int(self.max_uses) or self.max_uses < 1):
+            raise ValueError(f"max_uses must be an integer >= 1, got {self.max_uses!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "handle": self.handle,
+            "fp_sha384": self.fp_sha384,
+            "intro_token": self.intro_token,
+            "uri": self.uri,
+            "label": self.label,
+            "max_uses": self.max_uses,
+            "uses_count": self.uses_count,
+            "expires_at": self.expires_at,
+            "created_at": self.created_at,
+            "revoked": self.revoked,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ContactCard:
+        raw_max_uses = data.get("max_uses")
+        raw_uses = data.get("uses_count", 0)
+        return cls(
+            id=str(data["id"]),
+            handle=str(data["handle"]),
+            fp_sha384=str(data["fp_sha384"]),
+            intro_token=str(data["intro_token"]),
+            uri=str(data["uri"]),
+            label=str(data["label"]) if data.get("label") is not None else None,
+            max_uses=(
+                (raw_max_uses if _is_strict_int(raw_max_uses) else int(str(raw_max_uses)))
+                if raw_max_uses is not None
+                else None
+            ),
+            uses_count=raw_uses if _is_strict_int(raw_uses) else int(str(raw_uses)),
+            expires_at=str(data["expires_at"]) if data.get("expires_at") is not None else None,
+            created_at=str(data["created_at"]) if data.get("created_at") is not None else None,
+            revoked=bool(data.get("revoked", False)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VisitKeyEnvelope:
+    """ML-KEM-768 wrapped ephemeral portal ``CEK_visit`` envelope."""
+
+    channel_id: str
+    visit_epoch: int
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub_b64: str
+    recipient_user_id: str
+    recipient_device_id: str
+    kem_ciphertext_b64: str
+    wrapped_key_b64: str
+    sender_sig_b64: str
+    created_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.channel_id, str) or not self.channel_id.strip():
+            raise ValueError("channel_id must be a non-empty string")
+        object.__setattr__(self, "channel_id", self.channel_id.strip().lower())
+        if not _is_strict_int(self.visit_epoch) or self.visit_epoch < 1:
+            raise ValueError(f"visit_epoch must be an integer >= 1, got {self.visit_epoch!r}")
+        for field_name in (
+            "sender_user_id",
+            "sender_device_id",
+            "recipient_user_id",
+            "recipient_device_id",
+        ):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{field_name} must be a non-empty string")
+            object.__setattr__(self, field_name, val.strip().lower())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channel_id": self.channel_id,
+            "visit_epoch": self.visit_epoch,
+            "sender_user_id": self.sender_user_id,
+            "sender_device_id": self.sender_device_id,
+            "sender_ik_sig_pub_b64": self.sender_ik_sig_pub_b64,
+            "recipient_user_id": self.recipient_user_id,
+            "recipient_device_id": self.recipient_device_id,
+            "kem_ciphertext_b64": self.kem_ciphertext_b64,
+            "wrapped_key_b64": self.wrapped_key_b64,
+            "sender_sig_b64": self.sender_sig_b64,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], *, channel_id: str = "") -> VisitKeyEnvelope:
+        raw_epoch = data["visit_epoch"]
+        return cls(
+            channel_id=str(data.get("channel_id") or channel_id),
+            visit_epoch=raw_epoch if _is_strict_int(raw_epoch) else int(str(raw_epoch)),
+            sender_user_id=str(data["sender_user_id"]),
+            sender_device_id=str(data["sender_device_id"]),
+            sender_ik_sig_pub_b64=str(data["sender_ik_sig_pub_b64"]),
+            recipient_user_id=str(data["recipient_user_id"]),
+            recipient_device_id=str(data["recipient_device_id"]),
+            kem_ciphertext_b64=str(data["kem_ciphertext_b64"]),
+            wrapped_key_b64=str(data["wrapped_key_b64"]),
+            sender_sig_b64=str(data["sender_sig_b64"]),
+            created_at=str(data["created_at"]) if data.get("created_at") is not None else None,
+        )
+
+
+def parse_phase14_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Parse Phase 14 portal/party/visit-key WebSocket frames, or return ``None``."""
+    event_type = frame.get("type")
+    if not isinstance(event_type, str) or event_type not in PHASE14_WS_EVENTS:
+        return None
+    raw_payload = frame.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else frame
+    if event_type == "portal_updated":
+        raw_portal = payload.get("portal")
+        if not isinstance(raw_portal, Mapping):
+            raw_portal = payload
+        return {
+            "type": "portal_updated",
+            "portal": PortalBinding.from_dict(raw_portal),
+        }
+    if event_type == "party_updated":
+        raw_party = payload.get("party")
+        if not isinstance(raw_party, Mapping):
+            raw_party = payload
+        return {
+            "type": "party_updated",
+            "party": PartyState.from_dict(raw_party),
+        }
+    if event_type == "party_whisper_envelope":
+        return {
+            "type": "party_whisper_envelope",
+            "party_id": str(payload.get("party_id") or frame.get("party_id") or ""),
+            "envelope": dict(payload),
+        }
+    channel_id = str(payload.get("channel_id") or frame.get("channel_id") or "")
+    return {
+        "type": "visit_key_available",
+        "channel_id": channel_id,
+        "envelope": VisitKeyEnvelope.from_dict(payload, channel_id=channel_id),
     }

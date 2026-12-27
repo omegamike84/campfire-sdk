@@ -24,15 +24,18 @@ import websockets
 
 from campfire_sdk import crypto
 from campfire_sdk.models import (
+    MAX_PARTY_SIZE,
     MAX_TABLE_SLICES_PER_BATCH,
     VALID_ACTIVITY_VISIBILITIES,
     VALID_BARD_SOURCE_KINDS,
     VALID_BARD_TRANSPORT_ACTIONS,
     VALID_COWATCH_HANDOFF_ACTIONS,
     VALID_COWATCH_TRANSPORT_ACTIONS,
+    VALID_FEDERATION_ACCESS_VALUES,
     VALID_POSTURES,
     VALID_PRESENCE_STATES,
     VALID_PUSH_TRANSPORTS,
+    VALID_REACHABILITY_TIERS,
     VALID_TABLE_ENVELOPE_KINDS,
     VALID_TABLE_SEAT_ACTIONS,
     VALID_TRACE_KINDS,
@@ -51,6 +54,7 @@ from campfire_sdk.models import (
     Channel,
     ChannelTracesResponse,
     CommandSpec,
+    ContactCard,
     CoWatchHandoffAction,
     CoWatchState,
     CoWatchTransportAction,
@@ -68,6 +72,7 @@ from campfire_sdk.models import (
     DmThread,
     Embed,
     FederatedCallJoinInfo,
+    FederationAccess,
     FederationPeer,
     FriendEntry,
     GuestChannelEnterResponse,
@@ -85,10 +90,13 @@ from campfire_sdk.models import (
     NexusDirectoryResponse,
     NexusEdge,
     NotificationPreferences,
+    PartyState,
+    PortalBinding,
     PresencePosture,
     PresenceStatus,
     PushSubscription,
     PushTransport,
+    ReachabilityTier,
     ReadState,
     ServerCard,
     ServerInfo,
@@ -106,8 +114,11 @@ from campfire_sdk.models import (
     UserDirectoryPage,
     UserPublic,
     VerifiedServerCard,
+    VisitKeyEnvelope,
     WellKnownServerInfo,
     _validate_activity_app_id,
+    _validate_party_size,
+    _validate_portal_id,
     _validate_table_id,
     _validate_table_max_seats,
     _validate_table_seat_index,
@@ -4584,5 +4595,429 @@ class CampfireClient:
         return [
             TablePrivateSlice.from_dict(row, channel_id=norm_cid)
             for row in data
+            if isinstance(row, Mapping)
+        ]
+
+    # ------------------------------------------------------------------
+    # Phase 14: Diegetic Portals, Travel Parties, Contact Cards & Visit Keys
+    # ------------------------------------------------------------------
+
+    async def list_portals(self, channel_id: str | None = None) -> list[PortalBinding]:
+        """List active in-world ``Portal_<id>`` doorway bindings."""
+        params: dict[str, Any] = {}
+        if channel_id is not None:
+            norm_cid = channel_id.strip().lower()
+            if not norm_cid:
+                raise ValueError("channel_id must be non-empty")
+            params["channel_id"] = norm_cid
+        resp = await self._request("GET", "/api/v1/portals", params=params or None)
+        data = resp.json() if resp.content else []
+        rows = data.get("portals") if isinstance(data, Mapping) else data
+        if not isinstance(rows, list):
+            raise CampfireClientError(
+                "Invalid GET /api/v1/portals response: expected array or {'portals': [...]}"
+            )
+        return [PortalBinding.from_dict(row) for row in rows if isinstance(row, Mapping)]
+
+    async def put_admin_portal(
+        self,
+        channel_id: str,
+        portal_id: str,
+        *,
+        target_domain: str,
+        target_channel_id: str | None = None,
+        label: str | None = None,
+        active: bool = True,
+    ) -> PortalBinding:
+        """Bind or update a ``Portal_<id>`` marker on a channel (owner/admin)."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_pid = _validate_portal_id(portal_id, "portal_id")
+        norm_domain = target_domain.strip().lower()
+        if not norm_domain:
+            raise ValueError("target_domain must be non-empty")
+        body: dict[str, Any] = {
+            "target_domain": norm_domain,
+            "active": bool(active),
+        }
+        if target_channel_id is not None:
+            body["target_channel_id"] = target_channel_id.strip().lower()
+        if label is not None:
+            body["label"] = label
+        path = (
+            f"/api/v1/admin/channels/{quote(norm_cid, safe='')}"
+            f"/portals/{quote(clean_pid, safe='')}"
+        )
+        resp = await self._request("PUT", path, json_body=body)
+        data = resp.json() if resp.content else {}
+        raw_portal = data.get("portal") if isinstance(data, Mapping) else None
+        if isinstance(raw_portal, Mapping):
+            return PortalBinding.from_dict(raw_portal)
+        if isinstance(data, Mapping):
+            return PortalBinding.from_dict(data)
+        raise CampfireClientError("Invalid PUT admin portal response: expected JSON object")
+
+    async def delete_admin_portal(self, channel_id: str, portal_id: str) -> None:
+        """Remove a ``Portal_<id>`` binding from a channel (owner/admin)."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_pid = _validate_portal_id(portal_id, "portal_id")
+        path = (
+            f"/api/v1/admin/channels/{quote(norm_cid, safe='')}"
+            f"/portals/{quote(clean_pid, safe='')}"
+        )
+        await self._request("DELETE", path)
+
+    async def party_gather(
+        self,
+        channel_id: str,
+        portal_id: str,
+        *,
+        max_size: int = MAX_PARTY_SIZE,
+    ) -> PartyState:
+        """Start gathering a 2–6 friend Travel Party at an in-world ``Portal_<id>``."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        clean_pid = _validate_portal_id(portal_id, "portal_id")
+        _validate_party_size(max_size)
+        resp = await self._request(
+            "POST",
+            "/api/v1/parties/gather",
+            json_body={
+                "channel_id": norm_cid,
+                "portal_id": clean_pid,
+                "max_size": max_size,
+            },
+        )
+        data = resp.json() if resp.content else {}
+        raw_party = data.get("party") if isinstance(data, Mapping) else None
+        if isinstance(raw_party, Mapping):
+            return PartyState.from_dict(raw_party)
+        if isinstance(data, Mapping):
+            return PartyState.from_dict(data)
+        raise CampfireClientError("Invalid POST /api/v1/parties/gather response")
+
+    async def party_join(self, party_id: str) -> PartyState:
+        """Join an active Travel Party."""
+        norm_pid = party_id.strip().lower()
+        if not norm_pid:
+            raise ValueError("party_id must be non-empty")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/parties/{quote(norm_pid, safe='')}/join",
+        )
+        data = resp.json() if resp.content else {}
+        raw_party = data.get("party") if isinstance(data, Mapping) else None
+        return PartyState.from_dict(raw_party if isinstance(raw_party, Mapping) else data)
+
+    async def party_leave(self, party_id: str) -> PartyState:
+        """Leave a Travel Party."""
+        norm_pid = party_id.strip().lower()
+        if not norm_pid:
+            raise ValueError("party_id must be non-empty")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/parties/{quote(norm_pid, safe='')}/leave",
+        )
+        data = resp.json() if resp.content else {}
+        raw_party = data.get("party") if isinstance(data, Mapping) else None
+        return PartyState.from_dict(raw_party if isinstance(raw_party, Mapping) else data)
+
+    async def party_depart(
+        self,
+        party_id: str,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> PartyState:
+        """Atomically reserve destination capacity and depart through the Portal."""
+        norm_pid = party_id.strip().lower()
+        if not norm_pid:
+            raise ValueError("party_id must be non-empty")
+        body: dict[str, Any] = {}
+        if ttl_seconds is not None:
+            if (
+                isinstance(ttl_seconds, bool)
+                or not isinstance(ttl_seconds, int)
+                or not (1 <= ttl_seconds <= crypto.PASSPORT_MAX_TTL_SECONDS)
+            ):
+                raise ValueError(
+                    f"ttl_seconds must be an integer in [1, {crypto.PASSPORT_MAX_TTL_SECONDS}], "
+                    f"got {ttl_seconds!r}"
+                )
+            body["ttl_seconds"] = ttl_seconds
+        resp = await self._request(
+            "POST",
+            f"/api/v1/parties/{quote(norm_pid, safe='')}/depart",
+            json_body=body or None,
+        )
+        data = resp.json() if resp.content else {}
+        raw_party = data.get("party") if isinstance(data, Mapping) else None
+        return PartyState.from_dict(raw_party if isinstance(raw_party, Mapping) else data)
+
+    async def party_return_home(self, party_id: str) -> PartyState:
+        """Return the entire Travel Party home and revoke guest grants."""
+        norm_pid = party_id.strip().lower()
+        if not norm_pid:
+            raise ValueError("party_id must be non-empty")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/parties/{quote(norm_pid, safe='')}/return-home",
+        )
+        data = resp.json() if resp.content else {}
+        raw_party = data.get("party") if isinstance(data, Mapping) else None
+        return PartyState.from_dict(raw_party if isinstance(raw_party, Mapping) else data)
+
+    async def post_party_whisper_envelopes(
+        self,
+        party_id: str,
+        *,
+        party_epoch: int,
+        sender_device_id: str,
+        envelopes: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Upload ML-KEM-768 wrapped Party Whisper key envelopes for party members."""
+        norm_pid = party_id.strip().lower()
+        if not norm_pid:
+            raise ValueError("party_id must be non-empty")
+        if isinstance(party_epoch, bool) or not isinstance(party_epoch, int) or party_epoch < 1:
+            raise ValueError(f"party_epoch must be an integer >= 1, got {party_epoch!r}")
+        norm_sender = sender_device_id.strip().lower()
+        if not norm_sender:
+            raise ValueError("sender_device_id must be non-empty")
+        if not (1 <= len(envelopes) <= MAX_TABLE_SLICES_PER_BATCH):
+            raise ValueError(
+                f"envelopes must contain 1..{MAX_TABLE_SLICES_PER_BATCH} items, "
+                f"got {len(envelopes)}"
+            )
+        resp = await self._request(
+            "POST",
+            f"/api/v1/parties/{quote(norm_pid, safe='')}/whisper/envelopes",
+            json_body={
+                "party_epoch": party_epoch,
+                "sender_device_id": norm_sender,
+                "envelopes": [dict(item) for item in envelopes],
+            },
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def get_party_whisper_envelopes(
+        self,
+        party_id: str,
+        *,
+        party_epoch: int | None = None,
+        device_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch Party Whisper key envelopes addressed to the caller's device."""
+        norm_pid = party_id.strip().lower()
+        if not norm_pid:
+            raise ValueError("party_id must be non-empty")
+        params: dict[str, Any] = {}
+        if party_epoch is not None:
+            if (
+                isinstance(party_epoch, bool)
+                or not isinstance(party_epoch, int)
+                or party_epoch < 1
+            ):
+                raise ValueError(f"party_epoch must be an integer >= 1, got {party_epoch!r}")
+            params["party_epoch"] = party_epoch
+        if device_id is not None:
+            norm_did = device_id.strip().lower()
+            if not norm_did:
+                raise ValueError("device_id must be non-empty")
+            params["device_id"] = norm_did
+        resp = await self._request(
+            "GET",
+            f"/api/v1/parties/{quote(norm_pid, safe='')}/whisper/envelopes",
+            params=params or None,
+        )
+        data = resp.json() if resp.content else []
+        rows = data.get("envelopes") if isinstance(data, Mapping) else data
+        if not isinstance(rows, list):
+            raise CampfireClientError(
+                "Invalid GET party whisper envelopes response: "
+                "expected array or {'envelopes': [...]}"
+            )
+        return [dict(row) for row in rows if isinstance(row, Mapping)]
+
+    async def set_reachability(self, tier: ReachabilityTier) -> dict[str, Any]:
+        """Set the current user's inbound federation reachability tier."""
+        if not isinstance(tier, str) or tier not in VALID_REACHABILITY_TIERS:
+            raise ValueError(
+                f"Invalid reachability tier {tier!r}; expected one of "
+                f"{sorted(VALID_REACHABILITY_TIERS)}"
+            )
+        resp = await self._request(
+            "PUT",
+            "/api/v1/users/me/reachability",
+            json_body={"reachability_tier": tier},
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {"reachability_tier": tier}
+
+    async def list_contact_cards(self) -> list[ContactCard]:
+        """List PQ Contact Cards belonging to the current user."""
+        resp = await self._request("GET", "/api/v1/users/me/contact-cards")
+        data = resp.json() if resp.content else []
+        rows = data.get("contact_cards") if isinstance(data, Mapping) else data
+        if not isinstance(rows, list):
+            raise CampfireClientError(
+                "Invalid GET /api/v1/users/me/contact-cards response"
+            )
+        return [ContactCard.from_dict(row) for row in rows if isinstance(row, Mapping)]
+
+    async def create_contact_card(
+        self,
+        *,
+        label: str | None = None,
+        max_uses: int | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ContactCard:
+        """Create a shareable PQ Contact Card token and ``campfire://contact/...`` URI."""
+        body: dict[str, Any] = {}
+        if label is not None:
+            body["label"] = label
+        if max_uses is not None:
+            if isinstance(max_uses, bool) or not isinstance(max_uses, int) or max_uses < 1:
+                raise ValueError(f"max_uses must be an integer >= 1, got {max_uses!r}")
+            body["max_uses"] = max_uses
+        if ttl_seconds is not None:
+            if (
+                isinstance(ttl_seconds, bool)
+                or not isinstance(ttl_seconds, int)
+                or ttl_seconds < 1
+            ):
+                raise ValueError(f"ttl_seconds must be an integer >= 1, got {ttl_seconds!r}")
+            body["ttl_seconds"] = ttl_seconds
+        resp = await self._request(
+            "POST",
+            "/api/v1/users/me/contact-cards",
+            json_body=body or None,
+        )
+        data = resp.json() if resp.content else {}
+        raw_card = data.get("contact_card") if isinstance(data, Mapping) else None
+        if isinstance(raw_card, Mapping):
+            return ContactCard.from_dict(raw_card)
+        if isinstance(data, Mapping):
+            return ContactCard.from_dict(data)
+        raise CampfireClientError("Invalid POST /api/v1/users/me/contact-cards response")
+
+    async def delete_contact_card(self, card_id: str) -> None:
+        """Revoke and delete a PQ Contact Card."""
+        norm_id = card_id.strip().lower()
+        if not norm_id:
+            raise ValueError("card_id must be non-empty")
+        await self._request(
+            "DELETE",
+            f"/api/v1/users/me/contact-cards/{quote(norm_id, safe='')}",
+        )
+
+    async def set_channel_federation_access(
+        self,
+        channel_id: str,
+        federation_access: FederationAccess,
+    ) -> Channel:
+        """Set a channel's Phase 14 federation access mode."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if (
+            not isinstance(federation_access, str)
+            or federation_access not in VALID_FEDERATION_ACCESS_VALUES
+        ):
+            raise ValueError(
+                f"Invalid federation_access {federation_access!r}; expected one of "
+                f"{sorted(VALID_FEDERATION_ACCESS_VALUES)}"
+            )
+        resp = await self._request(
+            "PUT",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/federation-access",
+            json_body={"federation_access": federation_access},
+        )
+        data = resp.json() if resp.content else {}
+        raw_channel = data.get("channel") if isinstance(data, Mapping) else None
+        return Channel.from_dict(raw_channel if isinstance(raw_channel, Mapping) else data)
+
+    async def post_visit_keys(
+        self,
+        channel_id: str,
+        *,
+        visit_epoch: int,
+        sender_device_id: str,
+        envelopes: Sequence[VisitKeyEnvelope | Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Upload ML-KEM-768 wrapped ephemeral portal ``CEK_visit`` envelopes."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if isinstance(visit_epoch, bool) or not isinstance(visit_epoch, int) or visit_epoch < 1:
+            raise ValueError(f"visit_epoch must be an integer >= 1, got {visit_epoch!r}")
+        norm_sender = sender_device_id.strip().lower()
+        if not norm_sender:
+            raise ValueError("sender_device_id must be non-empty")
+        if not envelopes:
+            raise ValueError("envelopes must be non-empty")
+        encoded: list[dict[str, Any]] = []
+        for item in envelopes:
+            if isinstance(item, VisitKeyEnvelope):
+                encoded.append(item.to_dict())
+            elif isinstance(item, Mapping):
+                encoded.append(dict(item))
+            else:
+                raise TypeError("Each envelope must be a VisitKeyEnvelope or Mapping")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/visit-keys",
+            json_body={
+                "visit_epoch": visit_epoch,
+                "sender_device_id": norm_sender,
+                "envelopes": encoded,
+            },
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def get_visit_keys(
+        self,
+        channel_id: str,
+        *,
+        visit_epoch: int | None = None,
+        device_id: str | None = None,
+    ) -> list[VisitKeyEnvelope]:
+        """Fetch wrapped ephemeral portal ``CEK_visit`` envelopes for the caller's device."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        params: dict[str, Any] = {}
+        if visit_epoch is not None:
+            if (
+                isinstance(visit_epoch, bool)
+                or not isinstance(visit_epoch, int)
+                or visit_epoch < 1
+            ):
+                raise ValueError(f"visit_epoch must be an integer >= 1, got {visit_epoch!r}")
+            params["visit_epoch"] = visit_epoch
+        if device_id is not None:
+            norm_did = device_id.strip().lower()
+            if not norm_did:
+                raise ValueError("device_id must be non-empty")
+            params["device_id"] = norm_did
+        resp = await self._request(
+            "GET",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/visit-keys",
+            params=params or None,
+        )
+        data = resp.json() if resp.content else []
+        rows = data.get("envelopes") if isinstance(data, Mapping) else data
+        if not isinstance(rows, list):
+            raise CampfireClientError(
+                "Invalid GET /visit-keys response: expected array or {'envelopes': [...]}"
+            )
+        return [
+            VisitKeyEnvelope.from_dict(row, channel_id=norm_cid)
+            for row in rows
             if isinstance(row, Mapping)
         ]

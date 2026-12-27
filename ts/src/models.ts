@@ -2553,3 +2553,316 @@ export function parseTabletopWsEvent(
     slice: parseTablePrivateSlice(payload, channelId),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 14: Diegetic Portals, Travel Parties, Contact Cards & Visit Keys
+// ---------------------------------------------------------------------------
+
+export type Phase14WsEventType =
+  | "portal_updated"
+  | "party_updated"
+  | "party_whisper_envelope"
+  | "visit_key_available";
+
+export const PHASE14_WS_EVENTS: ReadonlySet<string> = new Set([
+  "portal_updated",
+  "party_updated",
+  "party_whisper_envelope",
+  "visit_key_available",
+]);
+
+export type ReachabilityTier =
+  | "friends_only"
+  | "peered_servers"
+  | "message_requests"
+  | "contact_card_only";
+
+export const VALID_REACHABILITY_TIERS: ReadonlySet<string> = new Set([
+  "friends_only",
+  "peered_servers",
+  "message_requests",
+  "contact_card_only",
+]);
+
+export type FederationAccess = "local_only" | "peered_only" | "open_guests";
+
+export const VALID_FEDERATION_ACCESS_VALUES: ReadonlySet<string> = new Set([
+  "local_only",
+  "peered_only",
+  "open_guests",
+]);
+
+export const MIN_PARTY_SIZE = 2;
+export const MAX_PARTY_SIZE = 6;
+
+export function validatePortalId(value: unknown, fieldName = "portal_id"): string {
+  if (typeof value !== "string") {
+    throw new Error(`${fieldName} must be a string`);
+  }
+  if (value.includes("|") || TABLE_MODEL_CONTROL_RE.test(value)) {
+    throw new Error(`${fieldName} must not contain '|' or control characters`);
+  }
+  const cleaned = value.trim();
+  if (!cleaned) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return cleaned;
+}
+
+export function validatePartySize(maxSize: unknown): number {
+  if (typeof maxSize !== "number" || !Number.isInteger(maxSize) || maxSize < MIN_PARTY_SIZE || maxSize > MAX_PARTY_SIZE) {
+    throw new RangeError(
+      `max_size must be an integer in [${MIN_PARTY_SIZE}, ${MAX_PARTY_SIZE}], got ${String(maxSize)}`,
+    );
+  }
+  return maxSize;
+}
+
+export interface PortalBinding {
+  portal_id: string;
+  channel_id: string;
+  target_domain: string;
+  target_channel_id: string | null;
+  label: string | null;
+  active: boolean;
+  updated_at: string | null;
+}
+
+export function parsePortalBinding(raw: Record<string, any>): PortalBinding {
+  const portalId = validatePortalId(raw.portal_id, "portal_id");
+  const channelId = typeof raw.channel_id === "string" ? raw.channel_id.trim().toLowerCase() : "";
+  if (!channelId) {
+    throw new Error("channel_id must be a non-empty string");
+  }
+  const targetDomain =
+    typeof raw.target_domain === "string" ? raw.target_domain.trim().toLowerCase() : "";
+  if (!targetDomain) {
+    throw new Error("target_domain must be a non-empty string");
+  }
+  return {
+    portal_id: portalId,
+    channel_id: channelId,
+    target_domain: targetDomain,
+    target_channel_id:
+      raw.target_channel_id !== null && raw.target_channel_id !== undefined
+        ? String(raw.target_channel_id)
+        : null,
+    label: raw.label !== null && raw.label !== undefined ? String(raw.label) : null,
+    active: Boolean(raw.active ?? true),
+    updated_at:
+      raw.updated_at !== null && raw.updated_at !== undefined ? String(raw.updated_at) : null,
+  };
+}
+
+export interface PartyState {
+  party_id: string;
+  leader_user_id: string;
+  member_user_ids: string[];
+  channel_id: string | null;
+  portal_id: string | null;
+  max_size: number;
+  status: string;
+  destination_domain: string | null;
+  destination_channel_id: string | null;
+  party_epoch: number;
+  updated_at: string | null;
+}
+
+export function parsePartyState(raw: Record<string, any>): PartyState {
+  const partyId = typeof raw.party_id === "string" ? raw.party_id.trim().toLowerCase() : "";
+  if (!partyId) {
+    throw new Error("party_id must be a non-empty string");
+  }
+  const leaderUserId =
+    typeof raw.leader_user_id === "string" ? raw.leader_user_id.trim().toLowerCase() : "";
+  if (!leaderUserId) {
+    throw new Error("leader_user_id must be a non-empty string");
+  }
+  const rawMax = raw.max_size ?? MAX_PARTY_SIZE;
+  const maxSize = typeof rawMax === "number" ? rawMax : Number.parseInt(String(rawMax), 10);
+  validatePartySize(maxSize);
+  const rawEpoch = raw.party_epoch ?? 1;
+  const partyEpoch = typeof rawEpoch === "number" ? rawEpoch : Number.parseInt(String(rawEpoch), 10);
+  if (!Number.isInteger(partyEpoch) || partyEpoch < 1) {
+    throw new RangeError(`party_epoch must be an integer >= 1, got ${String(rawEpoch)}`);
+  }
+  const portalId =
+    raw.portal_id !== null && raw.portal_id !== undefined
+      ? validatePortalId(raw.portal_id, "portal_id")
+      : null;
+  const members = Array.isArray(raw.member_user_ids)
+    ? raw.member_user_ids.map((m) => String(m).trim().toLowerCase())
+    : [];
+  return {
+    party_id: partyId,
+    leader_user_id: leaderUserId,
+    member_user_ids: members,
+    channel_id:
+      raw.channel_id !== null && raw.channel_id !== undefined ? String(raw.channel_id) : null,
+    portal_id: portalId,
+    max_size: maxSize,
+    status: String(raw.status ?? "gathering"),
+    destination_domain:
+      raw.destination_domain !== null && raw.destination_domain !== undefined
+        ? String(raw.destination_domain)
+        : null,
+    destination_channel_id:
+      raw.destination_channel_id !== null && raw.destination_channel_id !== undefined
+        ? String(raw.destination_channel_id)
+        : null,
+    party_epoch: partyEpoch,
+    updated_at:
+      raw.updated_at !== null && raw.updated_at !== undefined ? String(raw.updated_at) : null,
+  };
+}
+
+export interface ContactCard {
+  id: string;
+  handle: string;
+  fp_sha384: string;
+  intro_token: string;
+  uri: string;
+  label: string | null;
+  max_uses: number | null;
+  uses_count: number;
+  expires_at: string | null;
+  created_at: string | null;
+  revoked: boolean;
+}
+
+export function parseContactCard(raw: Record<string, any>): ContactCard {
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!id) {
+    throw new Error("id must be a non-empty string");
+  }
+  const fpSha384 = validateTableSha384Model(raw.fp_sha384, "fp_sha384");
+  const rawUses = raw.uses_count ?? 0;
+  const usesCount = typeof rawUses === "number" ? rawUses : Number.parseInt(String(rawUses), 10);
+  if (!Number.isInteger(usesCount) || usesCount < 0) {
+    throw new RangeError(`uses_count must be an integer >= 0, got ${String(rawUses)}`);
+  }
+  let maxUses: number | null = null;
+  if (raw.max_uses !== null && raw.max_uses !== undefined) {
+    maxUses = typeof raw.max_uses === "number" ? raw.max_uses : Number.parseInt(String(raw.max_uses), 10);
+    if (!Number.isInteger(maxUses) || maxUses < 1) {
+      throw new RangeError(`max_uses must be an integer >= 1, got ${String(raw.max_uses)}`);
+    }
+  }
+  return {
+    id,
+    handle: String(raw.handle),
+    fp_sha384: fpSha384,
+    intro_token: String(raw.intro_token),
+    uri: String(raw.uri),
+    label: raw.label !== null && raw.label !== undefined ? String(raw.label) : null,
+    max_uses: maxUses,
+    uses_count: usesCount,
+    expires_at:
+      raw.expires_at !== null && raw.expires_at !== undefined ? String(raw.expires_at) : null,
+    created_at:
+      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+    revoked: Boolean(raw.revoked ?? false),
+  };
+}
+
+export interface VisitKeyEnvelope {
+  channel_id: string;
+  visit_epoch: number;
+  sender_user_id: string;
+  sender_device_id: string;
+  sender_ik_sig_pub_b64: string;
+  recipient_user_id: string;
+  recipient_device_id: string;
+  kem_ciphertext_b64: string;
+  wrapped_key_b64: string;
+  sender_sig_b64: string;
+  created_at: string | null;
+}
+
+export function parseVisitKeyEnvelope(
+  raw: Record<string, any>,
+  fallbackChannelId = "",
+): VisitKeyEnvelope {
+  const channelId = String(raw.channel_id ?? fallbackChannelId).trim().toLowerCase();
+  if (!channelId) {
+    throw new Error("channel_id must be a non-empty string");
+  }
+  const rawEpoch = raw.visit_epoch;
+  const visitEpoch = typeof rawEpoch === "number" ? rawEpoch : Number.parseInt(String(rawEpoch), 10);
+  if (!Number.isInteger(visitEpoch) || visitEpoch < 1) {
+    throw new RangeError(`visit_epoch must be an integer >= 1, got ${String(rawEpoch)}`);
+  }
+  const reqLower = (key: string): string => {
+    const v = raw[key];
+    if (typeof v !== "string" || !v.trim()) {
+      throw new Error(`${key} must be a non-empty string`);
+    }
+    return v.trim().toLowerCase();
+  };
+  return {
+    channel_id: channelId,
+    visit_epoch: visitEpoch,
+    sender_user_id: reqLower("sender_user_id"),
+    sender_device_id: reqLower("sender_device_id"),
+    sender_ik_sig_pub_b64: String(raw.sender_ik_sig_pub_b64),
+    recipient_user_id: reqLower("recipient_user_id"),
+    recipient_device_id: reqLower("recipient_device_id"),
+    kem_ciphertext_b64: String(raw.kem_ciphertext_b64),
+    wrapped_key_b64: String(raw.wrapped_key_b64),
+    sender_sig_b64: String(raw.sender_sig_b64),
+    created_at:
+      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+  };
+}
+
+export type ParsedPhase14WsEvent =
+  | { type: "portal_updated"; portal: PortalBinding }
+  | { type: "party_updated"; party: PartyState }
+  | { type: "party_whisper_envelope"; party_id: string; envelope: Record<string, any> }
+  | { type: "visit_key_available"; channel_id: string; envelope: VisitKeyEnvelope };
+
+export function parsePhase14WsEvent(
+  frame: Record<string, any>,
+): ParsedPhase14WsEvent | null {
+  const eventType = frame?.type;
+  if (typeof eventType !== "string" || !PHASE14_WS_EVENTS.has(eventType)) {
+    return null;
+  }
+  const payload =
+    frame.payload && typeof frame.payload === "object"
+      ? (frame.payload as Record<string, any>)
+      : frame;
+  if (eventType === "portal_updated") {
+    const rawPortal =
+      payload.portal && typeof payload.portal === "object"
+        ? (payload.portal as Record<string, any>)
+        : payload;
+    return {
+      type: "portal_updated",
+      portal: parsePortalBinding(rawPortal),
+    };
+  }
+  if (eventType === "party_updated") {
+    const rawParty =
+      payload.party && typeof payload.party === "object"
+        ? (payload.party as Record<string, any>)
+        : payload;
+    return {
+      type: "party_updated",
+      party: parsePartyState(rawParty),
+    };
+  }
+  if (eventType === "party_whisper_envelope") {
+    return {
+      type: "party_whisper_envelope",
+      party_id: String(payload.party_id ?? frame.party_id ?? ""),
+      envelope: { ...payload },
+    };
+  }
+  const channelId = String(payload.channel_id ?? frame.channel_id ?? "");
+  return {
+    type: "visit_key_available",
+    channel_id: channelId,
+    envelope: parseVisitKeyEnvelope(payload, channelId),
+  };
+}

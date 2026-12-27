@@ -137,6 +137,10 @@ TABLE_SLICE_AAD_PREFIX: Final[bytes] = b"campfire-table-slice-v1|"
 TABLE_SLICE_SIG_DOMAIN: Final[bytes] = b"campfire-table-slice-sig-v1|"
 RNG_COMMIT_PREFIX: Final[bytes] = b"campfire-table-rng-commit-v1|"
 RNG_SEED_PREFIX: Final[bytes] = b"campfire-table-rng-seed-v1|"
+PARTY_WHISPER_AAD_PREFIX: Final[bytes] = b"campfire-party-whisper-v1|"
+PARTY_WHISPER_SIG_DOMAIN: Final[bytes] = b"campfire-party-whisper-sig-v1|"
+VISIT_KEY_AAD_PREFIX: Final[bytes] = b"campfire-visit-key-v1|"
+VISIT_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-visit-key-sig-v1|"
 TABLE_MIN_SEAT_INDEX: Final[int] = 0
 TABLE_MAX_SEAT_INDEX: Final[int] = 7
 TABLE_RNG_SALT_LEN: Final[int] = 32
@@ -3909,3 +3913,137 @@ def derive_rng_u32(round_seed: bytes, index: int) -> int:
         raise ValueError(f"index must be an integer in [0, 2^32-1], got {index!r}")
     digest = hashlib.sha384(bytes(round_seed) + struct.pack(">I", index)).digest()
     return int(struct.unpack(">I", digest[:4])[0])
+
+
+# ---------------------------------------------------------------------------
+# Phase 14: Diegetic Federation, Party Whispers, Visit Keys & Contact Cards
+# ---------------------------------------------------------------------------
+
+_CONTACT_CARD_LOCAL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9._-]{1,64}$")
+_CONTACT_CARD_INTRO_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{8,256}$")
+_CONTACT_CARD_URI_RE: Final[re.Pattern[str]] = re.compile(
+    r"^campfire://contact/([^/?#\s]+)\?([^#\s]+)$"
+)
+_CONTACT_CARD_MAX_URI_LEN: Final[int] = 512
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedContactCardUri:
+    """Validated components of a ``campfire://contact/<handle>?fp=<96-hex>&intro=<token>`` URI."""
+
+    handle: str
+    fp_sha384: str
+    intro_token: str
+
+
+def _norm_contact_handle(handle: str) -> str:
+    if not isinstance(handle, str):
+        raise ValueError("handle must be a string")
+    if _TABLE_CONTROL_CHAR_RE.search(handle) or any(c in handle for c in " /?#&=%|"):
+        raise ValueError(f"Invalid contact card handle: {handle!r}")
+    norm = handle.strip().lower()
+    parts = norm.split("@")
+    if len(parts) != 2:
+        raise ValueError(f"Contact card handle must be 'user@domain', got {handle!r}")
+    local, domain = parts
+    if not _CONTACT_CARD_LOCAL_RE.fullmatch(local):
+        raise ValueError(f"Invalid contact card username in handle: {handle!r}")
+    if not _CARD_DOMAIN_RE.fullmatch(domain):
+        raise ValueError(f"Invalid contact card domain in handle: {handle!r}")
+    return f"{local}@{domain}"
+
+
+def _validate_contact_intro_token(intro_token: str) -> str:
+    if not isinstance(intro_token, str) or not _CONTACT_CARD_INTRO_RE.fullmatch(intro_token):
+        raise ValueError(
+            "intro_token must be an 8..256 character URL-safe token matching [A-Za-z0-9_-]"
+        )
+    return intro_token
+
+
+def build_party_whisper_aad(
+    party_id: str | bytes,
+    party_epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a wrapped Party Whisper key envelope.
+
+    Format:
+    ``campfire-party-whisper-v1|<party_id>|<party_epoch>|<sender_device_id>|<recipient_device_id>``
+    """
+    if isinstance(party_epoch, bool) or not isinstance(party_epoch, int) or party_epoch < 1:
+        raise ValueError(f"party_epoch must be an integer >= 1, got {party_epoch!r}")
+    pid = _norm_table_field(party_id, "party_id", lowercase=True)
+    sender_dev = _norm_table_field(sender_device_id, "sender_device_id", lowercase=True)
+    recip_dev = _norm_table_field(recipient_device_id, "recipient_device_id", lowercase=True)
+    return (
+        PARTY_WHISPER_AAD_PREFIX
+        + f"{pid}|{party_epoch}|{sender_dev}|{recip_dev}".encode()
+    )
+
+
+def build_visit_key_aad(
+    channel_id: str | bytes,
+    visit_epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a wrapped ephemeral portal ``CEK_visit`` envelope.
+
+    Format:
+    ``campfire-visit-key-v1|<channel_id>|<visit_epoch>|<sender_device_id>|<recipient_device_id>``
+    """
+    if isinstance(visit_epoch, bool) or not isinstance(visit_epoch, int) or visit_epoch < 1:
+        raise ValueError(f"visit_epoch must be an integer >= 1, got {visit_epoch!r}")
+    cid = _norm_table_field(channel_id, "channel_id", lowercase=True)
+    sender_dev = _norm_table_field(sender_device_id, "sender_device_id", lowercase=True)
+    recip_dev = _norm_table_field(recipient_device_id, "recipient_device_id", lowercase=True)
+    return (
+        VISIT_KEY_AAD_PREFIX
+        + f"{cid}|{visit_epoch}|{sender_dev}|{recip_dev}".encode()
+    )
+
+
+def build_contact_card_uri(handle: str, fp_sha384: str, intro_token: str) -> str:
+    """Build a canonical ``campfire://contact/<handle>?fp=<96-hex>&intro=<urlsafe-token>`` URI."""
+    norm_handle = _norm_contact_handle(handle)
+    norm_fp = _norm_table_sha384(fp_sha384, "fp_sha384")
+    norm_intro = _validate_contact_intro_token(intro_token)
+    return f"campfire://contact/{norm_handle}?fp={norm_fp}&intro={norm_intro}"
+
+
+def parse_contact_card_uri(uri: str) -> ParsedContactCardUri:
+    """Strictly parse and validate a ``campfire://contact/<handle>?fp=<96-hex>&intro=<tok>`` URI."""
+    if not isinstance(uri, str):
+        raise ValueError("Contact card URI must be a string")
+    if len(uri) > _CONTACT_CARD_MAX_URI_LEN:
+        raise ValueError(f"Contact card URI exceeds max length of {_CONTACT_CARD_MAX_URI_LEN}")
+    if _TABLE_CONTROL_CHAR_RE.search(uri):
+        raise ValueError("Contact card URI must not contain control characters")
+    if uri != uri.strip():
+        raise ValueError("Contact card URI must not have leading or trailing whitespace")
+    match = _CONTACT_CARD_URI_RE.fullmatch(uri)
+    if match is None:
+        raise ValueError(
+            "Invalid contact card URI; expected campfire://contact/<handle>?fp=<96-hex>&intro=<token>"
+        )
+    raw_handle, raw_query = match.group(1), match.group(2)
+    norm_handle = _norm_contact_handle(raw_handle)
+    params: dict[str, str] = {}
+    for segment in raw_query.split("&"):
+        if not segment or "=" not in segment:
+            raise ValueError("Invalid query parameter in contact card URI")
+        key, sep, val = segment.partition("=")
+        if "=" in val or not sep:
+            raise ValueError("Invalid query parameter syntax in contact card URI")
+        if key not in ("fp", "intro"):
+            raise ValueError(f"Unexpected query parameter in contact card URI: {key!r}")
+        if key in params:
+            raise ValueError(f"Duplicate query parameter in contact card URI: {key!r}")
+        params[key] = val
+    if set(params.keys()) != {"fp", "intro"}:
+        raise ValueError("Contact card URI must include both 'fp' and 'intro' query parameters")
+    norm_fp = _norm_table_sha384(params["fp"], "fp")
+    norm_intro = _validate_contact_intro_token(params["intro"])
+    return ParsedContactCardUri(handle=norm_handle, fp_sha384=norm_fp, intro_token=norm_intro)

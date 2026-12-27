@@ -33,24 +33,33 @@ import {
   parseMessageEnvelope,
   parseBridgeBadge,
   parseNotificationPreferences,
+  parsePartyState,
+  parsePortalBinding,
   parsePushSubscription,
+  parseContactCard,
   parseTablePrivateSlice,
   parseTableSession,
   parseTableSliceEnvelopeItem,
   parseTableStateEnvelope,
   parseUploadTableSlicesResponse,
+  parseVisitKeyEnvelope,
   resolveArchivedOrigin,
   resolveBridgedAuthor,
   validateBridgedAuthor,
+  validatePartySize,
+  validatePortalId,
+  MAX_PARTY_SIZE,
   MAX_TABLE_SLICES_PER_BATCH,
   VALID_ACTIVITY_VISIBILITIES,
   VALID_BARD_SOURCE_KINDS,
   VALID_BARD_TRANSPORT_ACTIONS,
   VALID_COWATCH_HANDOFF_ACTIONS,
   VALID_COWATCH_TRANSPORT_ACTIONS,
+  VALID_FEDERATION_ACCESS_VALUES,
   VALID_POSTURES,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
+  VALID_REACHABILITY_TIERS,
   VALID_TABLE_ENVELOPE_KINDS,
   VALID_TABLE_SEAT_ACTIONS,
   VALID_TRACE_KINDS,
@@ -68,6 +77,7 @@ import {
   type BridgedAuthor,
   type Channel,
   type ChannelTracesResponse,
+  type ContactCard,
   type CoWatchHandoffAction,
   type CoWatchState,
   type CoWatchTransportAction,
@@ -87,6 +97,7 @@ import {
   type DmThread,
   type Embed,
   type FederatedCallJoinInfo,
+  type FederationAccess,
   type FederationPeer,
   type FriendEntry,
   type GuestChannelEnterResponse,
@@ -107,10 +118,13 @@ import {
   type NexusDirectoryResponse,
   type NexusEdge,
   type NotificationPreferences,
+  type PartyState,
+  type PortalBinding,
   type PresencePosture,
   type PresenceStatus,
   type PushSubscription,
   type PushTransport,
+  type ReachabilityTier,
   type ReadState,
   type ServerCard,
   type ServerInfo,
@@ -118,6 +132,7 @@ import {
   type TablePrivateSlice,
   type TableSeatAction,
   type TableSession,
+  type VisitKeyEnvelope,
   type TableSliceEnvelopeItem,
   type TableStateEnvelope,
   type ToyEvent,
@@ -4668,5 +4683,416 @@ export class CampfireClient {
     return raw
       .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
       .map((r) => parseTablePrivateSlice(r, normCid));
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 14: Diegetic Portals, Travel Parties, Contact Cards & Visit Keys
+  // ------------------------------------------------------------------
+
+  async listPortals(channelId?: string | null): Promise<PortalBinding[]> {
+    const params = new URLSearchParams();
+    if (channelId !== undefined && channelId !== null) {
+      const normCid = channelId.trim().toLowerCase();
+      if (!normCid) throw new Error("channelId must be non-empty");
+      params.set("channel_id", normCid);
+    }
+    const qs = params.toString();
+    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+      "GET",
+      `/api/v1/portals${qs ? `?${qs}` : ""}`,
+    );
+    const rows = Array.isArray(raw) ? raw : raw?.portals;
+    if (!Array.isArray(rows)) {
+      throw new CampfireClientError(
+        "Invalid GET /api/v1/portals response: expected array or { portals: [...] }",
+      );
+    }
+    return rows
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parsePortalBinding(r));
+  }
+
+  async putAdminPortal(
+    channelId: string,
+    portalId: string,
+    options: {
+      targetDomain: string;
+      targetChannelId?: string | null;
+      label?: string | null;
+      active?: boolean;
+    },
+  ): Promise<PortalBinding> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanPid = validatePortalId(portalId, "portalId");
+    const normDomain = options.targetDomain.trim().toLowerCase();
+    if (!normDomain) throw new Error("targetDomain must be non-empty");
+    const body: Record<string, unknown> = {
+      target_domain: normDomain,
+      active: Boolean(options.active ?? true),
+    };
+    if (options.targetChannelId !== undefined && options.targetChannelId !== null) {
+      body.target_channel_id = options.targetChannelId.trim().toLowerCase();
+    }
+    if (options.label !== undefined && options.label !== null) {
+      body.label = options.label;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      `/api/v1/admin/channels/${encodeURIComponent(normCid)}/portals/${encodeURIComponent(cleanPid)}`,
+      { body },
+    );
+    const portalRaw =
+      raw?.portal && typeof raw.portal === "object"
+        ? (raw.portal as Record<string, any>)
+        : raw;
+    if (!portalRaw || typeof portalRaw !== "object" || Array.isArray(portalRaw)) {
+      throw new CampfireClientError("Invalid PUT admin portal response: expected JSON object");
+    }
+    return parsePortalBinding(portalRaw);
+  }
+
+  async deleteAdminPortal(channelId: string, portalId: string): Promise<void> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanPid = validatePortalId(portalId, "portalId");
+    await this.request(
+      "DELETE",
+      `/api/v1/admin/channels/${encodeURIComponent(normCid)}/portals/${encodeURIComponent(cleanPid)}`,
+    );
+  }
+
+  async partyGather(
+    channelId: string,
+    portalId: string,
+    options: { maxSize?: number } = {},
+  ): Promise<PartyState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const cleanPid = validatePortalId(portalId, "portalId");
+    const maxSize = options.maxSize ?? MAX_PARTY_SIZE;
+    validatePartySize(maxSize);
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      "/api/v1/parties/gather",
+      {
+        body: {
+          channel_id: normCid,
+          portal_id: cleanPid,
+          max_size: maxSize,
+        },
+      },
+    );
+    const partyRaw =
+      raw?.party && typeof raw.party === "object" ? (raw.party as Record<string, any>) : raw;
+    if (!partyRaw || typeof partyRaw !== "object" || Array.isArray(partyRaw)) {
+      throw new CampfireClientError("Invalid POST /api/v1/parties/gather response");
+    }
+    return parsePartyState(partyRaw);
+  }
+
+  async partyJoin(partyId: string): Promise<PartyState> {
+    const normPid = partyId.trim().toLowerCase();
+    if (!normPid) throw new Error("partyId must be non-empty");
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/parties/${encodeURIComponent(normPid)}/join`,
+    );
+    const partyRaw =
+      raw?.party && typeof raw.party === "object" ? (raw.party as Record<string, any>) : raw;
+    return parsePartyState(partyRaw ?? {});
+  }
+
+  async partyLeave(partyId: string): Promise<PartyState> {
+    const normPid = partyId.trim().toLowerCase();
+    if (!normPid) throw new Error("partyId must be non-empty");
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/parties/${encodeURIComponent(normPid)}/leave`,
+    );
+    const partyRaw =
+      raw?.party && typeof raw.party === "object" ? (raw.party as Record<string, any>) : raw;
+    return parsePartyState(partyRaw ?? {});
+  }
+
+  async partyDepart(
+    partyId: string,
+    options: { ttlSeconds?: number | null } = {},
+  ): Promise<PartyState> {
+    const normPid = partyId.trim().toLowerCase();
+    if (!normPid) throw new Error("partyId must be non-empty");
+    const body: Record<string, unknown> = {};
+    if (options.ttlSeconds !== undefined && options.ttlSeconds !== null) {
+      if (
+        !Number.isInteger(options.ttlSeconds) ||
+        options.ttlSeconds < 1 ||
+        options.ttlSeconds > crypto.PASSPORT_MAX_TTL_SECONDS
+      ) {
+        throw new RangeError(
+          `ttlSeconds must be an integer in [1, ${crypto.PASSPORT_MAX_TTL_SECONDS}], got ${String(options.ttlSeconds)}`,
+        );
+      }
+      body.ttl_seconds = options.ttlSeconds;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/parties/${encodeURIComponent(normPid)}/depart`,
+      { body: Object.keys(body).length > 0 ? body : undefined },
+    );
+    const partyRaw =
+      raw?.party && typeof raw.party === "object" ? (raw.party as Record<string, any>) : raw;
+    return parsePartyState(partyRaw ?? {});
+  }
+
+  async partyReturnHome(partyId: string): Promise<PartyState> {
+    const normPid = partyId.trim().toLowerCase();
+    if (!normPid) throw new Error("partyId must be non-empty");
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/parties/${encodeURIComponent(normPid)}/return-home`,
+    );
+    const partyRaw =
+      raw?.party && typeof raw.party === "object" ? (raw.party as Record<string, any>) : raw;
+    return parsePartyState(partyRaw ?? {});
+  }
+
+  async postPartyWhisperEnvelopes(
+    partyId: string,
+    params: {
+      partyEpoch: number;
+      senderDeviceId: string;
+      envelopes: Record<string, any>[];
+    },
+  ): Promise<Record<string, any>> {
+    const normPid = partyId.trim().toLowerCase();
+    if (!normPid) throw new Error("partyId must be non-empty");
+    if (!Number.isInteger(params.partyEpoch) || params.partyEpoch < 1) {
+      throw new RangeError(`partyEpoch must be an integer >= 1, got ${String(params.partyEpoch)}`);
+    }
+    const normSender = params.senderDeviceId.trim().toLowerCase();
+    if (!normSender) throw new Error("senderDeviceId must be non-empty");
+    if (params.envelopes.length < 1 || params.envelopes.length > MAX_TABLE_SLICES_PER_BATCH) {
+      throw new RangeError(
+        `envelopes must contain 1..${MAX_TABLE_SLICES_PER_BATCH} items, got ${params.envelopes.length}`,
+      );
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/parties/${encodeURIComponent(normPid)}/whisper/envelopes`,
+      {
+        body: {
+          party_epoch: params.partyEpoch,
+          sender_device_id: normSender,
+          envelopes: params.envelopes.map((e) => ({ ...e })),
+        },
+      },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getPartyWhisperEnvelopes(
+    partyId: string,
+    options: { partyEpoch?: number | null; deviceId?: string | null } = {},
+  ): Promise<Record<string, any>[]> {
+    const normPid = partyId.trim().toLowerCase();
+    if (!normPid) throw new Error("partyId must be non-empty");
+    const params = new URLSearchParams();
+    if (options.partyEpoch !== undefined && options.partyEpoch !== null) {
+      if (!Number.isInteger(options.partyEpoch) || options.partyEpoch < 1) {
+        throw new RangeError(
+          `partyEpoch must be an integer >= 1, got ${String(options.partyEpoch)}`,
+        );
+      }
+      params.set("party_epoch", String(options.partyEpoch));
+    }
+    if (options.deviceId !== undefined && options.deviceId !== null) {
+      const normDid = options.deviceId.trim().toLowerCase();
+      if (!normDid) throw new Error("deviceId must be non-empty");
+      params.set("device_id", normDid);
+    }
+    const qs = params.toString();
+    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+      "GET",
+      `/api/v1/parties/${encodeURIComponent(normPid)}/whisper/envelopes${qs ? `?${qs}` : ""}`,
+    );
+    const rows = Array.isArray(raw) ? raw : raw?.envelopes;
+    if (!Array.isArray(rows)) {
+      throw new CampfireClientError(
+        "Invalid GET party whisper envelopes response: expected array or { envelopes: [...] }",
+      );
+    }
+    return rows
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => ({ ...r }));
+  }
+
+  async setReachability(tier: ReachabilityTier): Promise<Record<string, any>> {
+    if (typeof tier !== "string" || !VALID_REACHABILITY_TIERS.has(tier)) {
+      throw new Error(
+        `Invalid reachability tier '${String(tier)}'; expected one of ${[...VALID_REACHABILITY_TIERS].sort().join(", ")}`,
+      );
+    }
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      "/api/v1/users/me/reachability",
+      { body: { reachability_tier: tier } },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : { reachability_tier: tier };
+  }
+
+  async listContactCards(): Promise<ContactCard[]> {
+    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+      "GET",
+      "/api/v1/users/me/contact-cards",
+    );
+    const rows = Array.isArray(raw) ? raw : raw?.contact_cards;
+    if (!Array.isArray(rows)) {
+      throw new CampfireClientError("Invalid GET /api/v1/users/me/contact-cards response");
+    }
+    return rows
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parseContactCard(r));
+  }
+
+  async createContactCard(
+    options: {
+      label?: string | null;
+      maxUses?: number | null;
+      ttlSeconds?: number | null;
+    } = {},
+  ): Promise<ContactCard> {
+    const body: Record<string, unknown> = {};
+    if (options.label !== undefined && options.label !== null) {
+      body.label = options.label;
+    }
+    if (options.maxUses !== undefined && options.maxUses !== null) {
+      if (!Number.isInteger(options.maxUses) || options.maxUses < 1) {
+        throw new RangeError(`maxUses must be an integer >= 1, got ${String(options.maxUses)}`);
+      }
+      body.max_uses = options.maxUses;
+    }
+    if (options.ttlSeconds !== undefined && options.ttlSeconds !== null) {
+      if (!Number.isInteger(options.ttlSeconds) || options.ttlSeconds < 1) {
+        throw new RangeError(
+          `ttlSeconds must be an integer >= 1, got ${String(options.ttlSeconds)}`,
+        );
+      }
+      body.ttl_seconds = options.ttlSeconds;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      "/api/v1/users/me/contact-cards",
+      { body: Object.keys(body).length > 0 ? body : undefined },
+    );
+    const cardRaw =
+      raw?.contact_card && typeof raw.contact_card === "object"
+        ? (raw.contact_card as Record<string, any>)
+        : raw;
+    if (!cardRaw || typeof cardRaw !== "object" || Array.isArray(cardRaw)) {
+      throw new CampfireClientError("Invalid POST /api/v1/users/me/contact-cards response");
+    }
+    return parseContactCard(cardRaw);
+  }
+
+  async deleteContactCard(cardId: string): Promise<void> {
+    const normId = cardId.trim().toLowerCase();
+    if (!normId) throw new Error("cardId must be non-empty");
+    await this.request(
+      "DELETE",
+      `/api/v1/users/me/contact-cards/${encodeURIComponent(normId)}`,
+    );
+  }
+
+  async setChannelFederationAccess(
+    channelId: string,
+    federationAccess: FederationAccess,
+  ): Promise<Channel> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (
+      typeof federationAccess !== "string" ||
+      !VALID_FEDERATION_ACCESS_VALUES.has(federationAccess)
+    ) {
+      throw new Error(
+        `Invalid federationAccess '${String(federationAccess)}'; expected one of ${[...VALID_FEDERATION_ACCESS_VALUES].sort().join(", ")}`,
+      );
+    }
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/federation-access`,
+      { body: { federation_access: federationAccess } },
+    );
+    const ch = (
+      raw?.channel && typeof raw.channel === "object" ? raw.channel : raw
+    ) as Channel;
+    return { ...ch, is_archived: Boolean(ch.is_archived ?? false) };
+  }
+
+  async postVisitKeys(
+    channelId: string,
+    params: {
+      visitEpoch: number;
+      senderDeviceId: string;
+      envelopes: (VisitKeyEnvelope | Record<string, any>)[];
+    },
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!Number.isInteger(params.visitEpoch) || params.visitEpoch < 1) {
+      throw new RangeError(`visitEpoch must be an integer >= 1, got ${String(params.visitEpoch)}`);
+    }
+    const normSender = params.senderDeviceId.trim().toLowerCase();
+    if (!normSender) throw new Error("senderDeviceId must be non-empty");
+    if (params.envelopes.length < 1) {
+      throw new RangeError("envelopes must be non-empty");
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/visit-keys`,
+      {
+        body: {
+          visit_epoch: params.visitEpoch,
+          sender_device_id: normSender,
+          envelopes: params.envelopes.map((e) => ({ ...e })),
+        },
+      },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getVisitKeys(
+    channelId: string,
+    options: { visitEpoch?: number | null; deviceId?: string | null } = {},
+  ): Promise<VisitKeyEnvelope[]> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const params = new URLSearchParams();
+    if (options.visitEpoch !== undefined && options.visitEpoch !== null) {
+      if (!Number.isInteger(options.visitEpoch) || options.visitEpoch < 1) {
+        throw new RangeError(
+          `visitEpoch must be an integer >= 1, got ${String(options.visitEpoch)}`,
+        );
+      }
+      params.set("visit_epoch", String(options.visitEpoch));
+    }
+    if (options.deviceId !== undefined && options.deviceId !== null) {
+      const normDid = options.deviceId.trim().toLowerCase();
+      if (!normDid) throw new Error("deviceId must be non-empty");
+      params.set("device_id", normDid);
+    }
+    const qs = params.toString();
+    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/visit-keys${qs ? `?${qs}` : ""}`,
+    );
+    const rows = Array.isArray(raw) ? raw : raw?.envelopes;
+    if (!Array.isArray(rows)) {
+      throw new CampfireClientError(
+        "Invalid GET /visit-keys response: expected array or { envelopes: [...] }",
+      );
+    }
+    return rows
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parseVisitKeyEnvelope(r, normCid));
   }
 }

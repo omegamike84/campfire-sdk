@@ -107,6 +107,10 @@ export const TABLE_SLICE_AAD_PREFIX = Buffer.from("campfire-table-slice-v1|", "u
 export const TABLE_SLICE_SIG_DOMAIN = Buffer.from("campfire-table-slice-sig-v1|", "utf8");
 export const RNG_COMMIT_PREFIX = Buffer.from("campfire-table-rng-commit-v1|", "utf8");
 export const RNG_SEED_PREFIX = Buffer.from("campfire-table-rng-seed-v1|", "utf8");
+export const PARTY_WHISPER_AAD_PREFIX = Buffer.from("campfire-party-whisper-v1|", "utf8");
+export const PARTY_WHISPER_SIG_DOMAIN = Buffer.from("campfire-party-whisper-sig-v1|", "utf8");
+export const VISIT_KEY_AAD_PREFIX = Buffer.from("campfire-visit-key-v1|", "utf8");
+export const VISIT_KEY_SIG_DOMAIN = Buffer.from("campfire-visit-key-sig-v1|", "utf8");
 export const TABLE_MIN_SEAT_INDEX = 0;
 export const TABLE_MAX_SEAT_INDEX = 7;
 export const TABLE_RNG_SALT_LEN = 32;
@@ -3646,4 +3650,167 @@ export function deriveRngU32(roundSeed: Uint8Array, index: number): number {
   idxBuf.writeUInt32BE(index, 0);
   const digest = nodeCrypto.createHash("sha384").update(roundSeed).update(idxBuf).digest();
   return digest.readUInt32BE(0);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 14: Diegetic Federation, Party Whispers, Visit Keys & Contact Cards
+// ---------------------------------------------------------------------------
+
+const CONTACT_CARD_LOCAL_RE = /^[a-z0-9._-]{1,64}$/;
+const CONTACT_CARD_INTRO_RE = /^[A-Za-z0-9_-]{8,256}$/;
+const CONTACT_CARD_URI_RE = /^campfire:\/\/contact\/([^/?#\s]+)\?([^#\s]+)$/;
+const CONTACT_CARD_MAX_URI_LEN = 512;
+
+export interface ParsedContactCardUri {
+  handle: string;
+  fp_sha384: string;
+  intro_token: string;
+}
+
+function normContactHandle(handle: string): string {
+  if (typeof handle !== "string") {
+    throw new Error("handle must be a string");
+  }
+  if (TABLE_CONTROL_CHAR_RE.test(handle) || /[ /?#&=%|]/.test(handle)) {
+    throw new Error(`Invalid contact card handle: ${JSON.stringify(handle)}`);
+  }
+  const norm = handle.trim().toLowerCase();
+  const parts = norm.split("@");
+  if (parts.length !== 2) {
+    throw new Error(`Contact card handle must be 'user@domain', got ${JSON.stringify(handle)}`);
+  }
+  const [local, domain] = parts;
+  if (!CONTACT_CARD_LOCAL_RE.test(local)) {
+    throw new Error(`Invalid contact card username in handle: ${JSON.stringify(handle)}`);
+  }
+  if (!CARD_DOMAIN_RE.test(domain)) {
+    throw new Error(`Invalid contact card domain in handle: ${JSON.stringify(handle)}`);
+  }
+  return `${local}@${domain}`;
+}
+
+function validateContactIntroToken(introToken: string): string {
+  if (typeof introToken !== "string" || !CONTACT_CARD_INTRO_RE.test(introToken)) {
+    throw new Error(
+      "introToken must be an 8..256 character URL-safe token matching [A-Za-z0-9_-]",
+    );
+  }
+  return introToken;
+}
+
+/**
+ * Build canonical AES-256-GCM AAD for a wrapped Party Whisper key envelope.
+ *
+ * Format:
+ * `campfire-party-whisper-v1|<party_id>|<party_epoch>|<sender_device_id>|<recipient_device_id>`
+ */
+export function buildPartyWhisperAad(
+  partyId: string | Uint8Array,
+  partyEpoch: number,
+  senderDeviceId: string | Uint8Array,
+  recipientDeviceId: string | Uint8Array,
+): Buffer {
+  if (!Number.isInteger(partyEpoch) || partyEpoch < 1) {
+    throw new RangeError(`partyEpoch must be an integer >= 1, got ${String(partyEpoch)}`);
+  }
+  const pid = normTableField(partyId, "partyId", true);
+  const senderDev = normTableField(senderDeviceId, "senderDeviceId", true);
+  const recipDev = normTableField(recipientDeviceId, "recipientDeviceId", true);
+  return Buffer.concat([
+    PARTY_WHISPER_AAD_PREFIX,
+    Buffer.from(`${pid}|${partyEpoch}|${senderDev}|${recipDev}`, "utf8"),
+  ]);
+}
+
+/**
+ * Build canonical AES-256-GCM AAD for a wrapped ephemeral portal `CEK_visit` envelope.
+ *
+ * Format:
+ * `campfire-visit-key-v1|<channel_id>|<visit_epoch>|<sender_device_id>|<recipient_device_id>`
+ */
+export function buildVisitKeyAad(
+  channelId: string | Uint8Array,
+  visitEpoch: number,
+  senderDeviceId: string | Uint8Array,
+  recipientDeviceId: string | Uint8Array,
+): Buffer {
+  if (!Number.isInteger(visitEpoch) || visitEpoch < 1) {
+    throw new RangeError(`visitEpoch must be an integer >= 1, got ${String(visitEpoch)}`);
+  }
+  const cid = normTableField(channelId, "channelId", true);
+  const senderDev = normTableField(senderDeviceId, "senderDeviceId", true);
+  const recipDev = normTableField(recipientDeviceId, "recipientDeviceId", true);
+  return Buffer.concat([
+    VISIT_KEY_AAD_PREFIX,
+    Buffer.from(`${cid}|${visitEpoch}|${senderDev}|${recipDev}`, "utf8"),
+  ]);
+}
+
+/**
+ * Build a canonical `campfire://contact/<handle>?fp=<96-hex>&intro=<urlsafe-token>` URI.
+ */
+export function buildContactCardUri(
+  handle: string,
+  fpSha384: string,
+  introToken: string,
+): string {
+  const normHandle = normContactHandle(handle);
+  const normFp = normTableSha384(fpSha384, "fpSha384");
+  const normIntro = validateContactIntroToken(introToken);
+  return `campfire://contact/${normHandle}?fp=${normFp}&intro=${normIntro}`;
+}
+
+/**
+ * Strictly parse and validate a `campfire://contact/<handle>?fp=<96-hex>&intro=<token>` URI.
+ */
+export function parseContactCardUri(uri: string): ParsedContactCardUri {
+  if (typeof uri !== "string") {
+    throw new Error("Contact card URI must be a string");
+  }
+  if (uri.length > CONTACT_CARD_MAX_URI_LEN) {
+    throw new Error(`Contact card URI exceeds max length of ${CONTACT_CARD_MAX_URI_LEN}`);
+  }
+  if (TABLE_CONTROL_CHAR_RE.test(uri)) {
+    throw new Error("Contact card URI must not contain control characters");
+  }
+  if (uri !== uri.trim()) {
+    throw new Error("Contact card URI must not have leading or trailing whitespace");
+  }
+  const match = CONTACT_CARD_URI_RE.exec(uri);
+  if (!match) {
+    throw new Error(
+      "Invalid contact card URI; expected campfire://contact/<handle>?fp=<96-hex>&intro=<token>",
+    );
+  }
+  const [, rawHandle, rawQuery] = match;
+  const normHandle = normContactHandle(rawHandle);
+  const params = new Map<string, string>();
+  for (const segment of rawQuery.split("&")) {
+    const eqIdx = segment.indexOf("=");
+    if (!segment || eqIdx <= 0) {
+      throw new Error("Invalid query parameter in contact card URI");
+    }
+    const key = segment.slice(0, eqIdx);
+    const val = segment.slice(eqIdx + 1);
+    if (val.includes("=")) {
+      throw new Error("Invalid query parameter syntax in contact card URI");
+    }
+    if (key !== "fp" && key !== "intro") {
+      throw new Error(`Unexpected query parameter in contact card URI: ${JSON.stringify(key)}`);
+    }
+    if (params.has(key)) {
+      throw new Error(`Duplicate query parameter in contact card URI: ${JSON.stringify(key)}`);
+    }
+    params.set(key, val);
+  }
+  if (!params.has("fp") || !params.has("intro") || params.size !== 2) {
+    throw new Error("Contact card URI must include both 'fp' and 'intro' query parameters");
+  }
+  const normFp = normTableSha384(params.get("fp")!, "fp");
+  const normIntro = validateContactIntroToken(params.get("intro")!);
+  return {
+    handle: normHandle,
+    fp_sha384: normFp,
+    intro_token: normIntro,
+  };
 }
