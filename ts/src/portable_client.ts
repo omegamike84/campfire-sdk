@@ -757,7 +757,7 @@ export class CampfirePortableClient {
     return {
       dm_id: String(r.dm_id),
       channel_id: String(r.channel_id),
-      peer_user_id: String(peer.id ?? ""),
+      peer_id: String(peer.id ?? ""),
       peer_username: String(peer.username ?? ""),
       peer_handle: String(peer.handle ?? ""),
       peer_display_name: String(peer.display_name ?? ""),
@@ -840,7 +840,7 @@ export class CampfirePortableClient {
         device_self_sig: b64Decode(String(r.device_self_sig)),
         fingerprint_sha384: String(r.fingerprint_sha384),
         is_bot: Boolean(r.is_bot ?? false),
-        is_remote: Boolean(r.is_remote ?? false),
+        is_guest: Boolean(r.is_guest ?? false),
         home_domain: r.home_domain ?? null,
       };
       if (verifyTofu) {
@@ -1113,8 +1113,9 @@ export class CampfirePortableClient {
       reply_to_id: replyToId,
       envelope: parseMessageEnvelope(plaintext),
       signature_valid: true,
+      message_type: String(payload.message_type ?? "default"),
       created_at: payload.created_at ?? null,
-      attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+      edited_at: payload.edited_at ?? null,
     };
   }
 
