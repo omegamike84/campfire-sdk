@@ -1978,6 +1978,31 @@ export const MEDIA_ACTIVITY_WS_EVENTS: ReadonlySet<string> = new Set([
   "activity_updated",
 ]);
 
+export const MAX_ACTIVITY_APP_ID = 2_147_483_647;
+export const MAX_ACTIVITY_TITLE_LEN = 128;
+// eslint-disable-next-line no-control-regex
+const ACTIVITY_CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+export function validateActivityAppId(value: unknown): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > MAX_ACTIVITY_APP_ID
+  ) {
+    throw new TypeError(
+      `ActivityStatus.app_id must be an integer between 1 and ${MAX_ACTIVITY_APP_ID}`,
+    );
+  }
+  return value;
+}
+
+function sanitizeActivityTitle(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const cleaned = String(value).replace(ACTIVITY_CONTROL_CHARS_RE, "").trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export interface BardQueueItem {
   item_id: string;
   source_kind: BardSourceKind;
@@ -2001,7 +2026,7 @@ export interface BardState {
 export interface CoWatchState {
   active: boolean;
   presenter_user_id: string | null;
-  surface_id: string;
+  surface_id: string | null;
   playing: boolean;
   position_ms: number;
   playback_rate: number;
@@ -2018,18 +2043,28 @@ export interface MediaSyncSnapshot {
 
 export interface ActivityStatus {
   title: string | null;
-  app_id: string | null;
+  app_id: number;
   started_at: string | null;
 }
 
 export type ParsedMediaActivityWsEvent =
-  | { type: "bard_state_updated"; channel_id: string; bard: BardState }
-  | { type: "cowatch_state_updated"; channel_id: string; cowatch: CoWatchState }
+  | {
+      type: "bard_state_updated";
+      channel_id: string;
+      bard: BardState;
+      actor_user_id?: string;
+    }
+  | {
+      type: "cowatch_state_updated";
+      channel_id: string;
+      cowatch: CoWatchState;
+      actor_user_id?: string;
+    }
   | {
       type: "activity_updated";
       user_id: string;
       activity: ActivityStatus | null;
-      visibility: ActivityVisibility;
+      visibility?: ActivityVisibility;
     };
 
 export function parseBardQueueItem(raw: Record<string, any>): BardQueueItem {
@@ -2104,7 +2139,7 @@ export function parseCoWatchState(raw: Record<string, any>): CoWatchState {
     surface_id:
       raw.surface_id !== null && raw.surface_id !== undefined
         ? String(raw.surface_id)
-        : "Screen_main",
+        : null,
     playing: Boolean(raw.playing ?? false),
     position_ms:
       raw.position_ms !== null && raw.position_ms !== undefined ? Number(raw.position_ms) : 0,
@@ -2140,8 +2175,8 @@ export function parseMediaSyncSnapshot(
 
 export function parseActivityStatus(raw: Record<string, any>): ActivityStatus {
   return {
-    title: raw.title !== null && raw.title !== undefined ? String(raw.title) : null,
-    app_id: raw.app_id !== null && raw.app_id !== undefined ? String(raw.app_id) : null,
+    title: sanitizeActivityTitle(raw.title),
+    app_id: validateActivityAppId(raw.app_id),
     started_at:
       raw.started_at !== null && raw.started_at !== undefined ? String(raw.started_at) : null,
   };
@@ -2163,10 +2198,12 @@ export function parseMediaActivityWsEvent(
       payload.bard && typeof payload.bard === "object"
         ? (payload.bard as Record<string, any>)
         : payload;
+    const rawActor = payload.actor_user_id ?? frame.actor_user_id;
     return {
       type: "bard_state_updated",
       channel_id: String(payload.channel_id ?? frame.channel_id ?? ""),
       bard: parseBardState(stateData),
+      ...(rawActor !== null && rawActor !== undefined ? { actor_user_id: String(rawActor) } : {}),
     };
   }
   if (eventType === "cowatch_state_updated") {
@@ -2174,25 +2211,24 @@ export function parseMediaActivityWsEvent(
       payload.cowatch && typeof payload.cowatch === "object"
         ? (payload.cowatch as Record<string, any>)
         : payload;
+    const rawActor = payload.actor_user_id ?? frame.actor_user_id;
     return {
       type: "cowatch_state_updated",
       channel_id: String(payload.channel_id ?? frame.channel_id ?? ""),
       cowatch: parseCoWatchState(stateData),
+      ...(rawActor !== null && rawActor !== undefined ? { actor_user_id: String(rawActor) } : {}),
     };
   }
   const activity =
     payload.activity && typeof payload.activity === "object"
       ? parseActivityStatus(payload.activity as Record<string, any>)
       : null;
-  const rawVis = payload.visibility;
-  const visibility: ActivityVisibility =
-    typeof rawVis === "string" && VALID_ACTIVITY_VISIBILITIES.has(rawVis)
-      ? (rawVis as ActivityVisibility)
-      : "friends_only";
+  const rawVis = payload.visibility ?? frame.visibility;
+  const hasValidVis = typeof rawVis === "string" && VALID_ACTIVITY_VISIBILITIES.has(rawVis);
   return {
     type: "activity_updated",
     user_id: String(payload.user_id ?? frame.user_id ?? ""),
     activity,
-    visibility,
+    ...(hasValidVis ? { visibility: rawVis as ActivityVisibility } : {}),
   };
 }

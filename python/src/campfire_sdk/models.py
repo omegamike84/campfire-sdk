@@ -2231,6 +2231,27 @@ MEDIA_ACTIVITY_WS_EVENTS: frozenset[str] = frozenset(
     {"bard_state_updated", "cowatch_state_updated", "activity_updated"}
 )
 
+MAX_ACTIVITY_APP_ID = 2_147_483_647
+MAX_ACTIVITY_TITLE_LEN = 128
+_ACTIVITY_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _validate_activity_app_id(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"ActivityStatus.app_id must be a strict integer, got {value!r}")
+    if not (1 <= value <= MAX_ACTIVITY_APP_ID):
+        raise ValueError(
+            f"ActivityStatus.app_id must be between 1 and {MAX_ACTIVITY_APP_ID}, got {value!r}"
+        )
+    return value
+
+
+def _sanitize_activity_title(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = _ACTIVITY_CONTROL_CHARS_RE.sub("", str(value)).strip()
+    return cleaned if cleaned else None
+
 
 @dataclass(frozen=True, slots=True)
 class BardQueueItem:
@@ -2343,7 +2364,7 @@ class CoWatchState:
 
     active: bool = False
     presenter_user_id: str | None = None
-    surface_id: str = "Screen_main"
+    surface_id: str | None = None
     playing: bool = False
     position_ms: int = 0
     playback_rate: float = 1.0
@@ -2376,7 +2397,7 @@ class CoWatchState:
         return cls(
             active=bool(data.get("active", False)),
             presenter_user_id=str(raw_presenter) if raw_presenter is not None else None,
-            surface_id=str(raw_surface) if raw_surface is not None else "Screen_main",
+            surface_id=str(raw_surface) if raw_surface is not None else None,
             playing=bool(data.get("playing", False)),
             position_ms=int(raw_pos) if raw_pos is not None else 0,
             playback_rate=float(raw_rate) if raw_rate is not None else 1.0,
@@ -2425,11 +2446,16 @@ class MediaSyncSnapshot:
 class ActivityStatus:
     """Optional rich activity status broadcast via WebSocket presence."""
 
+    app_id: int
     title: str | None = None
-    app_id: str | None = None
     started_at: str | None = None
 
-    def to_dict(self) -> dict[str, str | None]:
+    def __post_init__(self) -> None:
+        _validate_activity_app_id(self.app_id)
+        if self.title is not None:
+            object.__setattr__(self, "title", _sanitize_activity_title(self.title))
+
+    def to_dict(self) -> dict[str, str | int | None]:
         return {
             "title": self.title,
             "app_id": self.app_id,
@@ -2442,8 +2468,8 @@ class ActivityStatus:
         raw_app_id = data.get("app_id")
         raw_started_at = data.get("started_at")
         return cls(
-            title=str(raw_title) if raw_title is not None else None,
-            app_id=str(raw_app_id) if raw_app_id is not None else None,
+            app_id=_validate_activity_app_id(raw_app_id),
+            title=_sanitize_activity_title(raw_title),
             started_at=str(raw_started_at) if raw_started_at is not None else None,
         )
 
@@ -2458,28 +2484,42 @@ def parse_media_activity_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | 
     if event_type == "bard_state_updated":
         raw_state = payload.get("bard")
         state_data = raw_state if isinstance(raw_state, Mapping) else payload
-        return {
+        out: dict[str, Any] = {
             "type": "bard_state_updated",
             "channel_id": str(payload.get("channel_id") or frame.get("channel_id") or ""),
             "bard": BardState.from_dict(state_data),
         }
+        raw_actor = payload.get("actor_user_id")
+        if raw_actor is None:
+            raw_actor = frame.get("actor_user_id")
+        if raw_actor is not None:
+            out["actor_user_id"] = str(raw_actor)
+        return out
     if event_type == "cowatch_state_updated":
         raw_state = payload.get("cowatch")
         state_data = raw_state if isinstance(raw_state, Mapping) else payload
-        return {
+        out = {
             "type": "cowatch_state_updated",
             "channel_id": str(payload.get("channel_id") or frame.get("channel_id") or ""),
             "cowatch": CoWatchState.from_dict(state_data),
         }
+        raw_actor = payload.get("actor_user_id")
+        if raw_actor is None:
+            raw_actor = frame.get("actor_user_id")
+        if raw_actor is not None:
+            out["actor_user_id"] = str(raw_actor)
+        return out
     raw_activity = payload.get("activity")
     activity = (
         ActivityStatus.from_dict(raw_activity) if isinstance(raw_activity, Mapping) else None
     )
     raw_vis = payload.get("visibility")
+    if raw_vis is None:
+        raw_vis = frame.get("visibility")
     visibility = (
         raw_vis
         if isinstance(raw_vis, str) and raw_vis in VALID_ACTIVITY_VISIBILITIES
-        else "friends_only"
+        else None
     )
     return {
         "type": "activity_updated",

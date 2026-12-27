@@ -139,6 +139,10 @@ def test_models_roundtrip_and_validation() -> None:
     cowatch = CoWatchState.from_dict(cowatch_dict)
     assert cowatch.to_dict() == cowatch_dict
 
+    inactive_cowatch = CoWatchState.from_dict({"active": False, "surface_id": None})
+    assert inactive_cowatch.surface_id is None
+    assert CoWatchState().surface_id is None
+
     snapshot_dict = {
         "channel_id": CH_ID,
         "bard": bard_dict,
@@ -149,16 +153,27 @@ def test_models_roundtrip_and_validation() -> None:
 
     activity_dict = {
         "title": "Hollow Knight",
-        "app_id": "steam:367520",
+        "app_id": 1091500,
         "started_at": "2026-12-27T21:00:00Z",
     }
     activity = ActivityStatus.from_dict(activity_dict)
     assert activity.to_dict() == activity_dict
-    assert ActivityStatus.from_dict({}).to_dict() == {
+    assert ActivityStatus.from_dict({"app_id": 570}).to_dict() == {
         "title": None,
-        "app_id": None,
+        "app_id": 570,
         "started_at": None,
     }
+    # Strip ASCII and C1 control characters from title
+    sanitized = ActivityStatus.from_dict(
+        {"title": "  Dota\x00 2\x1f\x7f\x85\x9b  ", "app_id": 570}
+    )
+    assert sanitized.title == "Dota 2"
+
+    for bad_app_id in ("570", "steam:367520", True, False, None, 0, -1, 2_147_483_648, 570.5):
+        with pytest.raises(ValueError, match="app_id"):
+            ActivityStatus.from_dict({"title": "Bad", "app_id": bad_app_id})
+        with pytest.raises(ValueError, match="app_id"):
+            ActivityStatus(app_id=bad_app_id, title="Bad")  # type: ignore[arg-type]
 
 
 def test_rest_media_sync_endpoints() -> None:
@@ -302,24 +317,28 @@ def test_ws_activity_helpers_and_event_parsing() -> None:
     async def run() -> None:
         async with CampfireClient("https://campfire.example", access_token="tok") as client:
             with pytest.raises(CampfireClientError, match="No active WebSocket"):
-                await client.send_activity(ActivityStatus(title="Chess"))
+                await client.send_activity(ActivityStatus(app_id=570, title="Chess"))
 
             ws = _FakeWs()
             client._active_ws = ws
 
             act = ActivityStatus(
                 title="Blender",
-                app_id="blender",
+                app_id=1091500,
                 started_at="2026-12-27T21:15:00Z",
             )
             await client.send_activity(act, visibility="all_communities")
             await client.send_activity(
-                {"title": "Music"},
+                {"title": "Music", "app_id": 570},
             )
             await client.clear_activity()
 
             with pytest.raises(ValueError, match="visibility"):
                 await client.send_activity(act, visibility="public")  # type: ignore[arg-type]
+
+            for bad_app_id in ("570", True, False, None, 0, -5, 2_147_483_648):
+                with pytest.raises(ValueError, match="app_id"):
+                    await client.send_activity({"title": "Bad", "app_id": bad_app_id})
 
             assert ws.sent == [
                 {
@@ -329,7 +348,7 @@ def test_ws_activity_helpers_and_event_parsing() -> None:
                 },
                 {
                     "type": "set_activity",
-                    "activity": {"title": "Music", "app_id": None, "started_at": None},
+                    "activity": {"title": "Music", "app_id": 570, "started_at": None},
                     "visibility": "friends_only",
                 },
                 {
@@ -345,24 +364,31 @@ def test_ws_activity_helpers_and_event_parsing() -> None:
     bard_evt = parse_media_activity_ws_event(
         {
             "type": "bard_state_updated",
-            "payload": {"channel_id": CH_ID, "bard": _sample_bard_dict()},
+            "payload": {
+                "channel_id": CH_ID,
+                "bard": _sample_bard_dict(),
+                "actor_user_id": OTHER_USER_ID,
+            },
         }
     )
     assert bard_evt is not None
     assert bard_evt["type"] == "bard_state_updated"
     assert bard_evt["channel_id"] == CH_ID
+    assert bard_evt["actor_user_id"] == OTHER_USER_ID
     assert isinstance(bard_evt["bard"], BardState)
 
     cowatch_evt = parse_media_activity_ws_event(
         {
             "type": "cowatch_state_updated",
             "channel_id": CH_ID,
+            "actor_user_id": USER_ID,
             **_sample_cowatch_dict(),
         }
     )
     assert cowatch_evt is not None
     assert cowatch_evt["type"] == "cowatch_state_updated"
     assert cowatch_evt["channel_id"] == CH_ID
+    assert cowatch_evt["actor_user_id"] == USER_ID
     assert isinstance(cowatch_evt["cowatch"], CoWatchState)
 
     activity_evt = parse_media_activity_ws_event(
@@ -372,7 +398,7 @@ def test_ws_activity_helpers_and_event_parsing() -> None:
                 "user_id": USER_ID,
                 "activity": {
                     "title": "Godot",
-                    "app_id": "godot",
+                    "app_id": 570,
                     "started_at": "2026-12-27T22:00:00Z",
                 },
                 "visibility": "all_communities",
@@ -383,6 +409,7 @@ def test_ws_activity_helpers_and_event_parsing() -> None:
     assert activity_evt["type"] == "activity_updated"
     assert activity_evt["user_id"] == USER_ID
     assert isinstance(activity_evt["activity"], ActivityStatus)
+    assert activity_evt["activity"].app_id == 570
     assert activity_evt["visibility"] == "all_communities"
 
     cleared_evt = parse_media_activity_ws_event(
@@ -393,6 +420,6 @@ def test_ws_activity_helpers_and_event_parsing() -> None:
     )
     assert cleared_evt is not None
     assert cleared_evt["activity"] is None
-    assert cleared_evt["visibility"] == "friends_only"
+    assert cleared_evt["visibility"] is None
 
     assert parse_media_activity_ws_event({"type": "message_created", "payload": {}}) is None

@@ -97,6 +97,7 @@ from campfire_sdk.models import (
     UserPublic,
     VerifiedServerCard,
     WellKnownServerInfo,
+    _validate_activity_app_id,
     build_embed_envelope,
     build_text_envelope,
     build_toy_event_envelope,
@@ -4131,8 +4132,9 @@ class CampfireClient:
                 f"{sorted(VALID_ACTIVITY_VISIBILITIES)}"
             )
         if activity is None:
-            payload_activity: dict[str, str | None] | None = None
+            payload_activity: dict[str, str | int | None] | None = None
         elif isinstance(activity, ActivityStatus):
+            _validate_activity_app_id(activity.app_id)
             payload_activity = activity.to_dict()
         elif isinstance(activity, Mapping):
             payload_activity = ActivityStatus.from_dict(activity).to_dict()

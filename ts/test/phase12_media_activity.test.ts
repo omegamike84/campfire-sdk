@@ -110,6 +110,8 @@ test("phase12 wave1 enum constants and model parsers match canonical wire contra
   assert.deepEqual(parseBardQueueItem(bardRaw.queue[0]!), bardRaw.queue[0]);
   assert.deepEqual(parseBardState(bardRaw), bardRaw);
   assert.deepEqual(parseCoWatchState(cowatchRaw), cowatchRaw);
+  assert.equal(parseCoWatchState({ active: false, surface_id: null }).surface_id, null);
+  assert.equal(parseCoWatchState({ active: false }).surface_id, null);
   assert.deepEqual(
     parseMediaSyncSnapshot({ channel_id: CH_ID, bard: bardRaw, cowatch: cowatchRaw }),
     { channel_id: CH_ID, bard: bardRaw, cowatch: cowatchRaw },
@@ -117,15 +119,22 @@ test("phase12 wave1 enum constants and model parsers match canonical wire contra
 
   const act: ActivityStatus = {
     title: "Hollow Knight",
-    app_id: "steam:367520",
+    app_id: 1091500,
     started_at: "2026-12-27T21:00:00Z",
   };
   assert.deepEqual(parseActivityStatus(act), act);
-  assert.deepEqual(parseActivityStatus({}), {
+  assert.deepEqual(parseActivityStatus({ app_id: 570 }), {
     title: null,
-    app_id: null,
+    app_id: 570,
     started_at: null,
   });
+  assert.equal(
+    parseActivityStatus({ title: "  Dota\x00 2\x1f\x7f\x85\x9b  ", app_id: 570 }).title,
+    "Dota 2",
+  );
+  for (const badAppId of ["570", "steam:367520", true, false, null, undefined, 0, -1, 2_147_483_648, 570.5]) {
+    assert.throws(() => parseActivityStatus({ title: "Bad", app_id: badAppId }), TypeError);
+  }
 
   assert.throws(() => parseBardQueueItem({ ...bardRaw.queue[0]!, source_kind: "youtube" }));
   assert.throws(() => parseBardQueueItem({ ...bardRaw.queue[0]!, item_id: "  " }));
@@ -292,7 +301,7 @@ test("phase12 wave1 WS activity helpers and event parsing", () => {
   const client = new CampfireClient("https://campfire.example", { accessToken: "tok" });
   const act: ActivityStatus = {
     title: "Blender",
-    app_id: "blender",
+    app_id: 1091500,
     started_at: "2026-12-27T21:15:00Z",
   };
 
@@ -300,18 +309,29 @@ test("phase12 wave1 WS activity helpers and event parsing", () => {
 
   const fakeWs = new FakeWs();
   client.sendActivity(act, "all_communities", fakeWs as unknown as WebSocket);
-  client.sendActivity({ title: "Music", app_id: null, started_at: null }, undefined, fakeWs as unknown as WebSocket);
+  client.sendActivity({ title: "Music", app_id: 570, started_at: null }, undefined, fakeWs as unknown as WebSocket);
   client.clearActivity(fakeWs as unknown as WebSocket);
   assert.throws(
     () => client.sendActivity(act, "public" as any, fakeWs as unknown as WebSocket),
     /visibility/,
   );
+  for (const badAppId of ["570", true, false, null, undefined, 0, -5, 2_147_483_648, 1.5]) {
+    assert.throws(
+      () =>
+        client.sendActivity(
+          { title: "Bad", app_id: badAppId as any, started_at: null },
+          undefined,
+          fakeWs as unknown as WebSocket,
+        ),
+      TypeError,
+    );
+  }
 
   assert.deepEqual(fakeWs.sent, [
     { type: "set_activity", activity: act, visibility: "all_communities" },
     {
       type: "set_activity",
-      activity: { title: "Music", app_id: null, started_at: null },
+      activity: { title: "Music", app_id: 570, started_at: null },
       visibility: "friends_only",
     },
     { type: "set_activity", activity: null, visibility: "friends_only" },
@@ -319,32 +339,36 @@ test("phase12 wave1 WS activity helpers and event parsing", () => {
 
   const bardEvt = parseMediaActivityWsEvent({
     type: "bard_state_updated",
-    payload: { channel_id: CH_ID, bard: sampleBard() },
+    payload: { channel_id: CH_ID, bard: sampleBard(), actor_user_id: OTHER_USER_ID },
   });
   assert.ok(bardEvt && bardEvt.type === "bard_state_updated");
   assert.equal(bardEvt.channel_id, CH_ID);
+  assert.equal(bardEvt.actor_user_id, OTHER_USER_ID);
   assert.deepEqual(bardEvt.bard, sampleBard());
 
   const cowatchEvt = parseMediaActivityWsEvent({
     type: "cowatch_state_updated",
     channel_id: CH_ID,
+    actor_user_id: USER_ID,
     ...sampleCowatch(),
   });
   assert.ok(cowatchEvt && cowatchEvt.type === "cowatch_state_updated");
   assert.equal(cowatchEvt.channel_id, CH_ID);
+  assert.equal(cowatchEvt.actor_user_id, USER_ID);
   assert.deepEqual(cowatchEvt.cowatch, sampleCowatch());
 
   const actEvt = parseMediaActivityWsEvent({
     type: "activity_updated",
     payload: {
       user_id: USER_ID,
-      activity: { title: "Godot", app_id: "godot", started_at: "2026-12-27T22:00:00Z" },
+      activity: { title: "Godot", app_id: 570, started_at: "2026-12-27T22:00:00Z" },
       visibility: "all_communities",
     },
   });
   assert.ok(actEvt && actEvt.type === "activity_updated");
   assert.equal(actEvt.user_id, USER_ID);
   assert.equal(actEvt.activity?.title, "Godot");
+  assert.equal(actEvt.activity?.app_id, 570);
   assert.equal(actEvt.visibility, "all_communities");
 
   const clearedEvt = parseMediaActivityWsEvent({
@@ -353,7 +377,7 @@ test("phase12 wave1 WS activity helpers and event parsing", () => {
   });
   assert.ok(clearedEvt && clearedEvt.type === "activity_updated");
   assert.equal(clearedEvt.activity, null);
-  assert.equal(clearedEvt.visibility, "friends_only");
+  assert.equal(clearedEvt.visibility, undefined);
 
   assert.equal(parseMediaActivityWsEvent({ type: "message_created", payload: {} }), null);
 });

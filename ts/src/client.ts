@@ -4177,6 +4177,9 @@ export class CampfireClient {
         `Invalid activity visibility '${String(visibility)}'; expected one of ${[...VALID_ACTIVITY_VISIBILITIES].sort().join(", ")}`,
       );
     }
+    if (activity !== null && (typeof activity !== "object" || Array.isArray(activity))) {
+      throw new TypeError("activity must be an ActivityStatus object or null");
+    }
     const payloadActivity =
       activity === null ? null : parseActivityStatus(activity as Record<string, any>);
     this.requireOpenWs(ws).send(
