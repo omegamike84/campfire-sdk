@@ -2183,3 +2183,307 @@ class BoothKeyEnvelope:
             sender_dk_kem_pub=str(raw_dk) if raw_dk is not None else None,
             sender_device_self_sig=str(raw_self_sig) if raw_self_sig is not None else None,
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 12 Wave 1: Media Sync (Bard & Co-Watch) and Rich Activity Presence
+# ---------------------------------------------------------------------------
+
+BardSourceKind = Literal["jukebox", "local_stream"]
+VALID_BARD_SOURCE_KINDS: frozenset[str] = frozenset({"jukebox", "local_stream"})
+
+BardTransportAction = Literal[
+    "enable",
+    "disable",
+    "play",
+    "pause",
+    "seek",
+    "next",
+    "prev",
+    "clear",
+    "claim_aux",
+]
+VALID_BARD_TRANSPORT_ACTIONS: frozenset[str] = frozenset(
+    {"enable", "disable", "play", "pause", "seek", "next", "prev", "clear", "claim_aux"}
+)
+
+CoWatchTransportAction = Literal["start", "stop", "play", "pause", "seek"]
+VALID_COWATCH_TRANSPORT_ACTIONS: frozenset[str] = frozenset(
+    {"start", "stop", "play", "pause", "seek"}
+)
+
+CoWatchHandoffAction = Literal["offer", "accept", "decline", "cancel"]
+VALID_COWATCH_HANDOFF_ACTIONS: frozenset[str] = frozenset(
+    {"offer", "accept", "decline", "cancel"}
+)
+
+ActivityVisibility = Literal["friends_only", "all_communities"]
+VALID_ACTIVITY_VISIBILITIES: frozenset[str] = frozenset(
+    {"friends_only", "all_communities"}
+)
+
+MediaActivityWsEventType = Literal[
+    "bard_state_updated",
+    "cowatch_state_updated",
+    "activity_updated",
+]
+MEDIA_ACTIVITY_WS_EVENTS: frozenset[str] = frozenset(
+    {"bard_state_updated", "cowatch_state_updated", "activity_updated"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BardQueueItem:
+    """Single item in a channel's Bard audio queue."""
+
+    item_id: str
+    source_kind: BardSourceKind
+    jukebox_track_id: str | None = None
+    title_ciphertext: str | None = None
+    duration_ms: int = 0
+    queued_by_user_id: str = ""
+    queued_at_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.item_id, str) or not self.item_id.strip():
+            raise ValueError("BardQueueItem.item_id must be a non-empty string")
+        if self.source_kind not in VALID_BARD_SOURCE_KINDS:
+            raise ValueError(
+                f"Invalid BardQueueItem.source_kind: {self.source_kind!r}; "
+                f"expected one of {sorted(VALID_BARD_SOURCE_KINDS)}"
+            )
+        if not _is_strict_int(self.duration_ms) or self.duration_ms < 0:
+            raise ValueError("BardQueueItem.duration_ms must be a non-negative integer")
+        if not _is_strict_int(self.queued_at_ms) or self.queued_at_ms < 0:
+            raise ValueError("BardQueueItem.queued_at_ms must be a non-negative integer")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "source_kind": self.source_kind,
+            "jukebox_track_id": self.jukebox_track_id,
+            "title_ciphertext": self.title_ciphertext,
+            "duration_ms": self.duration_ms,
+            "queued_by_user_id": self.queued_by_user_id,
+            "queued_at_ms": self.queued_at_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BardQueueItem:
+        raw_source = str(data["source_kind"])
+        if raw_source not in VALID_BARD_SOURCE_KINDS:
+            raise ValueError(
+                f"Invalid BardQueueItem.source_kind: {raw_source!r}; "
+                f"expected one of {sorted(VALID_BARD_SOURCE_KINDS)}"
+            )
+        raw_track = data.get("jukebox_track_id")
+        raw_title = data.get("title_ciphertext")
+        raw_duration = data.get("duration_ms")
+        raw_queued_by = data.get("queued_by_user_id")
+        raw_queued_at = data.get("queued_at_ms")
+        return cls(
+            item_id=str(data["item_id"]),
+            source_kind=raw_source,  # type: ignore[arg-type]
+            jukebox_track_id=str(raw_track) if raw_track is not None else None,
+            title_ciphertext=str(raw_title) if raw_title is not None else None,
+            duration_ms=int(raw_duration) if raw_duration is not None else 0,
+            queued_by_user_id=str(raw_queued_by) if raw_queued_by is not None else "",
+            queued_at_ms=int(raw_queued_at) if raw_queued_at is not None else 0,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BardState:
+    """Server-authoritative Bard audio sync state for a channel."""
+
+    enabled: bool = False
+    controller_user_id: str | None = None
+    queue: tuple[BardQueueItem, ...] = ()
+    current_index: int = 0
+    playing: bool = False
+    position_ms: int = 0
+    updated_at_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "controller_user_id": self.controller_user_id,
+            "queue": [item.to_dict() for item in self.queue],
+            "current_index": self.current_index,
+            "playing": self.playing,
+            "position_ms": self.position_ms,
+            "updated_at_ms": self.updated_at_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BardState:
+        raw_controller = data.get("controller_user_id")
+        raw_queue = data.get("queue") or ()
+        raw_index = data.get("current_index")
+        raw_pos = data.get("position_ms")
+        raw_updated = data.get("updated_at_ms")
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            controller_user_id=str(raw_controller) if raw_controller is not None else None,
+            queue=tuple(
+                BardQueueItem.from_dict(item)
+                for item in raw_queue
+                if isinstance(item, Mapping)
+            ),
+            current_index=int(raw_index) if raw_index is not None else 0,
+            playing=bool(data.get("playing", False)),
+            position_ms=int(raw_pos) if raw_pos is not None else 0,
+            updated_at_ms=int(raw_updated) if raw_updated is not None else 0,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CoWatchState:
+    """Server-authoritative Co-Watch video sync state for a channel."""
+
+    active: bool = False
+    presenter_user_id: str | None = None
+    surface_id: str = "Screen_main"
+    playing: bool = False
+    position_ms: int = 0
+    playback_rate: float = 1.0
+    max_bitrate_kbps: int = 0
+    updated_at_ms: int = 0
+    pending_handoff_to_user_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active": self.active,
+            "presenter_user_id": self.presenter_user_id,
+            "surface_id": self.surface_id,
+            "playing": self.playing,
+            "position_ms": self.position_ms,
+            "playback_rate": self.playback_rate,
+            "max_bitrate_kbps": self.max_bitrate_kbps,
+            "updated_at_ms": self.updated_at_ms,
+            "pending_handoff_to_user_id": self.pending_handoff_to_user_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CoWatchState:
+        raw_presenter = data.get("presenter_user_id")
+        raw_surface = data.get("surface_id")
+        raw_pos = data.get("position_ms")
+        raw_rate = data.get("playback_rate")
+        raw_bitrate = data.get("max_bitrate_kbps")
+        raw_updated = data.get("updated_at_ms")
+        raw_handoff = data.get("pending_handoff_to_user_id")
+        return cls(
+            active=bool(data.get("active", False)),
+            presenter_user_id=str(raw_presenter) if raw_presenter is not None else None,
+            surface_id=str(raw_surface) if raw_surface is not None else "Screen_main",
+            playing=bool(data.get("playing", False)),
+            position_ms=int(raw_pos) if raw_pos is not None else 0,
+            playback_rate=float(raw_rate) if raw_rate is not None else 1.0,
+            max_bitrate_kbps=int(raw_bitrate) if raw_bitrate is not None else 0,
+            updated_at_ms=int(raw_updated) if raw_updated is not None else 0,
+            pending_handoff_to_user_id=str(raw_handoff) if raw_handoff is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MediaSyncSnapshot:
+    """Combined Bard and Co-Watch sync snapshot for a channel."""
+
+    channel_id: str
+    bard: BardState
+    cowatch: CoWatchState
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channel_id": self.channel_id,
+            "bard": self.bard.to_dict(),
+            "cowatch": self.cowatch.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        channel_id: str = "",
+    ) -> MediaSyncSnapshot:
+        raw_bard = data.get("bard")
+        raw_cowatch = data.get("cowatch")
+        return cls(
+            channel_id=str(data.get("channel_id") or channel_id),
+            bard=BardState.from_dict(raw_bard) if isinstance(raw_bard, Mapping) else BardState(),
+            cowatch=(
+                CoWatchState.from_dict(raw_cowatch)
+                if isinstance(raw_cowatch, Mapping)
+                else CoWatchState()
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityStatus:
+    """Optional rich activity status broadcast via WebSocket presence."""
+
+    title: str | None = None
+    app_id: str | None = None
+    started_at: str | None = None
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {
+            "title": self.title,
+            "app_id": self.app_id,
+            "started_at": self.started_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ActivityStatus:
+        raw_title = data.get("title")
+        raw_app_id = data.get("app_id")
+        raw_started_at = data.get("started_at")
+        return cls(
+            title=str(raw_title) if raw_title is not None else None,
+            app_id=str(raw_app_id) if raw_app_id is not None else None,
+            started_at=str(raw_started_at) if raw_started_at is not None else None,
+        )
+
+
+def parse_media_activity_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Parse Phase 12 media sync / activity WebSocket frames, or return ``None``."""
+    event_type = frame.get("type")
+    if not isinstance(event_type, str) or event_type not in MEDIA_ACTIVITY_WS_EVENTS:
+        return None
+    raw_payload = frame.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else frame
+    if event_type == "bard_state_updated":
+        raw_state = payload.get("bard")
+        state_data = raw_state if isinstance(raw_state, Mapping) else payload
+        return {
+            "type": "bard_state_updated",
+            "channel_id": str(payload.get("channel_id") or frame.get("channel_id") or ""),
+            "bard": BardState.from_dict(state_data),
+        }
+    if event_type == "cowatch_state_updated":
+        raw_state = payload.get("cowatch")
+        state_data = raw_state if isinstance(raw_state, Mapping) else payload
+        return {
+            "type": "cowatch_state_updated",
+            "channel_id": str(payload.get("channel_id") or frame.get("channel_id") or ""),
+            "cowatch": CoWatchState.from_dict(state_data),
+        }
+    raw_activity = payload.get("activity")
+    activity = (
+        ActivityStatus.from_dict(raw_activity) if isinstance(raw_activity, Mapping) else None
+    )
+    raw_vis = payload.get("visibility")
+    visibility = (
+        raw_vis
+        if isinstance(raw_vis, str) and raw_vis in VALID_ACTIVITY_VISIBILITIES
+        else "friends_only"
+    )
+    return {
+        "type": "activity_updated",
+        "user_id": str(payload.get("user_id") or frame.get("user_id") or ""),
+        "activity": activity,
+        "visibility": visibility,
+    }

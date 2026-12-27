@@ -24,12 +24,22 @@ import websockets
 
 from campfire_sdk import crypto
 from campfire_sdk.models import (
+    VALID_ACTIVITY_VISIBILITIES,
+    VALID_BARD_SOURCE_KINDS,
+    VALID_BARD_TRANSPORT_ACTIONS,
+    VALID_COWATCH_HANDOFF_ACTIONS,
+    VALID_COWATCH_TRANSPORT_ACTIONS,
     VALID_POSTURES,
     VALID_PRESENCE_STATES,
     VALID_PUSH_TRANSPORTS,
     VALID_TRACE_KINDS,
+    ActivityStatus,
+    ActivityVisibility,
     AvatarPreset,
     AvatarResult,
+    BardSourceKind,
+    BardState,
+    BardTransportAction,
     BoothKeyEnvelope,
     BoothState,
     BridgeBadge,
@@ -38,6 +48,9 @@ from campfire_sdk.models import (
     Channel,
     ChannelTracesResponse,
     CommandSpec,
+    CoWatchHandoffAction,
+    CoWatchState,
+    CoWatchTransportAction,
     CustomEmoji,
     DecryptedMessage,
     DeviceKey,
@@ -63,6 +76,7 @@ from campfire_sdk.models import (
     HearthStatus,
     HearthTrace,
     IceServerConfig,
+    MediaSyncSnapshot,
     MessageEnvelope,
     MessageHistoryPage,
     NexusDirectoryResponse,
@@ -4100,3 +4114,218 @@ class CampfireClient:
             if resp.content
             else {"channel_id": norm_cid, "posture": posture}
         )
+
+    # ------------------------------------------------------------------
+    # Phase 12 Wave 1: Media Sync (Bard & Co-Watch) and Activity Presence
+    # ------------------------------------------------------------------
+
+    async def send_activity(
+        self,
+        activity: ActivityStatus | Mapping[str, Any] | None,
+        visibility: ActivityVisibility = "friends_only",
+    ) -> None:
+        """Send a ``set_activity`` control frame on the active WebSocket."""
+        if visibility not in VALID_ACTIVITY_VISIBILITIES:
+            raise ValueError(
+                f"Invalid activity visibility {visibility!r}; expected one of "
+                f"{sorted(VALID_ACTIVITY_VISIBILITIES)}"
+            )
+        if activity is None:
+            payload_activity: dict[str, str | None] | None = None
+        elif isinstance(activity, ActivityStatus):
+            payload_activity = activity.to_dict()
+        elif isinstance(activity, Mapping):
+            payload_activity = ActivityStatus.from_dict(activity).to_dict()
+        else:
+            raise TypeError("activity must be an ActivityStatus, Mapping, or None")
+        ws = self._active_ws
+        if ws is None:
+            raise CampfireClientError("No active WebSocket connection")
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "set_activity",
+                    "activity": payload_activity,
+                    "visibility": visibility,
+                }
+            )
+        )
+
+    async def clear_activity(self) -> None:
+        """Clear the user's rich activity status via WebSocket ``set_activity``."""
+        await self.send_activity(None, visibility="friends_only")
+
+    async def get_media_sync(self, channel_id: str) -> MediaSyncSnapshot:
+        """Fetch the combined Bard and Co-Watch sync snapshot for a channel."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        resp = await self._request(
+            "GET",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/media-sync",
+        )
+        data = resp.json() if resp.content else {}
+        return MediaSyncSnapshot.from_dict(data, channel_id=norm_cid)
+
+    async def bard_enqueue(
+        self,
+        channel_id: str,
+        source_kind: BardSourceKind,
+        jukebox_track_id: str | None = None,
+        title_ciphertext: str | None = None,
+        duration_ms: int = 0,
+    ) -> BardState:
+        """Enqueue a track or local stream in the channel's Bard queue."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if source_kind not in VALID_BARD_SOURCE_KINDS:
+            raise ValueError(
+                f"Invalid source_kind {source_kind!r}; expected one of "
+                f"{sorted(VALID_BARD_SOURCE_KINDS)}"
+            )
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
+            raise ValueError(f"duration_ms must be a non-negative integer, got {duration_ms!r}")
+        body: dict[str, Any] = {
+            "source_kind": source_kind,
+            "duration_ms": duration_ms,
+        }
+        if jukebox_track_id is not None:
+            body["jukebox_track_id"] = jukebox_track_id
+        if title_ciphertext is not None:
+            body["title_ciphertext"] = title_ciphertext
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/bard/queue",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        raw_bard = data.get("bard") if isinstance(data, Mapping) else None
+        return BardState.from_dict(raw_bard if isinstance(raw_bard, Mapping) else data)
+
+    async def bard_remove(self, channel_id: str, item_id: str) -> BardState:
+        """Remove an item from the channel's Bard queue."""
+        norm_cid = channel_id.strip().lower()
+        clean_item_id = item_id.strip()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if not clean_item_id:
+            raise ValueError("item_id must be non-empty")
+        path = (
+            f"/api/v1/channels/{quote(norm_cid, safe='')}"
+            f"/bard/queue/{quote(clean_item_id, safe='')}"
+        )
+        resp = await self._request("DELETE", path)
+        data = resp.json() if resp.content else {}
+        raw_bard = data.get("bard") if isinstance(data, Mapping) else None
+        return BardState.from_dict(raw_bard if isinstance(raw_bard, Mapping) else data)
+
+    async def bard_transport(
+        self,
+        channel_id: str,
+        action: BardTransportAction,
+        position_ms: int | None = None,
+        queue_index: int | None = None,
+    ) -> BardState:
+        """Send a Bard transport action for a channel."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if action not in VALID_BARD_TRANSPORT_ACTIONS:
+            raise ValueError(
+                f"Invalid Bard transport action {action!r}; expected one of "
+                f"{sorted(VALID_BARD_TRANSPORT_ACTIONS)}"
+            )
+        body: dict[str, Any] = {"action": action}
+        if position_ms is not None:
+            if isinstance(position_ms, bool) or not isinstance(position_ms, int) or position_ms < 0:
+                raise ValueError(f"position_ms must be a non-negative integer, got {position_ms!r}")
+            body["position_ms"] = position_ms
+        if queue_index is not None:
+            if isinstance(queue_index, bool) or not isinstance(queue_index, int) or queue_index < 0:
+                raise ValueError(f"queue_index must be a non-negative integer, got {queue_index!r}")
+            body["queue_index"] = queue_index
+        resp = await self._request(
+            "PUT",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/bard/transport",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        raw_bard = data.get("bard") if isinstance(data, Mapping) else None
+        return BardState.from_dict(raw_bard if isinstance(raw_bard, Mapping) else data)
+
+    async def cowatch_transport(
+        self,
+        channel_id: str,
+        action: CoWatchTransportAction,
+        surface_id: str = "Screen_main",
+        position_ms: int | None = None,
+        playback_rate: float | None = None,
+        requested_bitrate_kbps: int | None = None,
+    ) -> CoWatchState:
+        """Send a Co-Watch transport action for a channel."""
+        norm_cid = channel_id.strip().lower()
+        clean_surface = surface_id.strip()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if not clean_surface:
+            raise ValueError("surface_id must be non-empty")
+        if action not in VALID_COWATCH_TRANSPORT_ACTIONS:
+            raise ValueError(
+                f"Invalid Co-Watch transport action {action!r}; expected one of "
+                f"{sorted(VALID_COWATCH_TRANSPORT_ACTIONS)}"
+            )
+        body: dict[str, Any] = {"action": action, "surface_id": clean_surface}
+        if position_ms is not None:
+            if isinstance(position_ms, bool) or not isinstance(position_ms, int) or position_ms < 0:
+                raise ValueError(f"position_ms must be a non-negative integer, got {position_ms!r}")
+            body["position_ms"] = position_ms
+        if playback_rate is not None:
+            if (
+                isinstance(playback_rate, bool)
+                or not isinstance(playback_rate, (int, float))
+                or not math.isfinite(float(playback_rate))
+                or float(playback_rate) <= 0.0
+            ):
+                raise ValueError(
+                    f"playback_rate must be a finite positive number, got {playback_rate!r}"
+                )
+            body["playback_rate"] = float(playback_rate)
+        if requested_bitrate_kbps is not None:
+            _validate_positive_int("requested_bitrate_kbps", requested_bitrate_kbps)
+            body["requested_bitrate_kbps"] = requested_bitrate_kbps
+        resp = await self._request(
+            "PUT",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/cowatch/transport",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        raw_cowatch = data.get("cowatch") if isinstance(data, Mapping) else None
+        return CoWatchState.from_dict(raw_cowatch if isinstance(raw_cowatch, Mapping) else data)
+
+    async def cowatch_handoff(
+        self,
+        channel_id: str,
+        action: CoWatchHandoffAction,
+        target_user_id: str | None = None,
+    ) -> CoWatchState:
+        """Initiate, accept, decline, or cancel a Co-Watch presenter handoff."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if action not in VALID_COWATCH_HANDOFF_ACTIONS:
+            raise ValueError(
+                f"Invalid Co-Watch handoff action {action!r}; expected one of "
+                f"{sorted(VALID_COWATCH_HANDOFF_ACTIONS)}"
+            )
+        body: dict[str, Any] = {"action": action}
+        if target_user_id is not None:
+            body["target_user_id"] = target_user_id
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/cowatch/handoff",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        raw_cowatch = data.get("cowatch") if isinstance(data, Mapping) else None
+        return CoWatchState.from_dict(raw_cowatch if isinstance(raw_cowatch, Mapping) else data)

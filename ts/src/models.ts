@@ -1912,3 +1912,287 @@ export function parseBoothKeyEnvelope(
         : null,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 12 Wave 1: Media Sync (Bard & Co-Watch) and Rich Activity Presence
+// ---------------------------------------------------------------------------
+
+export type BardSourceKind = "jukebox" | "local_stream";
+export const VALID_BARD_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  "jukebox",
+  "local_stream",
+]);
+
+export type BardTransportAction =
+  | "enable"
+  | "disable"
+  | "play"
+  | "pause"
+  | "seek"
+  | "next"
+  | "prev"
+  | "clear"
+  | "claim_aux";
+export const VALID_BARD_TRANSPORT_ACTIONS: ReadonlySet<string> = new Set([
+  "enable",
+  "disable",
+  "play",
+  "pause",
+  "seek",
+  "next",
+  "prev",
+  "clear",
+  "claim_aux",
+]);
+
+export type CoWatchTransportAction = "start" | "stop" | "play" | "pause" | "seek";
+export const VALID_COWATCH_TRANSPORT_ACTIONS: ReadonlySet<string> = new Set([
+  "start",
+  "stop",
+  "play",
+  "pause",
+  "seek",
+]);
+
+export type CoWatchHandoffAction = "offer" | "accept" | "decline" | "cancel";
+export const VALID_COWATCH_HANDOFF_ACTIONS: ReadonlySet<string> = new Set([
+  "offer",
+  "accept",
+  "decline",
+  "cancel",
+]);
+
+export type ActivityVisibility = "friends_only" | "all_communities";
+export const VALID_ACTIVITY_VISIBILITIES: ReadonlySet<string> = new Set([
+  "friends_only",
+  "all_communities",
+]);
+
+export type MediaActivityWsEventType =
+  | "bard_state_updated"
+  | "cowatch_state_updated"
+  | "activity_updated";
+export const MEDIA_ACTIVITY_WS_EVENTS: ReadonlySet<string> = new Set([
+  "bard_state_updated",
+  "cowatch_state_updated",
+  "activity_updated",
+]);
+
+export interface BardQueueItem {
+  item_id: string;
+  source_kind: BardSourceKind;
+  jukebox_track_id: string | null;
+  title_ciphertext: string | null;
+  duration_ms: number;
+  queued_by_user_id: string;
+  queued_at_ms: number;
+}
+
+export interface BardState {
+  enabled: boolean;
+  controller_user_id: string | null;
+  queue: BardQueueItem[];
+  current_index: number;
+  playing: boolean;
+  position_ms: number;
+  updated_at_ms: number;
+}
+
+export interface CoWatchState {
+  active: boolean;
+  presenter_user_id: string | null;
+  surface_id: string;
+  playing: boolean;
+  position_ms: number;
+  playback_rate: number;
+  max_bitrate_kbps: number;
+  updated_at_ms: number;
+  pending_handoff_to_user_id: string | null;
+}
+
+export interface MediaSyncSnapshot {
+  channel_id: string;
+  bard: BardState;
+  cowatch: CoWatchState;
+}
+
+export interface ActivityStatus {
+  title: string | null;
+  app_id: string | null;
+  started_at: string | null;
+}
+
+export type ParsedMediaActivityWsEvent =
+  | { type: "bard_state_updated"; channel_id: string; bard: BardState }
+  | { type: "cowatch_state_updated"; channel_id: string; cowatch: CoWatchState }
+  | {
+      type: "activity_updated";
+      user_id: string;
+      activity: ActivityStatus | null;
+      visibility: ActivityVisibility;
+    };
+
+export function parseBardQueueItem(raw: Record<string, any>): BardQueueItem {
+  const itemId = String(raw.item_id ?? "");
+  if (!itemId.trim()) {
+    throw new Error("BardQueueItem.item_id must be a non-empty string");
+  }
+  const sourceKind = String(raw.source_kind ?? "");
+  if (!VALID_BARD_SOURCE_KINDS.has(sourceKind)) {
+    throw new Error(
+      `Invalid BardQueueItem.source_kind: '${sourceKind}'; expected one of ${[...VALID_BARD_SOURCE_KINDS].sort().join(", ")}`,
+    );
+  }
+  const durationMs =
+    raw.duration_ms !== null && raw.duration_ms !== undefined ? Number(raw.duration_ms) : 0;
+  const queuedAtMs =
+    raw.queued_at_ms !== null && raw.queued_at_ms !== undefined ? Number(raw.queued_at_ms) : 0;
+  if (!Number.isInteger(durationMs) || durationMs < 0) {
+    throw new Error("BardQueueItem.duration_ms must be a non-negative integer");
+  }
+  if (!Number.isInteger(queuedAtMs) || queuedAtMs < 0) {
+    throw new Error("BardQueueItem.queued_at_ms must be a non-negative integer");
+  }
+  return {
+    item_id: itemId,
+    source_kind: sourceKind as BardSourceKind,
+    jukebox_track_id:
+      raw.jukebox_track_id !== null && raw.jukebox_track_id !== undefined
+        ? String(raw.jukebox_track_id)
+        : null,
+    title_ciphertext:
+      raw.title_ciphertext !== null && raw.title_ciphertext !== undefined
+        ? String(raw.title_ciphertext)
+        : null,
+    duration_ms: durationMs,
+    queued_by_user_id:
+      raw.queued_by_user_id !== null && raw.queued_by_user_id !== undefined
+        ? String(raw.queued_by_user_id)
+        : "",
+    queued_at_ms: queuedAtMs,
+  };
+}
+
+export function parseBardState(raw: Record<string, any>): BardState {
+  const rawQueue = Array.isArray(raw.queue) ? raw.queue : [];
+  return {
+    enabled: Boolean(raw.enabled ?? false),
+    controller_user_id:
+      raw.controller_user_id !== null && raw.controller_user_id !== undefined
+        ? String(raw.controller_user_id)
+        : null,
+    queue: rawQueue
+      .filter((item): item is Record<string, any> => Boolean(item && typeof item === "object"))
+      .map(parseBardQueueItem),
+    current_index:
+      raw.current_index !== null && raw.current_index !== undefined ? Number(raw.current_index) : 0,
+    playing: Boolean(raw.playing ?? false),
+    position_ms:
+      raw.position_ms !== null && raw.position_ms !== undefined ? Number(raw.position_ms) : 0,
+    updated_at_ms:
+      raw.updated_at_ms !== null && raw.updated_at_ms !== undefined ? Number(raw.updated_at_ms) : 0,
+  };
+}
+
+export function parseCoWatchState(raw: Record<string, any>): CoWatchState {
+  return {
+    active: Boolean(raw.active ?? false),
+    presenter_user_id:
+      raw.presenter_user_id !== null && raw.presenter_user_id !== undefined
+        ? String(raw.presenter_user_id)
+        : null,
+    surface_id:
+      raw.surface_id !== null && raw.surface_id !== undefined
+        ? String(raw.surface_id)
+        : "Screen_main",
+    playing: Boolean(raw.playing ?? false),
+    position_ms:
+      raw.position_ms !== null && raw.position_ms !== undefined ? Number(raw.position_ms) : 0,
+    playback_rate:
+      raw.playback_rate !== null && raw.playback_rate !== undefined
+        ? Number(raw.playback_rate)
+        : 1.0,
+    max_bitrate_kbps:
+      raw.max_bitrate_kbps !== null && raw.max_bitrate_kbps !== undefined
+        ? Number(raw.max_bitrate_kbps)
+        : 0,
+    updated_at_ms:
+      raw.updated_at_ms !== null && raw.updated_at_ms !== undefined ? Number(raw.updated_at_ms) : 0,
+    pending_handoff_to_user_id:
+      raw.pending_handoff_to_user_id !== null && raw.pending_handoff_to_user_id !== undefined
+        ? String(raw.pending_handoff_to_user_id)
+        : null,
+  };
+}
+
+export function parseMediaSyncSnapshot(
+  raw: Record<string, any>,
+  fallbackChannelId = "",
+): MediaSyncSnapshot {
+  const rawBard = raw.bard && typeof raw.bard === "object" ? raw.bard : {};
+  const rawCowatch = raw.cowatch && typeof raw.cowatch === "object" ? raw.cowatch : {};
+  return {
+    channel_id: String(raw.channel_id ?? fallbackChannelId),
+    bard: parseBardState(rawBard as Record<string, any>),
+    cowatch: parseCoWatchState(rawCowatch as Record<string, any>),
+  };
+}
+
+export function parseActivityStatus(raw: Record<string, any>): ActivityStatus {
+  return {
+    title: raw.title !== null && raw.title !== undefined ? String(raw.title) : null,
+    app_id: raw.app_id !== null && raw.app_id !== undefined ? String(raw.app_id) : null,
+    started_at:
+      raw.started_at !== null && raw.started_at !== undefined ? String(raw.started_at) : null,
+  };
+}
+
+export function parseMediaActivityWsEvent(
+  frame: Record<string, any>,
+): ParsedMediaActivityWsEvent | null {
+  const eventType = frame?.type;
+  if (typeof eventType !== "string" || !MEDIA_ACTIVITY_WS_EVENTS.has(eventType)) {
+    return null;
+  }
+  const payload =
+    frame.payload && typeof frame.payload === "object"
+      ? (frame.payload as Record<string, any>)
+      : frame;
+  if (eventType === "bard_state_updated") {
+    const stateData =
+      payload.bard && typeof payload.bard === "object"
+        ? (payload.bard as Record<string, any>)
+        : payload;
+    return {
+      type: "bard_state_updated",
+      channel_id: String(payload.channel_id ?? frame.channel_id ?? ""),
+      bard: parseBardState(stateData),
+    };
+  }
+  if (eventType === "cowatch_state_updated") {
+    const stateData =
+      payload.cowatch && typeof payload.cowatch === "object"
+        ? (payload.cowatch as Record<string, any>)
+        : payload;
+    return {
+      type: "cowatch_state_updated",
+      channel_id: String(payload.channel_id ?? frame.channel_id ?? ""),
+      cowatch: parseCoWatchState(stateData),
+    };
+  }
+  const activity =
+    payload.activity && typeof payload.activity === "object"
+      ? parseActivityStatus(payload.activity as Record<string, any>)
+      : null;
+  const rawVis = payload.visibility;
+  const visibility: ActivityVisibility =
+    typeof rawVis === "string" && VALID_ACTIVITY_VISIBILITIES.has(rawVis)
+      ? (rawVis as ActivityVisibility)
+      : "friends_only";
+  return {
+    type: "activity_updated",
+    user_id: String(payload.user_id ?? frame.user_id ?? ""),
+    activity,
+    visibility,
+  };
+}

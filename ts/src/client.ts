@@ -20,12 +20,16 @@ import {
   buildTextEnvelope,
   buildToyEventEnvelope,
   encodeEnvelope,
+  parseActivityStatus,
+  parseBardState,
   parseBoothKeyEnvelope,
   parseBoothState,
   parseChannelTracesResponse,
+  parseCoWatchState,
   parseHearthSpark,
   parseHearthStatus,
   parseHearthTrace,
+  parseMediaSyncSnapshot,
   parseMessageEnvelope,
   parseBridgeBadge,
   parseNotificationPreferences,
@@ -33,19 +37,32 @@ import {
   resolveArchivedOrigin,
   resolveBridgedAuthor,
   validateBridgedAuthor,
+  VALID_ACTIVITY_VISIBILITIES,
+  VALID_BARD_SOURCE_KINDS,
+  VALID_BARD_TRANSPORT_ACTIONS,
+  VALID_COWATCH_HANDOFF_ACTIONS,
+  VALID_COWATCH_TRANSPORT_ACTIONS,
   VALID_POSTURES,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
   VALID_TRACE_KINDS,
+  type ActivityStatus,
+  type ActivityVisibility,
   type ArchivedOrigin,
   type ArchiveSource,
   type AvatarResult,
+  type BardSourceKind,
+  type BardState,
+  type BardTransportAction,
   type BoothKeyEnvelope,
   type BoothState,
   type BridgeBadge,
   type BridgedAuthor,
   type Channel,
   type ChannelTracesResponse,
+  type CoWatchHandoffAction,
+  type CoWatchState,
+  type CoWatchTransportAction,
   type CreateChannelOptions,
   type CustomEmoji,
   type CommandSpec,
@@ -76,6 +93,7 @@ import {
   type ImportMessageItem,
   type ListMessagesOptions,
   type LitChannel,
+  type MediaSyncSnapshot,
   type MessageEnvelope,
   type MessageHistoryPage,
   type NexusDirectoryResponse,
@@ -4142,5 +4160,234 @@ export class CampfireClient {
       { body: { posture } },
     );
     return raw ?? { channel_id: normCid, posture };
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 12 Wave 1: Media Sync (Bard & Co-Watch) and Activity Presence
+  // ------------------------------------------------------------------
+
+  /** Send a `set_activity` control frame on an open WebSocket. */
+  sendActivity(
+    activity: ActivityStatus | null,
+    visibility: ActivityVisibility = "friends_only",
+    ws?: WebSocket,
+  ): void {
+    if (!VALID_ACTIVITY_VISIBILITIES.has(visibility)) {
+      throw new Error(
+        `Invalid activity visibility '${String(visibility)}'; expected one of ${[...VALID_ACTIVITY_VISIBILITIES].sort().join(", ")}`,
+      );
+    }
+    const payloadActivity =
+      activity === null ? null : parseActivityStatus(activity as Record<string, any>);
+    this.requireOpenWs(ws).send(
+      JSON.stringify({
+        type: "set_activity",
+        activity: payloadActivity,
+        visibility,
+      }),
+    );
+  }
+
+  /** Clear the user's rich activity status via WebSocket `set_activity`. */
+  clearActivity(ws?: WebSocket): void {
+    this.sendActivity(null, "friends_only", ws);
+  }
+
+  async getMediaSync(channelId: string): Promise<MediaSyncSnapshot> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const raw = await this.request<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/media-sync`,
+    );
+    return parseMediaSyncSnapshot(raw ?? {}, normCid);
+  }
+
+  async bardEnqueue(
+    channelId: string,
+    sourceKind: BardSourceKind,
+    options: {
+      jukeboxTrackId?: string | null;
+      titleCiphertext?: string | null;
+      durationMs?: number;
+    } = {},
+  ): Promise<BardState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!VALID_BARD_SOURCE_KINDS.has(sourceKind)) {
+      throw new Error(
+        `Invalid sourceKind '${String(sourceKind)}'; expected one of ${[...VALID_BARD_SOURCE_KINDS].sort().join(", ")}`,
+      );
+    }
+    const durationMs = options.durationMs ?? 0;
+    if (!Number.isInteger(durationMs) || durationMs < 0) {
+      throw new RangeError(`durationMs must be a non-negative integer, got ${String(durationMs)}`);
+    }
+    const body: Record<string, unknown> = {
+      source_kind: sourceKind,
+      duration_ms: durationMs,
+    };
+    if (options.jukeboxTrackId !== undefined && options.jukeboxTrackId !== null) {
+      body.jukebox_track_id = options.jukeboxTrackId;
+    }
+    if (options.titleCiphertext !== undefined && options.titleCiphertext !== null) {
+      body.title_ciphertext = options.titleCiphertext;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/bard/queue`,
+      { body },
+    );
+    const data = raw ?? {};
+    const bardRaw =
+      data.bard && typeof data.bard === "object" ? (data.bard as Record<string, any>) : data;
+    return parseBardState(bardRaw);
+  }
+
+  async bardRemove(channelId: string, itemId: string): Promise<BardState> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanItemId = itemId.trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanItemId) throw new Error("itemId must be non-empty");
+    const raw = await this.request<Record<string, any>>(
+      "DELETE",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/bard/queue/${encodeURIComponent(cleanItemId)}`,
+    );
+    const data = raw ?? {};
+    const bardRaw =
+      data.bard && typeof data.bard === "object" ? (data.bard as Record<string, any>) : data;
+    return parseBardState(bardRaw);
+  }
+
+  async bardTransport(
+    channelId: string,
+    action: BardTransportAction,
+    options: {
+      positionMs?: number | null;
+      queueIndex?: number | null;
+    } = {},
+  ): Promise<BardState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!VALID_BARD_TRANSPORT_ACTIONS.has(action)) {
+      throw new Error(
+        `Invalid Bard transport action '${String(action)}'; expected one of ${[...VALID_BARD_TRANSPORT_ACTIONS].sort().join(", ")}`,
+      );
+    }
+    const body: Record<string, unknown> = { action };
+    if (options.positionMs !== undefined && options.positionMs !== null) {
+      if (!Number.isInteger(options.positionMs) || options.positionMs < 0) {
+        throw new RangeError(
+          `positionMs must be a non-negative integer, got ${String(options.positionMs)}`,
+        );
+      }
+      body.position_ms = options.positionMs;
+    }
+    if (options.queueIndex !== undefined && options.queueIndex !== null) {
+      if (!Number.isInteger(options.queueIndex) || options.queueIndex < 0) {
+        throw new RangeError(
+          `queueIndex must be a non-negative integer, got ${String(options.queueIndex)}`,
+        );
+      }
+      body.queue_index = options.queueIndex;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/bard/transport`,
+      { body },
+    );
+    const data = raw ?? {};
+    const bardRaw =
+      data.bard && typeof data.bard === "object" ? (data.bard as Record<string, any>) : data;
+    return parseBardState(bardRaw);
+  }
+
+  async cowatchTransport(
+    channelId: string,
+    action: CoWatchTransportAction,
+    options: {
+      surfaceId?: string;
+      positionMs?: number | null;
+      playbackRate?: number | null;
+      requestedBitrateKbps?: number | null;
+    } = {},
+  ): Promise<CoWatchState> {
+    const normCid = channelId.trim().toLowerCase();
+    const surfaceId = (options.surfaceId ?? "Screen_main").trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!surfaceId) throw new Error("surfaceId must be non-empty");
+    if (!VALID_COWATCH_TRANSPORT_ACTIONS.has(action)) {
+      throw new Error(
+        `Invalid Co-Watch transport action '${String(action)}'; expected one of ${[...VALID_COWATCH_TRANSPORT_ACTIONS].sort().join(", ")}`,
+      );
+    }
+    const body: Record<string, unknown> = { action, surface_id: surfaceId };
+    if (options.positionMs !== undefined && options.positionMs !== null) {
+      if (!Number.isInteger(options.positionMs) || options.positionMs < 0) {
+        throw new RangeError(
+          `positionMs must be a non-negative integer, got ${String(options.positionMs)}`,
+        );
+      }
+      body.position_ms = options.positionMs;
+    }
+    if (options.playbackRate !== undefined && options.playbackRate !== null) {
+      if (
+        typeof options.playbackRate !== "number" ||
+        !Number.isFinite(options.playbackRate) ||
+        options.playbackRate <= 0
+      ) {
+        throw new RangeError(
+          `playbackRate must be a finite positive number, got ${String(options.playbackRate)}`,
+        );
+      }
+      body.playback_rate = options.playbackRate;
+    }
+    if (
+      options.requestedBitrateKbps !== undefined &&
+      options.requestedBitrateKbps !== null
+    ) {
+      validatePositiveInt("requestedBitrateKbps", options.requestedBitrateKbps);
+      body.requested_bitrate_kbps = options.requestedBitrateKbps;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/cowatch/transport`,
+      { body },
+    );
+    const data = raw ?? {};
+    const cowatchRaw =
+      data.cowatch && typeof data.cowatch === "object"
+        ? (data.cowatch as Record<string, any>)
+        : data;
+    return parseCoWatchState(cowatchRaw);
+  }
+
+  async cowatchHandoff(
+    channelId: string,
+    action: CoWatchHandoffAction,
+    options: { targetUserId?: string | null } = {},
+  ): Promise<CoWatchState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!VALID_COWATCH_HANDOFF_ACTIONS.has(action)) {
+      throw new Error(
+        `Invalid Co-Watch handoff action '${String(action)}'; expected one of ${[...VALID_COWATCH_HANDOFF_ACTIONS].sort().join(", ")}`,
+      );
+    }
+    const body: Record<string, unknown> = { action };
+    if (options.targetUserId !== undefined && options.targetUserId !== null) {
+      body.target_user_id = options.targetUserId;
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/cowatch/handoff`,
+      { body },
+    );
+    const data = raw ?? {};
+    const cowatchRaw =
+      data.cowatch && typeof data.cowatch === "object"
+        ? (data.cowatch as Record<string, any>)
+        : data;
+    return parseCoWatchState(cowatchRaw);
   }
 }
