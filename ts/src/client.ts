@@ -56,6 +56,51 @@ export const MAX_WS_FRAME_BYTES = 256 * 1024; // 256 KiB (262_144 bytes)
 export const MAX_RETRY_AFTER_SECONDS = 30;
 export const RETRY_BACKOFF_BASE_SECONDS = 0.5;
 export const UPLOAD_MAX_RETRIES = 4;
+export const DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE = 4096;
+export const DEFAULT_MAX_CEK_CACHE_SIZE = 2048;
+export const DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE = 2048;
+
+const GLOBAL_CEK_ROTATION_REASONS = new Set([
+  "device_revoked",
+  "ban",
+  "member_deleted",
+  "identity_reset",
+]);
+
+function validatePositiveInt(name: string, value: number): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be a positive integer >= 1, got ${String(value)}`);
+  }
+  return value;
+}
+
+function normOptStr(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key)!;
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export interface CacheEvictionStats {
+  devicesEvicted: number;
+  ceksEvicted: number;
+  cooldownsCleared: number;
+}
 
 function parseRetryAfterMs(headerValue: string | null, attempt: number): number {
   if (headerValue !== null) {
@@ -474,6 +519,9 @@ export interface CampfireClientOptions {
   tofuStore?: TofuPinStore;
   fetchImpl?: typeof fetch;
   channelKeyRefreshCooldownMs?: number;
+  maxDeviceKeyCacheSize?: number;
+  maxCekCacheSize?: number;
+  maxChannelFetchTsCacheSize?: number;
 }
 
 export class CampfireClient {
@@ -483,11 +531,15 @@ export class CampfireClient {
   private accessToken: string | undefined;
   private refreshToken: string | undefined;
   private readonly fetchImpl: typeof fetch;
+  private readonly maxDeviceKeyCacheSize: number;
+  private readonly maxCekCacheSize: number;
+  private readonly maxChannelFetchTsCacheSize: number;
   private readonly cekCache = new Map<string, Buffer>();
   private readonly deviceKeyCache = new Map<string, DeviceKey>();
   private readonly channelKeyRefreshCooldownMs: number;
   private readonly channelKeyFetchTs = new Map<string, number>();
   private readonly channelKeyFetchInflight = new Map<string, Promise<DeviceKey[]>>();
+  private cacheEvictionGen = 0;
 
   deviceId: string;
   userId: string | undefined;
@@ -495,6 +547,18 @@ export class CampfireClient {
   kemKeypair: crypto.HybridKemKeypair | undefined;
 
   constructor(baseUrl: string, options: CampfireClientOptions = {}) {
+    this.maxDeviceKeyCacheSize = validatePositiveInt(
+      "maxDeviceKeyCacheSize",
+      options.maxDeviceKeyCacheSize ?? DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+    );
+    this.maxCekCacheSize = validatePositiveInt(
+      "maxCekCacheSize",
+      options.maxCekCacheSize ?? DEFAULT_MAX_CEK_CACHE_SIZE,
+    );
+    this.maxChannelFetchTsCacheSize = validatePositiveInt(
+      "maxChannelFetchTsCacheSize",
+      options.maxChannelFetchTsCacheSize ?? DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
+    );
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.botToken = options.botToken;
     this.accessToken = options.accessToken ?? options.botToken;
@@ -512,31 +576,287 @@ export class CampfireClient {
     return Boolean(this.botToken?.startsWith("cfb_"));
   }
 
+  private cacheDeviceKey(dk: DeviceKey): void {
+    lruSet(this.deviceKeyCache, dk.device_id.toLowerCase(), dk, this.maxDeviceKeyCacheSize);
+  }
+
+  private getCachedDeviceKey(deviceId: string): DeviceKey | undefined {
+    return lruGet(this.deviceKeyCache, deviceId.toLowerCase());
+  }
+
   setChannelCek(channelId: string, epoch: number, cek: Uint8Array): void {
     if (cek.length !== crypto.AES256GCM_KEY_LEN) {
       throw new Error(`CEK must be ${crypto.AES256GCM_KEY_LEN} B`);
     }
-    if (epoch < 1) throw new Error("epoch must be >= 1");
-    this.cekCache.set(`${channelId.toLowerCase()}:${epoch}`, Buffer.from(cek));
+    validatePositiveInt("epoch", epoch);
+    // Do not zero evicted Buffers in-place: callers may still hold a returned Buffer reference.
+    lruSet(
+      this.cekCache,
+      `${channelId.toLowerCase()}:${epoch}`,
+      Buffer.from(cek),
+      this.maxCekCacheSize,
+    );
   }
 
   getChannelCek(channelId: string, epoch: number): Buffer | undefined {
-    return this.cekCache.get(`${channelId.toLowerCase()}:${epoch}`);
+    return lruGet(this.cekCache, `${channelId.toLowerCase()}:${epoch}`);
   }
 
   getLatestChannelCek(channelId: string): { epoch: number; cek: Buffer } | undefined {
     const prefix = `${channelId.toLowerCase()}:`;
     let bestEpoch = 0;
+    let bestKey: string | undefined;
     let bestCek: Buffer | undefined;
     for (const [k, v] of this.cekCache.entries()) {
       if (!k.startsWith(prefix)) continue;
       const ep = Number(k.slice(prefix.length));
       if (ep > bestEpoch) {
         bestEpoch = ep;
+        bestKey = k;
         bestCek = v;
       }
     }
-    return bestCek ? { epoch: bestEpoch, cek: bestCek } : undefined;
+    if (bestKey === undefined || bestCek === undefined) return undefined;
+    this.cekCache.delete(bestKey);
+    this.cekCache.set(bestKey, bestCek);
+    return { epoch: bestEpoch, cek: bestCek };
+  }
+
+  /** Evict a single cached device key (never modifies `this.tofu`). */
+  evictDeviceKey(deviceId: string): boolean {
+    const key = deviceId.trim().toLowerCase();
+    if (!key) return false;
+    this.cacheEvictionGen += 1;
+    return this.deviceKeyCache.delete(key);
+  }
+
+  /** Evict all cached device keys for `userId`, optionally keeping one device. */
+  evictUserDeviceKeys(userId: string, keepDeviceId?: string | null): number {
+    const uid = userId.trim().toLowerCase();
+    if (!uid) return 0;
+    this.cacheEvictionGen += 1;
+    const keep = keepDeviceId ? keepDeviceId.trim().toLowerCase() : "";
+    const toRemove: string[] = [];
+    for (const [key, dk] of this.deviceKeyCache.entries()) {
+      if (dk.user_id.trim().toLowerCase() === uid && (!keep || key !== keep)) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) {
+      this.deviceKeyCache.delete(key);
+    }
+    return toRemove.length;
+  }
+
+  /** Evict all cached device keys whose `home_domain` matches `domain`. */
+  evictPeerDomainDeviceKeys(domain: string): number {
+    const target = domain.trim().toLowerCase();
+    if (!target) return 0;
+    this.cacheEvictionGen += 1;
+    const toRemove: string[] = [];
+    for (const [key, dk] of this.deviceKeyCache.entries()) {
+      if (dk.home_domain !== null && dk.home_domain !== undefined) {
+        if (dk.home_domain.trim().toLowerCase() === target) {
+          toRemove.push(key);
+        }
+      }
+    }
+    for (const key of toRemove) {
+      this.deviceKeyCache.delete(key);
+    }
+    return toRemove.length;
+  }
+
+  /** Evict all cached CEK epochs for `channelId`. */
+  evictChannelCeks(channelId: string): number {
+    const cid = channelId.trim().toLowerCase();
+    if (!cid) return 0;
+    const prefix = `${cid}:`;
+    const toRemove: string[] = [];
+    for (const key of this.cekCache.keys()) {
+      if (key.startsWith(prefix)) toRemove.push(key);
+    }
+    for (const key of toRemove) {
+      this.cekCache.delete(key);
+    }
+    return toRemove.length;
+  }
+
+  /** Evict every cached CEK across all channels. */
+  evictAllCeks(): number {
+    const count = this.cekCache.size;
+    this.cekCache.clear();
+    return count;
+  }
+
+  /** Clear rate-limit cooldown for one channel or all channels. */
+  clearChannelKeyFetchCooldown(channelId?: string | null): number {
+    if (channelId === undefined || channelId === null) {
+      const count = this.channelKeyFetchTs.size;
+      this.channelKeyFetchTs.clear();
+      return count;
+    }
+    const cid = channelId.trim().toLowerCase();
+    if (!cid) return 0;
+    return this.channelKeyFetchTs.delete(cid) ? 1 : 0;
+  }
+
+  /** Idempotently evict stale keys/CEKs/cooldowns in response to server WS events. */
+  handleWsCacheEvent(event: Record<string, any>): CacheEvictionStats {
+    let devicesEvicted = 0;
+    let ceksEvicted = 0;
+    let cooldownsCleared = 0;
+    if (!event || typeof event !== "object") {
+      return { devicesEvicted, ceksEvicted, cooldownsCleared };
+    }
+    const eventType = event.type;
+    const payload = event.payload;
+    if (typeof eventType !== "string" || !payload || typeof payload !== "object") {
+      return { devicesEvicted, ceksEvicted, cooldownsCleared };
+    }
+
+    const selfDev = normOptStr(this.deviceId);
+    const selfUser = normOptStr(this.userId);
+    const startGen = this.cacheEvictionGen;
+    let bumpGen = false;
+
+    if (eventType === "cek_rotation_required") {
+      bumpGen = true;
+      const channelId = normOptStr(payload.channel_id);
+      const reason = normOptStr(payload.reason);
+      const exclUser = normOptStr(payload.excluded_user_id);
+      const exclDev = normOptStr(payload.excluded_device_id);
+
+      if (exclDev) {
+        if (this.evictDeviceKey(exclDev)) devicesEvicted += 1;
+      } else if (exclUser) {
+        devicesEvicted += this.evictUserDeviceKeys(exclUser);
+      }
+
+      // Never wipe channel CEKs for other members (in-flight current_epoch messages need them).
+      const isSelfDevice = Boolean(exclDev && selfDev && exclDev === selfDev);
+      const isSelfUser = Boolean(exclUser && selfUser && exclUser === selfUser);
+      if (isSelfDevice || (isSelfUser && !exclDev)) {
+        if (GLOBAL_CEK_ROTATION_REASONS.has(reason)) {
+          ceksEvicted += this.evictAllCeks();
+        } else if (reason === "bot_removed") {
+          if (isSelfDevice || !channelId) {
+            ceksEvicted += this.evictAllCeks();
+          } else {
+            ceksEvicted += this.evictChannelCeks(channelId);
+          }
+        } else if (channelId) {
+          ceksEvicted += this.evictChannelCeks(channelId);
+        }
+      }
+
+      if (GLOBAL_CEK_ROTATION_REASONS.has(reason)) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      } else if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      } else if (reason === "bot_removed") {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      }
+    } else if (eventType === "channel_deleted" || eventType === "dm_removed") {
+      const channelId = normOptStr(payload.channel_id);
+      if (channelId) {
+        ceksEvicted += this.evictChannelCeks(channelId);
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      }
+    } else if (eventType === "member_kicked") {
+      const channelId = normOptStr(payload.channel_id);
+      const targetUserId = normOptStr(payload.target_user_id);
+      const banned = Boolean(payload.banned);
+      if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      }
+      if (banned) {
+        bumpGen = true;
+        if (targetUserId) {
+          devicesEvicted += this.evictUserDeviceKeys(targetUserId);
+        }
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      }
+      if (targetUserId && selfUser && targetUserId === selfUser) {
+        if (banned) {
+          ceksEvicted += this.evictAllCeks();
+        } else if (channelId) {
+          ceksEvicted += this.evictChannelCeks(channelId);
+        }
+      }
+    } else if (eventType === "member_updated") {
+      const userId = normOptStr(payload.user_id);
+      const channelId = normOptStr(payload.channel_id);
+      const action = normOptStr(payload.action);
+      const status = normOptStr(payload.status);
+      const isBanned = Boolean(payload.is_banned);
+      const isSelf = Boolean(userId && selfUser && userId === selfUser);
+      if (
+        isBanned ||
+        action === "ban" ||
+        status === "banned" ||
+        status === "deleted" ||
+        status === "disabled" ||
+        status === "suspended"
+      ) {
+        bumpGen = true;
+        if (userId) {
+          devicesEvicted += this.evictUserDeviceKeys(userId);
+        }
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+        if (isSelf) {
+          ceksEvicted += this.evictAllCeks();
+        }
+      } else if (action === "removed" && channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+        if (isSelf) {
+          ceksEvicted += this.evictChannelCeks(channelId);
+        }
+      }
+    } else if (eventType === "member_identity_changed") {
+      bumpGen = true;
+      const userId = normOptStr(payload.user_id);
+      const newDeviceId = normOptStr(payload.device_id);
+      let keepDev: string | null = null;
+      if (userId && selfUser && userId === selfUser && newDeviceId && newDeviceId === selfDev) {
+        keepDev = selfDev;
+      }
+      if (userId) {
+        devicesEvicted += this.evictUserDeviceKeys(userId, keepDev);
+      }
+      cooldownsCleared += this.clearChannelKeyFetchCooldown();
+    } else if (eventType === "guest_left") {
+      const channelId = normOptStr(payload.channel_id);
+      const userId = normOptStr(payload.user_id);
+      if (userId) {
+        bumpGen = true;
+        devicesEvicted += this.evictUserDeviceKeys(userId);
+      }
+      if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      }
+      if (userId && selfUser && userId === selfUser && channelId) {
+        ceksEvicted += this.evictChannelCeks(channelId);
+      }
+    } else if (eventType === "peer_suspended") {
+      bumpGen = true;
+      const channelId = normOptStr(payload.channel_id);
+      const peerDomain = normOptStr(payload.peer_domain);
+      if (peerDomain) {
+        devicesEvicted += this.evictPeerDomainDeviceKeys(peerDomain);
+      }
+      if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      } else {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      }
+    }
+
+    if ((devicesEvicted > 0 || bumpGen) && this.cacheEvictionGen === startGen) {
+      this.cacheEvictionGen += 1;
+    }
+
+    return { devicesEvicted, ceksEvicted, cooldownsCleared };
   }
 
   private async request<T>(
@@ -1078,9 +1398,11 @@ export class CampfireClient {
   }
 
   async getChannelKeys(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
+    const evictGen = this.cacheEvictionGen;
     const rows = await this.request<any[]>("GET", `/api/v1/channels/${channelId}/keys`, {
       maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES,
     });
+    const cacheKeys = evictGen === this.cacheEvictionGen;
     const keys: DeviceKey[] = [];
     this.tofu.runInBatch(() => {
       for (const r of rows) {
@@ -1098,7 +1420,7 @@ export class CampfireClient {
           is_guest: Boolean(r.is_guest ?? false),
         };
         if (verifyTofu) this.tofu.verifyDeviceKey(dk);
-        this.deviceKeyCache.set(dk.device_id.toLowerCase(), dk);
+        if (cacheKeys) this.cacheDeviceKey(dk);
         keys.push(dk);
       }
     });
@@ -1112,15 +1434,24 @@ export class CampfireClient {
     const now = Date.now();
     const last = this.channelKeyFetchTs.get(cid);
     if (last !== undefined && now - last < this.channelKeyRefreshCooldownMs) {
+      this.channelKeyFetchTs.delete(cid);
+      this.channelKeyFetchTs.set(cid, last);
       return [];
     }
-    this.channelKeyFetchTs.set(cid, now);
+    const evictGen = this.cacheEvictionGen;
+    lruSet(this.channelKeyFetchTs, cid, now, this.maxChannelFetchTsCacheSize);
     const promise = this.getChannelKeys(channelId, verifyTofu)
       .catch((err) => {
         if (err instanceof TofuKeyMismatchError) throw err;
         return [] as DeviceKey[];
       })
       .finally(() => {
+        if (
+          evictGen !== this.cacheEvictionGen &&
+          this.channelKeyFetchTs.get(cid) === now
+        ) {
+          this.channelKeyFetchTs.delete(cid);
+        }
         this.channelKeyFetchInflight.delete(cid);
       });
     this.channelKeyFetchInflight.set(cid, promise);
@@ -1216,10 +1547,10 @@ export class CampfireClient {
             const fp = crypto.sigFingerprintSha384(senderPub).toString("hex");
             this.tofu.verifyAndPin(`device:${senderDeviceId.toLowerCase()}`, fp);
           } else {
-            let cached = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+            let cached = this.getCachedDeviceKey(senderDeviceId);
             if (!cached) {
               await this.fetchChannelKeysRateLimited(envelopeChannelId, true);
-              cached = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+              cached = this.getCachedDeviceKey(senderDeviceId);
             }
             if (!cached) {
               throw new TofuKeyMismatchError(
@@ -1445,10 +1776,10 @@ export class CampfireClient {
       }
     }
     const aad = crypto.buildMessageAad(channelId, msgId, authorId, epoch, replyToId);
-    let senderKey = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+    let senderKey = this.getCachedDeviceKey(senderDeviceId);
     if (!senderKey) {
       await this.fetchChannelKeysRateLimited(channelId, true);
-      senderKey = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+      senderKey = this.getCachedDeviceKey(senderDeviceId);
     }
     const sigValid =
       senderKey && senderSig.length > 0
@@ -1516,6 +1847,7 @@ export class CampfireClient {
           if (typeof frame.user_id === "string") this.userId = frame.user_id;
           if (typeof frame.device_id === "string") this.deviceId = frame.device_id;
         }
+        this.handleWsCacheEvent(frame);
         void onEvent(frame);
       } catch {
         // ignore malformed frame

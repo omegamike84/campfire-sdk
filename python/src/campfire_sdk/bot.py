@@ -220,6 +220,7 @@ class CampfireBot:
 
     async def handle_event(self, event: dict[str, Any]) -> None:
         """Dispatch a single decoded WebSocket event frame."""
+        self.client.handle_ws_cache_event(event)
         event_type = event.get("type")
         payload = event.get("payload")
         if not isinstance(payload, dict):

@@ -197,6 +197,7 @@ export class CampfireBot {
   }
 
   async handleEvent(event: Record<string, any>): Promise<void> {
+    this.client.handleWsCacheEvent(event);
     const type = event.type;
     const payload = event.payload;
     if (!payload || typeof payload !== "object") return;

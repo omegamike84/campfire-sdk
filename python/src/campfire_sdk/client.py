@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -68,6 +69,25 @@ MAX_WS_FRAME_BYTES = 256 * 1024  # 256 KiB (262_144 bytes)
 MAX_RETRY_AFTER_SECONDS = 30.0
 RETRY_BACKOFF_BASE_SECONDS = 0.5
 UPLOAD_MAX_RETRIES = 4
+DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE = 4096
+DEFAULT_MAX_CEK_CACHE_SIZE = 2048
+DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE = 2048
+
+_GLOBAL_CEK_ROTATION_REASONS = frozenset(
+    {"device_revoked", "ban", "member_deleted", "identity_reset"}
+)
+
+
+def _validate_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer >= 1, got {value!r}")
+    return value
+
+
+def _norm_opt_str(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip().lower()
+    return ""
 
 
 def _parse_retry_after_seconds(header_value: str | None, attempt: int) -> float:
@@ -478,7 +498,19 @@ class CampfireClient:
         timeout: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
         channel_key_refresh_cooldown: float = 15.0,
+        max_device_key_cache_size: int = DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+        max_cek_cache_size: int = DEFAULT_MAX_CEK_CACHE_SIZE,
+        max_channel_fetch_ts_cache_size: int = DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
     ) -> None:
+        self._max_device_key_cache_size = _validate_positive_int(
+            "max_device_key_cache_size", max_device_key_cache_size
+        )
+        self._max_cek_cache_size = _validate_positive_int(
+            "max_cek_cache_size", max_cek_cache_size
+        )
+        self._max_channel_fetch_ts_cache_size = _validate_positive_int(
+            "max_channel_fetch_ts_cache_size", max_channel_fetch_ts_cache_size
+        )
         self.base_url = base_url.rstrip("/")
         self._bot_token = bot_token
         self._access_token = access_token or bot_token
@@ -488,11 +520,12 @@ class CampfireClient:
         self.sig_keypair = sig_keypair
         self.kem_keypair = kem_keypair
         self.tofu = tofu_store or TofuPinStore()
-        self._cek_cache: dict[tuple[str, int], bytes] = {}
-        self._device_key_cache: dict[str, DeviceKey] = {}
+        self._cek_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self._device_key_cache: OrderedDict[str, DeviceKey] = OrderedDict()
         self._channel_key_refresh_cooldown = channel_key_refresh_cooldown
-        self._channel_key_fetch_ts: dict[str, float] = {}
+        self._channel_key_fetch_ts: OrderedDict[str, float] = OrderedDict()
         self._channel_key_fetch_inflight: dict[str, asyncio.Task[list[DeviceKey]]] = {}
+        self._cache_eviction_gen: int = 0
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout,
@@ -521,23 +554,269 @@ class CampfireClient:
     # CEK & Key Cache Management
     # ------------------------------------------------------------------
 
+    def _cache_device_key(self, dk: DeviceKey) -> None:
+        key = dk.device_id.lower()
+        self._device_key_cache[key] = dk
+        self._device_key_cache.move_to_end(key)
+        while len(self._device_key_cache) > self._max_device_key_cache_size:
+            self._device_key_cache.popitem(last=False)
+
+    def _get_cached_device_key(self, device_id: str) -> DeviceKey | None:
+        key = device_id.lower()
+        dk = self._device_key_cache.get(key)
+        if dk is not None:
+            self._device_key_cache.move_to_end(key)
+        return dk
+
     def set_channel_cek(self, channel_id: str, epoch: int, cek: bytes) -> None:
         if len(cek) != crypto.AES256GCM_KEY_LEN:
             raise ValueError(f"CEK must be {crypto.AES256GCM_KEY_LEN} bytes")
-        if epoch < 1:
-            raise ValueError("epoch must be >= 1")
-        self._cek_cache[(channel_id.lower(), epoch)] = cek
+        _validate_positive_int("epoch", epoch)
+        key = (channel_id.lower(), epoch)
+        self._cek_cache[key] = cek
+        self._cek_cache.move_to_end(key)
+        while len(self._cek_cache) > self._max_cek_cache_size:
+            self._cek_cache.popitem(last=False)
 
     def get_channel_cek(self, channel_id: str, epoch: int) -> bytes | None:
-        return self._cek_cache.get((channel_id.lower(), epoch))
+        key = (channel_id.lower(), epoch)
+        cek = self._cek_cache.get(key)
+        if cek is not None:
+            self._cek_cache.move_to_end(key)
+        return cek
 
     def get_latest_channel_cek(self, channel_id: str) -> tuple[int, bytes] | None:
         cid = channel_id.lower()
-        epochs = [ep for (c, ep) in self._cek_cache if c == cid]
-        if not epochs:
+        latest: int | None = None
+        for c, ep in self._cek_cache:
+            if c == cid and (latest is None or ep > latest):
+                latest = ep
+        if latest is None:
             return None
-        latest = max(epochs)
-        return latest, self._cek_cache[(cid, latest)]
+        key = (cid, latest)
+        cek = self._cek_cache[key]
+        self._cek_cache.move_to_end(key)
+        return latest, cek
+
+    def evict_device_key(self, device_id: str) -> bool:
+        """Evict a single cached device key (never modifies ``self.tofu``)."""
+        key = device_id.strip().lower()
+        if not key:
+            return False
+        self._cache_eviction_gen += 1
+        return self._device_key_cache.pop(key, None) is not None
+
+    def evict_user_device_keys(self, user_id: str, keep_device_id: str | None = None) -> int:
+        """Evict all cached device keys for ``user_id``, optionally keeping one device."""
+        uid = user_id.strip().lower()
+        if not uid:
+            return 0
+        self._cache_eviction_gen += 1
+        keep = keep_device_id.strip().lower() if keep_device_id else ""
+        to_remove = [
+            key
+            for key, dk in self._device_key_cache.items()
+            if dk.user_id.strip().lower() == uid and (not keep or key != keep)
+        ]
+        for key in to_remove:
+            self._device_key_cache.pop(key, None)
+        return len(to_remove)
+
+    def evict_peer_domain_device_keys(self, domain: str) -> int:
+        """Evict all cached device keys whose ``home_domain`` matches ``domain``."""
+        target = domain.strip().lower()
+        if not target:
+            return 0
+        self._cache_eviction_gen += 1
+        to_remove = [
+            key
+            for key, dk in self._device_key_cache.items()
+            if dk.home_domain is not None and dk.home_domain.strip().lower() == target
+        ]
+        for key in to_remove:
+            self._device_key_cache.pop(key, None)
+        return len(to_remove)
+
+    def evict_channel_ceks(self, channel_id: str) -> int:
+        """Evict all cached CEK epochs for ``channel_id``."""
+        cid = channel_id.strip().lower()
+        if not cid:
+            return 0
+        to_remove = [key for key in self._cek_cache if key[0] == cid]
+        for key in to_remove:
+            self._cek_cache.pop(key, None)
+        return len(to_remove)
+
+    def evict_all_ceks(self) -> int:
+        """Evict every cached CEK across all channels."""
+        count = len(self._cek_cache)
+        self._cek_cache.clear()
+        return count
+
+    def clear_channel_key_fetch_cooldown(self, channel_id: str | None = None) -> int:
+        """Clear rate-limit cooldown for one channel or all channels."""
+        if channel_id is None:
+            count = len(self._channel_key_fetch_ts)
+            self._channel_key_fetch_ts.clear()
+            return count
+        cid = channel_id.strip().lower()
+        if not cid:
+            return 0
+        return 1 if self._channel_key_fetch_ts.pop(cid, None) is not None else 0
+
+    def handle_ws_cache_event(self, event: dict[str, Any]) -> dict[str, int]:
+        """Idempotently evict stale keys/CEKs/cooldowns in response to server WS events."""
+        devices_evicted = 0
+        ceks_evicted = 0
+        cooldowns_cleared = 0
+        if not isinstance(event, Mapping):
+            return {
+                "devices_evicted": 0,
+                "ceks_evicted": 0,
+                "cooldowns_cleared": 0,
+            }
+        event_type = event.get("type")
+        payload = event.get("payload")
+        if not isinstance(event_type, str) or not isinstance(payload, Mapping):
+            return {
+                "devices_evicted": 0,
+                "ceks_evicted": 0,
+                "cooldowns_cleared": 0,
+            }
+
+        self_dev = _norm_opt_str(self.device_id)
+        self_user = _norm_opt_str(self.user_id)
+        start_gen = self._cache_eviction_gen
+        bump_gen = False
+
+        if event_type == "cek_rotation_required":
+            bump_gen = True
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            reason = _norm_opt_str(payload.get("reason"))
+            excl_user = _norm_opt_str(payload.get("excluded_user_id"))
+            excl_dev = _norm_opt_str(payload.get("excluded_device_id"))
+
+            if excl_dev:
+                if self.evict_device_key(excl_dev):
+                    devices_evicted += 1
+            elif excl_user:
+                devices_evicted += self.evict_user_device_keys(excl_user)
+
+            # Never wipe channel CEKs for other members (in-flight current_epoch needs them).
+            is_self_device = bool(excl_dev and self_dev and excl_dev == self_dev)
+            is_self_user = bool(excl_user and self_user and excl_user == self_user)
+            if is_self_device or (is_self_user and not excl_dev):
+                if reason in _GLOBAL_CEK_ROTATION_REASONS:
+                    ceks_evicted += self.evict_all_ceks()
+                elif reason == "bot_removed":
+                    if is_self_device or not channel_id:
+                        ceks_evicted += self.evict_all_ceks()
+                    else:
+                        ceks_evicted += self.evict_channel_ceks(channel_id)
+                elif channel_id:
+                    ceks_evicted += self.evict_channel_ceks(channel_id)
+
+            if reason in _GLOBAL_CEK_ROTATION_REASONS:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+            elif channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            elif reason == "bot_removed":
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+
+        elif event_type in ("channel_deleted", "dm_removed"):
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            if channel_id:
+                ceks_evicted += self.evict_channel_ceks(channel_id)
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+
+        elif event_type == "member_kicked":
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            target_user_id = _norm_opt_str(payload.get("target_user_id"))
+            banned = bool(payload.get("banned", False))
+            if channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            if banned:
+                bump_gen = True
+                if target_user_id:
+                    devices_evicted += self.evict_user_device_keys(target_user_id)
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+            if target_user_id and self_user and target_user_id == self_user:
+                if banned:
+                    ceks_evicted += self.evict_all_ceks()
+                elif channel_id:
+                    ceks_evicted += self.evict_channel_ceks(channel_id)
+
+        elif event_type == "member_updated":
+            user_id = _norm_opt_str(payload.get("user_id"))
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            action = _norm_opt_str(payload.get("action"))
+            status = _norm_opt_str(payload.get("status"))
+            is_banned = bool(payload.get("is_banned", False))
+            is_self = bool(user_id and self_user and user_id == self_user)
+            if is_banned or action == "ban" or status in (
+                "banned",
+                "deleted",
+                "disabled",
+                "suspended",
+            ):
+                bump_gen = True
+                if user_id:
+                    devices_evicted += self.evict_user_device_keys(user_id)
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+                if is_self:
+                    ceks_evicted += self.evict_all_ceks()
+            elif action == "removed" and channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+                if is_self:
+                    ceks_evicted += self.evict_channel_ceks(channel_id)
+
+        elif event_type == "member_identity_changed":
+            bump_gen = True
+            user_id = _norm_opt_str(payload.get("user_id"))
+            new_device_id = _norm_opt_str(payload.get("device_id"))
+            keep_dev: str | None = None
+            if (
+                user_id
+                and self_user
+                and user_id == self_user
+                and new_device_id
+                and new_device_id == self_dev
+            ):
+                keep_dev = self_dev
+            if user_id:
+                devices_evicted += self.evict_user_device_keys(user_id, keep_device_id=keep_dev)
+            cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+
+        elif event_type == "guest_left":
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            user_id = _norm_opt_str(payload.get("user_id"))
+            if user_id:
+                bump_gen = True
+                devices_evicted += self.evict_user_device_keys(user_id)
+            if channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            if user_id and self_user and user_id == self_user and channel_id:
+                ceks_evicted += self.evict_channel_ceks(channel_id)
+
+        elif event_type == "peer_suspended":
+            bump_gen = True
+            channel_id = _norm_opt_str(payload.get("channel_id"))
+            peer_domain = _norm_opt_str(payload.get("peer_domain"))
+            if peer_domain:
+                devices_evicted += self.evict_peer_domain_device_keys(peer_domain)
+            if channel_id:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown(channel_id)
+            else:
+                cooldowns_cleared += self.clear_channel_key_fetch_cooldown()
+
+        if (devices_evicted > 0 or bump_gen) and self._cache_eviction_gen == start_gen:
+            self._cache_eviction_gen += 1
+
+        return {
+            "devices_evicted": devices_evicted,
+            "ceks_evicted": ceks_evicted,
+            "cooldowns_cleared": cooldowns_cleared,
+        }
 
     # ------------------------------------------------------------------
     # Internal Request Helper
@@ -903,6 +1182,7 @@ class CampfireClient:
     async def get_channel_keys(
         self, channel_id: str, *, verify_tofu: bool = True
     ) -> list[DeviceKey]:
+        evict_gen = self._cache_eviction_gen
         rows = (
             await self._request(
                 "GET",
@@ -910,7 +1190,11 @@ class CampfireClient:
                 max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
             )
         ).json()
-        return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
+        return self._parse_and_verify_device_keys(
+            rows,
+            verify_tofu=verify_tofu,
+            cache_keys=(evict_gen == self._cache_eviction_gen),
+        )
 
     async def _fetch_channel_keys_rate_limited(
         self, channel_id: str, *, verify_tofu: bool = True
@@ -922,8 +1206,13 @@ class CampfireClient:
         now = time.monotonic()
         last = self._channel_key_fetch_ts.get(cid)
         if last is not None and (now - last) < self._channel_key_refresh_cooldown:
+            self._channel_key_fetch_ts.move_to_end(cid)
             return []
+        evict_gen = self._cache_eviction_gen
         self._channel_key_fetch_ts[cid] = now
+        self._channel_key_fetch_ts.move_to_end(cid)
+        while len(self._channel_key_fetch_ts) > self._max_channel_fetch_ts_cache_size:
+            self._channel_key_fetch_ts.popitem(last=False)
 
         async def _do_fetch() -> list[DeviceKey]:
             try:
@@ -931,6 +1220,11 @@ class CampfireClient:
             except httpx.HTTPError:
                 return []
             finally:
+                if (
+                    evict_gen != self._cache_eviction_gen
+                    and self._channel_key_fetch_ts.get(cid) == now
+                ):
+                    self._channel_key_fetch_ts.pop(cid, None)
                 self._channel_key_fetch_inflight.pop(cid, None)
 
         task = asyncio.create_task(_do_fetch())
@@ -938,6 +1232,7 @@ class CampfireClient:
         return await task
 
     async def get_dm_keys(self, dm_id: str, *, verify_tofu: bool = True) -> list[DeviceKey]:
+        evict_gen = self._cache_eviction_gen
         rows = (
             await self._request(
                 "GET",
@@ -945,10 +1240,18 @@ class CampfireClient:
                 max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
             )
         ).json()
-        return self._parse_and_verify_device_keys(rows, verify_tofu=verify_tofu)
+        return self._parse_and_verify_device_keys(
+            rows,
+            verify_tofu=verify_tofu,
+            cache_keys=(evict_gen == self._cache_eviction_gen),
+        )
 
     def _parse_and_verify_device_keys(
-        self, rows: list[dict[str, Any]], *, verify_tofu: bool
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        verify_tofu: bool,
+        cache_keys: bool = True,
     ) -> list[DeviceKey]:
         keys: list[DeviceKey] = []
         with self.tofu.batch():
@@ -969,7 +1272,8 @@ class CampfireClient:
                 )
                 if verify_tofu:
                     self.tofu.verify_device_key(dk)
-                self._device_key_cache[dk.device_id.lower()] = dk
+                if cache_keys:
+                    self._cache_device_key(dk)
                 keys.append(dk)
         return keys
 
@@ -1101,12 +1405,12 @@ class CampfireClient:
                         fp = crypto.sig_fingerprint_sha384(env.sender_ik_sig_pub).hex()
                         self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
                     else:
-                        cached = self._device_key_cache.get(env.sender_device_id.lower())
+                        cached = self._get_cached_device_key(env.sender_device_id)
                         if cached is None:
                             await self._fetch_channel_keys_rate_limited(
                                 env.channel_id, verify_tofu=True
                             )
-                            cached = self._device_key_cache.get(env.sender_device_id.lower())
+                            cached = self._get_cached_device_key(env.sender_device_id)
                         if cached is None:
                             raise TofuKeyMismatchError(
                                 f"Cannot verify device_self_sig for envelope sender "
@@ -1361,10 +1665,10 @@ class CampfireClient:
         aad = crypto.build_message_aad(channel_id, msg_id, author_id, epoch, reply_to_id)
 
         sig_valid = False
-        sender_key = self._device_key_cache.get(sender_device_id.lower())
+        sender_key = self._get_cached_device_key(sender_device_id)
         if sender_key is None:
             await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
-            sender_key = self._device_key_cache.get(sender_device_id.lower())
+            sender_key = self._get_cached_device_key(sender_device_id)
         if sender_key is not None and sender_sig:
             sig_valid = crypto.verify_message_sig(
                 sender_key.ik_sig_pub, aad, nonce, ciphertext, sender_sig
@@ -1988,4 +2292,5 @@ class CampfireClient:
                     )
                 frame = json.loads(raw)
                 if isinstance(frame, dict):
+                    self.handle_ws_cache_event(frame)
                     yield frame
