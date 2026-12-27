@@ -23,6 +23,7 @@ import {
   VALID_PRESENCE_STATES,
   type AvatarResult,
   type Channel,
+  type CustomEmoji,
   type CommandSpec,
   type DecryptedMessage,
   type DeviceKey,
@@ -2299,6 +2300,21 @@ export class CampfireClient {
 
   async deleteAvatar(): Promise<UserDirectoryEntry> {
     return this.request<UserDirectoryEntry>("DELETE", "/api/v1/users/me/avatar");
+  }
+
+  async listCustomEmojis(): Promise<CustomEmoji[]> {
+    return this.request<CustomEmoji[]>("GET", "/api/v1/emojis");
+  }
+
+  async downloadCustomEmojiBlob(
+    emojiId: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<Buffer> {
+    const resp = await this.requestRaw(
+      "GET",
+      `/api/v1/emojis/${encodeURIComponent(emojiId)}/blob`,
+    );
+    return readResponseBytesCapped(resp, options.maxBytes ?? 512 * 1024);
   }
 
   async ensureBotDeviceRegistered(

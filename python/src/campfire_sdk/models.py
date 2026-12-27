@@ -981,6 +981,35 @@ class AvatarResult:
 
 
 @dataclass(frozen=True, slots=True)
+class CustomEmoji:
+    """Metadata for an encrypted custom server emoji (PROTOCOL.md §3.7)."""
+
+    id: str
+    shortcode: str
+    epoch: int
+    wrapped_fek_b64: str
+    nonce_b64: str
+    sender_device_id: str
+    sender_sig_b64: str
+    created_by: str | None = None
+    created_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CustomEmoji:
+        return cls(
+            id=str(data["id"]),
+            shortcode=str(data["shortcode"]),
+            epoch=int(data.get("epoch", 1)),
+            wrapped_fek_b64=str(data["wrapped_fek_b64"]),
+            nonce_b64=str(data["nonce_b64"]),
+            sender_device_id=str(data["sender_device_id"]),
+            sender_sig_b64=str(data["sender_sig_b64"]),
+            created_by=str(data["created_by"]) if data.get("created_by") is not None else None,
+            created_at=str(data.get("created_at", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class FriendEntry:
     id: str
     peer_user_id: str | None

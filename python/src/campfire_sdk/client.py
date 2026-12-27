@@ -30,6 +30,7 @@ from campfire_sdk.models import (
     CekEnvelope,
     Channel,
     CommandSpec,
+    CustomEmoji,
     DecryptedMessage,
     DeviceKey,
     DirectoryCardEntry,
@@ -1315,6 +1316,25 @@ class CampfireClient:
         """Clear the caller's profile avatar."""
         data = (await self._request("DELETE", "/api/v1/users/me/avatar")).json()
         return UserDirectoryEntry.from_dict(data)
+
+    async def list_custom_emojis(self) -> list[CustomEmoji]:
+        """List encrypted custom server emojis (PROTOCOL.md §3.7)."""
+        rows = (await self._request("GET", "/api/v1/emojis")).json()
+        return [CustomEmoji.from_dict(r) for r in rows]
+
+    async def download_custom_emoji_blob(
+        self,
+        emoji_id: str,
+        *,
+        max_bytes: int = 512 * 1024,
+    ) -> bytes:
+        """Download opaque encrypted custom emoji blob (nonce || ciphertext || tag)."""
+        resp = await self._request(
+            "GET",
+            f"/api/v1/emojis/{quote(emoji_id, safe='')}/blob",
+            max_response_bytes=max_bytes,
+        )
+        return resp.content
 
     async def ensure_bot_device_registered(
         self,

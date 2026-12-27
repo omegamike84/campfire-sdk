@@ -1906,6 +1906,118 @@ export interface EncryptedP2pSignal {
   aad: Buffer;
 }
 
+export function buildEmojiBlobAad(
+  emojiId: string | Uint8Array,
+  shortcode: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be >= 1, got ${epoch}`);
+  }
+  const eid = toUtf8NoPipe(emojiId, "emoji_id");
+  const sc = toUtf8NoPipe(shortcode, "shortcode");
+  if (!eid.length || !sc.length) {
+    throw new Error("emoji_id and shortcode must be non-empty");
+  }
+  return Buffer.concat([
+    EMOJI_BLOB_AAD_PREFIX,
+    eid,
+    PIPE_BYTE,
+    sc,
+    PIPE_BYTE,
+    Buffer.from(String(epoch), "ascii"),
+  ]);
+}
+
+export function buildEmojiFekAad(
+  emojiId: string | Uint8Array,
+  shortcode: string | Uint8Array,
+  senderDeviceId: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be >= 1, got ${epoch}`);
+  }
+  const eid = toUtf8NoPipe(emojiId, "emoji_id");
+  const sc = toUtf8NoPipe(shortcode, "shortcode");
+  const sdid = toUtf8NoPipe(senderDeviceId, "sender_device_id");
+  if (!eid.length || !sc.length || !sdid.length) {
+    throw new Error("emoji_id, shortcode, and sender_device_id must be non-empty");
+  }
+  return Buffer.concat([
+    EMOJI_FEK_AAD_PREFIX,
+    eid,
+    PIPE_BYTE,
+    sc,
+    PIPE_BYTE,
+    sdid,
+    PIPE_BYTE,
+    Buffer.from(String(epoch), "ascii"),
+  ]);
+}
+
+export function buildEmojiSigPayload(
+  emojiId: string | Uint8Array,
+  shortcode: string | Uint8Array,
+  senderDeviceId: string | Uint8Array,
+  epoch: number,
+  nonce: Uint8Array,
+  wrappedFek: Uint8Array,
+  blobSha384: Uint8Array,
+): Buffer {
+  if (blobSha384.length !== 48) {
+    throw new Error(`blobSha384 must be 48 bytes, got ${blobSha384.length}`);
+  }
+  const fekAad = buildEmojiFekAad(emojiId, shortcode, senderDeviceId, epoch);
+  return Buffer.concat([fekAad, PIPE_BYTE, nonce, wrappedFek, PIPE_BYTE, blobSha384]);
+}
+
+export function decryptCustomEmoji(params: {
+  emojiKey: Uint8Array;
+  emojiId: string;
+  shortcode: string;
+  senderDeviceId: string;
+  epoch: number;
+  fekNonce: Uint8Array;
+  wrappedFek: Uint8Array;
+  senderSig: Uint8Array;
+  blobBytes: Uint8Array;
+  senderIkSigPub: Uint8Array;
+}): Buffer {
+  if (params.emojiKey.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`emojiKey must be ${AES256GCM_KEY_LEN} bytes`);
+  }
+  if (params.senderIkSigPub.length !== HYBRID_SIG_PUB_LEN) {
+    throw new Error(`senderIkSigPub must be ${HYBRID_SIG_PUB_LEN} bytes`);
+  }
+  if (params.fekNonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`fekNonce must be ${AES256GCM_NONCE_LEN} bytes`);
+  }
+  if (params.blobBytes.length <= AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+    throw new DecryptionError("Custom emoji blob truncated");
+  }
+  const normSc = params.shortcode.trim().toLowerCase();
+  const blobSha384 = nodeCrypto.createHash("sha384").update(params.blobBytes).digest();
+  const sigPayload = buildEmojiSigPayload(
+    params.emojiId,
+    normSc,
+    params.senderDeviceId,
+    params.epoch,
+    params.fekNonce,
+    params.wrappedFek,
+    blobSha384,
+  );
+  if (!sigVerify(params.senderIkSigPub, sigPayload, params.senderSig, EMOJI_SIG_DOMAIN)) {
+    throw new DecryptionError("Invalid Hybrid PQ signature on custom emoji envelope");
+  }
+  const fekAad = buildEmojiFekAad(params.emojiId, normSc, params.senderDeviceId, params.epoch);
+  const fek = aeadDecrypt(params.emojiKey, params.fekNonce, params.wrappedFek, fekAad);
+  const blobAad = buildEmojiBlobAad(params.emojiId, normSc, params.epoch);
+  const blobNonce = params.blobBytes.subarray(0, AES256GCM_NONCE_LEN);
+  const blobCt = params.blobBytes.subarray(AES256GCM_NONCE_LEN);
+  return aeadDecrypt(fek, blobNonce, blobCt, blobAad);
+}
+
 export function buildAttachmentAad(
   channelId: string | Uint8Array,
   attachmentId: string | Uint8Array,

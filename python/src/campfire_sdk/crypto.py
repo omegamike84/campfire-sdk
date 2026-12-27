@@ -1278,6 +1278,63 @@ def build_emoji_sig_payload(
     return fek_aad + b"|" + nonce + wrapped_fek + b"|" + blob_sha384
 
 
+def build_emoji_blob_aad(
+    emoji_id: str | bytes,
+    shortcode: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a custom emoji image blob (PROTOCOL.md §3.7)."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    eid = _to_utf8_no_pipe(emoji_id, "emoji_id")
+    sc = _to_utf8_no_pipe(shortcode, "shortcode")
+    if not eid or not sc:
+        raise ValueError("emoji_id and shortcode must be non-empty")
+    return EMOJI_BLOB_AAD_PREFIX + eid + b"|" + sc + b"|" + str(epoch).encode("ascii")
+
+
+def decrypt_custom_emoji(
+    *,
+    emoji_key: bytes,
+    emoji_id: str,
+    shortcode: str,
+    sender_device_id: str,
+    epoch: int,
+    fek_nonce: bytes,
+    wrapped_fek: bytes,
+    sender_sig: bytes,
+    blob_bytes: bytes,
+    sender_ik_sig_pub: bytes,
+) -> bytes:
+    """Verify Hybrid PQ signature and decrypt a custom emoji blob (fail-closed)."""
+    if len(emoji_key) != AES256GCM_KEY_LEN:
+        raise ValueError(f"emoji_key must be {AES256GCM_KEY_LEN} bytes")
+    if len(sender_ik_sig_pub) != HYBRID_SIG_PUB_LEN:
+        raise ValueError(f"sender_ik_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes")
+    if len(fek_nonce) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"fek_nonce must be {AES256GCM_NONCE_LEN} bytes")
+    if len(blob_bytes) <= AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN:
+        raise ValueError("custom emoji blob truncated")
+    norm_sc = shortcode.strip().lower()
+    blob_sha384 = hashlib.sha384(blob_bytes).digest()
+    sig_payload = build_emoji_sig_payload(
+        emoji_id, norm_sc, sender_device_id, epoch, fek_nonce, wrapped_fek, blob_sha384
+    )
+    if not sig_verify(
+        sender_ik_sig_pub,
+        sig_payload,
+        sender_sig,
+        domain_prefix=EMOJI_SIG_DOMAIN,
+    ):
+        raise ValueError("Invalid Hybrid PQ signature on custom emoji envelope")
+    fek_aad = build_emoji_fek_aad(emoji_id, norm_sc, sender_device_id, epoch)
+    fek = aead_decrypt(emoji_key, fek_nonce, wrapped_fek, fek_aad)
+    blob_aad = build_emoji_blob_aad(emoji_id, norm_sc, epoch)
+    blob_nonce = blob_bytes[:AES256GCM_NONCE_LEN]
+    blob_ct = blob_bytes[AES256GCM_NONCE_LEN:]
+    return aead_decrypt(fek, blob_nonce, blob_ct, blob_aad)
+
+
 def build_recovery_reset_message(
     challenge_id: str | bytes,
     challenge_nonce_b64: str | bytes,

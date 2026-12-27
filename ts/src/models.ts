@@ -596,6 +596,18 @@ export interface AvatarResult {
   etag: string | null;
 }
 
+export interface CustomEmoji {
+  id: string;
+  shortcode: string;
+  epoch: number;
+  wrapped_fek_b64: string;
+  nonce_b64: string;
+  sender_device_id: string;
+  sender_sig_b64: string;
+  created_by: string | null;
+  created_at: string;
+}
+
 export interface FriendEntry {
   id: string;
   peer_user_id: string | null;

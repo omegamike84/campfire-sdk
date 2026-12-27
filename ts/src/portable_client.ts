@@ -15,6 +15,7 @@ import {
   VALID_PRESENCE_STATES,
   type AvatarResult,
   type Channel,
+  type CustomEmoji,
   type DecryptedMessage,
   type DeviceKey,
   type DmCallAcceptResult,
@@ -723,6 +724,62 @@ export class CampfirePortableClient {
 
   async deleteAvatar(): Promise<UserDirectoryEntry> {
     return this.requestJson<UserDirectoryEntry>("DELETE", "/api/v1/users/me/avatar");
+  }
+
+  async listCustomEmojis(): Promise<CustomEmoji[]> {
+    return this.requestJson<CustomEmoji[]>("GET", "/api/v1/emojis");
+  }
+
+  async downloadCustomEmojiBlob(emojiId: string, maxBytes = 512 * 1024): Promise<Uint8Array> {
+    return this.requestBytes("GET", `/api/v1/emojis/${encodeURIComponent(emojiId)}/blob`, {
+      maxBytes,
+    });
+  }
+
+  async decryptCustomEmoji(params: {
+    emojiKey: Uint8Array;
+    emoji: CustomEmoji;
+    blobBytes: Uint8Array;
+    senderIkSigPub: Uint8Array;
+  }): Promise<Uint8Array> {
+    const { emojiKey, emoji, blobBytes, senderIkSigPub } = params;
+    if (emojiKey.byteLength !== 32) throw new PortableClientError("emojiKey must be 32 bytes");
+    if (blobBytes.byteLength <= AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+      throw new PortableClientError("Custom emoji blob truncated");
+    }
+    const normSc = emoji.shortcode.trim().toLowerCase();
+    const fekAad = utf8Encode(
+      `campfire-emoji-fek-aad-v1|${emoji.id}|${normSc}|${emoji.sender_device_id}|${emoji.epoch}`,
+    );
+    const blobAad = utf8Encode(`campfire-emoji-blob-aad-v1|${emoji.id}|${normSc}|${emoji.epoch}`);
+    const fekNonce = b64Decode(emoji.nonce_b64);
+    const wrappedFek = b64Decode(emoji.wrapped_fek_b64);
+    const senderSig = b64Decode(emoji.sender_sig_b64);
+    const blobSha = await this.crypto.sha384(blobBytes);
+    const pipe = new Uint8Array([0x7c]);
+    const sigPayload = new Uint8Array(
+      fekAad.byteLength + 1 + fekNonce.byteLength + wrappedFek.byteLength + 1 + blobSha.byteLength,
+    );
+    let off = 0;
+    sigPayload.set(fekAad, off); off += fekAad.byteLength;
+    sigPayload.set(pipe, off); off += 1;
+    sigPayload.set(fekNonce, off); off += fekNonce.byteLength;
+    sigPayload.set(wrappedFek, off); off += wrappedFek.byteLength;
+    sigPayload.set(pipe, off); off += 1;
+    sigPayload.set(blobSha, off);
+    const ok = await this.crypto.hybridVerify(
+      senderIkSigPub,
+      utf8Encode("campfire-emoji-sig-v1|"),
+      sigPayload,
+      senderSig,
+    );
+    if (!ok) {
+      throw new PortableClientError("Invalid Hybrid PQ signature on custom emoji envelope");
+    }
+    const fek = await this.crypto.aeadDecrypt(emojiKey, fekNonce, wrappedFek, fekAad);
+    const blobNonce = blobBytes.subarray(0, AES256GCM_NONCE_LEN);
+    const blobCt = blobBytes.subarray(AES256GCM_NONCE_LEN);
+    return this.crypto.aeadDecrypt(fek, blobNonce, blobCt, blobAad);
   }
 
   // ------------------------------------------------------------------
