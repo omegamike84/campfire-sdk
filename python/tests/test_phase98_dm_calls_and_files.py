@@ -610,3 +610,136 @@ async def test_attachments_ice_and_p2p_signal_client_flows() -> None:
         bad_event["sender_sig"] = crypto.b64_encode(bytes(raw_sig))
         with pytest.raises(crypto.DecryptionError, match="sender_sig"):
             await client.decrypt_p2p_signal_event(bad_event, cek=os.urandom(32))
+
+
+@pytest.mark.asyncio
+async def test_phase98_path_ids_are_url_encoded() -> None:
+    weird_id = "id/../with spaces?q=1#frag%25"
+    encoded_id = "id%2F..%2Fwith%20spaces%3Fq%3D1%23frag%2525"
+    seen: list[tuple[str, str]] = []
+
+    def home_handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.raw_path.decode("ascii")))
+        if request.url.raw_path.endswith(b"/call"):
+            return httpx.Response(
+                200, content=b"null", headers={"content-type": "application/json"}
+            )
+        if request.url.raw_path.endswith(b"/call/ring"):
+            return httpx.Response(200, json=_sample_call_dict())
+        if request.url.raw_path.endswith(b"/call/accept"):
+            return httpx.Response(200, json={"call": _sample_call_dict(status="active")})
+        if request.url.raw_path.endswith((b"/call/decline", b"/call/end")):
+            return httpx.Response(
+                200, json={"call": _sample_call_dict(status="active"), "ended": True}
+            )
+        if request.url.raw_path.endswith(b"/join"):
+            return httpx.Response(
+                200,
+                json={
+                    "livekit_url": "wss://lk.home.example",
+                    "token": "tok",
+                    "room_name": "room",
+                    "expires_in_seconds": 600,
+                    "reservation_expires_in_seconds": 120,
+                    "current_key_epoch": 1,
+                    "room_snapshot": {},
+                },
+            )
+        if request.method == "GET" and "/api/v1/attachments/" in request.url.raw_path.decode(
+            "ascii"
+        ):
+            return httpx.Response(200, content=b"ct")
+        return httpx.Response(200, json={"ok": True})
+
+    def remote_handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.raw_path.decode("ascii")))
+        if request.url.raw_path == b"/api/v1/federation/guest/exchange":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "REMOTE_GUEST_JWT",
+                    "expires_in_seconds": 300,
+                    "device_id": BOB_DEV,
+                    "peer_domain": "home.example",
+                    "allow_stream_broadcast": False,
+                    "accessible_channels": [],
+                    "user": {
+                        "id": BOB_ID,
+                        "username": "bob",
+                        "display_name": "Bob",
+                        "home_domain": "home.example",
+                        "handle": "bob@home.example",
+                        "role": "guest",
+                        "is_remote": True,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "livekit_url": "wss://lk.peer.example",
+                "token": "fed-tok",
+                "room_name": "room",
+                "expires_in_seconds": 600,
+                "reservation_expires_in_seconds": 120,
+                "current_key_epoch": 1,
+                "room_snapshot": {},
+            },
+        )
+
+    async with CampfireClient(
+        "https://home.example",
+        access_token="TOKEN",
+        transport=httpx.MockTransport(home_handler),
+    ) as client:
+        await client.get_dm_call(weird_id)
+        await client.ring_dm_call(weird_id)
+        await client.accept_dm_call(weird_id, CALL_ID)
+        await client.decline_dm_call(weird_id, CALL_ID)
+        await client.end_dm_call(weird_id)
+        await client.join_dm_call(weird_id)
+        await client.join_dm_call(
+            weird_id,
+            federated_join=FederatedCallJoinInfo(
+                host_domain="peer.example",
+                host_api_base_url="https://peer.example",
+                passport="cfp1.hdr.pay.sig",
+                dm_id=weird_id,
+            ),
+            host_transport=httpx.MockTransport(remote_handler),
+        )
+        await client.start_stream(weird_id)
+        await client.stop_stream(weird_id)
+        await client.upload_attachment(weird_id, b"ct")
+        await client.upload_attachment_preview(weird_id, b"pv")
+        await client.download_attachment(weird_id)
+        await client.download_attachment_preview(weird_id)
+        await client.send_p2p_signal(
+            weird_id,
+            transfer_id=TX_ID,
+            target_user_id=BOB_ID,
+            signal_type="offer",
+            epoch=1,
+            sender_device_id=ALICE_DEV,
+            nonce="AAAA",
+            ciphertext="BBBB",
+            sender_sig="CCCC",
+        )
+
+    assert seen == [
+        ("GET", f"/api/v1/dms/{encoded_id}/call"),
+        ("POST", f"/api/v1/dms/{encoded_id}/call/ring"),
+        ("POST", f"/api/v1/dms/{encoded_id}/call/accept"),
+        ("POST", f"/api/v1/dms/{encoded_id}/call/decline"),
+        ("POST", f"/api/v1/dms/{encoded_id}/call/end"),
+        ("POST", f"/api/v1/channels/{encoded_id}/join"),
+        ("POST", "/api/v1/federation/guest/exchange"),
+        ("POST", f"/api/v1/channels/{encoded_id}/join"),
+        ("POST", f"/api/v1/channels/{encoded_id}/streams/start"),
+        ("POST", f"/api/v1/channels/{encoded_id}/streams/stop"),
+        ("POST", f"/api/v1/channels/{encoded_id}/attachments"),
+        ("POST", f"/api/v1/attachments/{encoded_id}/preview"),
+        ("GET", f"/api/v1/attachments/{encoded_id}"),
+        ("GET", f"/api/v1/attachments/{encoded_id}/preview"),
+        ("POST", f"/api/v1/dms/{encoded_id}/p2p-signal"),
+    ]

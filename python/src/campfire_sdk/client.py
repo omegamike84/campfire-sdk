@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -2308,7 +2308,7 @@ class CampfireClient:
 
     async def get_dm_call(self, dm_id: str) -> DmCallState | None:
         """Fetch current ringing/active call state for a DM thread, or ``None``."""
-        data = (await self._request("GET", f"/api/v1/dms/{dm_id}/call")).json()
+        data = (await self._request("GET", f"/api/v1/dms/{quote(dm_id, safe='')}/call")).json()
         if data is None:
             return None
         return DmCallState.from_dict(data)
@@ -2325,7 +2325,7 @@ class CampfireClient:
         data = (
             await self._request(
                 "POST",
-                f"/api/v1/dms/{dm_id}/call/ring",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/ring",
                 json_body={"call_type": call_type},
             )
         ).json()
@@ -2336,7 +2336,7 @@ class CampfireClient:
         data = (
             await self._request(
                 "POST",
-                f"/api/v1/dms/{dm_id}/call/accept",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/accept",
                 json_body={"call_id": call_id},
             )
         ).json()
@@ -2358,7 +2358,7 @@ class CampfireClient:
         data = (
             await self._request(
                 "POST",
-                f"/api/v1/dms/{dm_id}/call/decline",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/decline",
                 json_body=body,
             )
         ).json()
@@ -2381,7 +2381,7 @@ class CampfireClient:
         data = (
             await self._request(
                 "POST",
-                f"/api/v1/dms/{dm_id}/call/end",
+                f"/api/v1/dms/{quote(dm_id, safe='')}/call/end",
                 json_body=body,
             )
         ).json()
@@ -2432,7 +2432,7 @@ class CampfireClient:
                 data = (
                     await host_client._request(
                         "POST",
-                        f"/api/v1/channels/{federated_join.dm_id}/join",
+                        f"/api/v1/channels/{quote(federated_join.dm_id, safe='')}/join",
                     )
                 ).json()
             finally:
@@ -2441,7 +2441,9 @@ class CampfireClient:
             is_fed = True
             host_domain: str | None = federated_join.host_domain.strip().lower()
         else:
-            data = (await self._request("POST", f"/api/v1/channels/{dm_id}/join")).json()
+            data = (
+                await self._request("POST", f"/api/v1/channels/{quote(dm_id, safe='')}/join")
+            ).json()
             target_dm_id = dm_id
             is_fed = False
             host_domain = None
@@ -2490,14 +2492,16 @@ class CampfireClient:
             body["surface_id"] = surface_id
         resp = await self._request(
             "POST",
-            f"/api/v1/channels/{channel_id}/streams/start",
+            f"/api/v1/channels/{quote(channel_id, safe='')}/streams/start",
             json_body=body,
         )
         return dict(resp.json())
 
     async def stop_stream(self, channel_id: str) -> dict[str, Any]:
         """Stop an active stream on a campfire or DM call (plural ``/streams/stop``)."""
-        resp = await self._request("POST", f"/api/v1/channels/{channel_id}/streams/stop")
+        resp = await self._request(
+            "POST", f"/api/v1/channels/{quote(channel_id, safe='')}/streams/stop"
+        )
         return dict(resp.json())
 
     async def upload_attachment(
@@ -2513,7 +2517,7 @@ class CampfireClient:
             headers["X-Attachment-Id"] = attachment_id.strip()
         resp = await self._request(
             "POST",
-            f"/api/v1/channels/{channel_id}/attachments",
+            f"/api/v1/channels/{quote(channel_id, safe='')}/attachments",
             content=encrypted_blob,
             extra_headers=headers,
             retry_on_429=True,
@@ -2528,7 +2532,7 @@ class CampfireClient:
         """Upload raw encrypted octet-stream attachment preview ciphertext."""
         resp = await self._request(
             "POST",
-            f"/api/v1/attachments/{attachment_id}/preview",
+            f"/api/v1/attachments/{quote(attachment_id, safe='')}/preview",
             content=encrypted_preview,
             extra_headers={"Content-Type": "application/octet-stream"},
             retry_on_429=True,
@@ -2544,7 +2548,7 @@ class CampfireClient:
         """Download opaque encrypted attachment bytes (local or federated DM proxy)."""
         resp = await self._request(
             "GET",
-            f"/api/v1/attachments/{attachment_id}",
+            f"/api/v1/attachments/{quote(attachment_id, safe='')}",
             max_response_bytes=max_bytes,
         )
         return resp.content
@@ -2558,7 +2562,7 @@ class CampfireClient:
         """Download opaque encrypted attachment preview bytes (local or federated DM proxy)."""
         resp = await self._request(
             "GET",
-            f"/api/v1/attachments/{attachment_id}/preview",
+            f"/api/v1/attachments/{quote(attachment_id, safe='')}/preview",
             max_response_bytes=max_bytes,
         )
         return resp.content
@@ -2604,7 +2608,7 @@ class CampfireClient:
             body["target_device_id"] = target_device_id
         resp = await self._request(
             "POST",
-            f"/api/v1/dms/{dm_id}/p2p-signal",
+            f"/api/v1/dms/{quote(dm_id, safe='')}/p2p-signal",
             json_body=body,
         )
         return dict(resp.json())
