@@ -36,11 +36,13 @@ import {
   parsePushSubscription,
   parseTablePrivateSlice,
   parseTableSession,
+  parseTableSliceEnvelopeItem,
   parseTableStateEnvelope,
+  parseUploadTableSlicesResponse,
   resolveArchivedOrigin,
   resolveBridgedAuthor,
   validateBridgedAuthor,
-  TABLE_SEAT_ACTION_RE,
+  MAX_TABLE_SLICES_PER_BATCH,
   VALID_ACTIVITY_VISIBILITIES,
   VALID_BARD_SOURCE_KINDS,
   VALID_BARD_TRANSPORT_ACTIONS,
@@ -49,6 +51,8 @@ import {
   VALID_POSTURES,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
+  VALID_TABLE_ENVELOPE_KINDS,
+  VALID_TABLE_SEAT_ACTIONS,
   VALID_TRACE_KINDS,
   type ActivityStatus,
   type ActivityVisibility,
@@ -110,14 +114,18 @@ import {
   type ReadState,
   type ServerCard,
   type ServerInfo,
+  type TableEnvelopeKind,
   type TablePrivateSlice,
+  type TableSeatAction,
   type TableSession,
+  type TableSliceEnvelopeItem,
   type TableStateEnvelope,
   type ToyEvent,
   type TraceKind,
   type UndecryptableMessageEntry,
   type UndecryptableMessageReason,
   type UpdateChannelOptions,
+  type UploadTableSlicesResponse,
   type UserDirectoryEntry,
   type UserDirectoryPage,
   type VerifiedServerCard,
@@ -4408,14 +4416,16 @@ export class CampfireClient {
   async listTables(channelId: string): Promise<TableSession[]> {
     const normCid = channelId.trim().toLowerCase();
     if (!normCid) throw new Error("channelId must be non-empty");
-    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+    const raw = await this.request<Record<string, any>>(
       "GET",
       `/api/v1/channels/${encodeURIComponent(normCid)}/tables`,
     );
-    const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.tables) ? raw.tables : [];
-    return rows
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.tables)) {
+      throw new CampfireClientError("Invalid GET /tables response: expected { tables: [...] }");
+    }
+    return raw.tables
       .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
-      .map((r) => parseTableSession(r, normCid));
+      .map((r) => parseTableSession(r));
   }
 
   async openTable(
@@ -4453,18 +4463,17 @@ export class CampfireClient {
         },
       },
     );
-    const data = raw ?? {};
-    const sessionRaw =
-      data.session && typeof data.session === "object"
-        ? (data.session as Record<string, any>)
-        : data;
-    return parseTableSession(sessionRaw, normCid);
+    const tableRaw = raw?.table;
+    if (!tableRaw || typeof tableRaw !== "object" || Array.isArray(tableRaw)) {
+      throw new CampfireClientError("Invalid POST /open response: expected { table: {...} }");
+    }
+    return parseTableSession(tableRaw as Record<string, any>);
   }
 
   async seatTable(
     channelId: string,
     tableId: string,
-    action: string,
+    action: TableSeatAction,
     seatIndex?: number | null,
   ): Promise<TableSession> {
     const normCid = channelId.trim().toLowerCase();
@@ -4474,8 +4483,10 @@ export class CampfireClient {
       throw new Error("tableId must be non-empty and contain no '|'");
     }
     const cleanAction = action.trim();
-    if (!TABLE_SEAT_ACTION_RE.test(cleanAction)) {
-      throw new Error(`Invalid table seat action '${action}'`);
+    if (!VALID_TABLE_SEAT_ACTIONS.has(cleanAction)) {
+      throw new Error(
+        `Invalid table seat action '${action}'; expected one of ${[...VALID_TABLE_SEAT_ACTIONS].sort().join(", ")}`,
+      );
     }
     const body: Record<string, unknown> = { action: cleanAction };
     if (seatIndex !== undefined && seatIndex !== null) {
@@ -4489,15 +4500,14 @@ export class CampfireClient {
       `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/seat`,
       { body },
     );
-    const data = raw ?? {};
-    const sessionRaw =
-      data.session && typeof data.session === "object"
-        ? (data.session as Record<string, any>)
-        : data;
-    return parseTableSession(sessionRaw, normCid);
+    const tableRaw = raw?.table;
+    if (!tableRaw || typeof tableRaw !== "object" || Array.isArray(tableRaw)) {
+      throw new CampfireClientError("Invalid POST /seat response: expected { table: {...} }");
+    }
+    return parseTableSession(tableRaw as Record<string, any>);
   }
 
-  async closeTable(channelId: string, tableId: string): Promise<Record<string, any>> {
+  async closeTable(channelId: string, tableId: string): Promise<TableSession> {
     const normCid = channelId.trim().toLowerCase();
     if (!normCid) throw new Error("channelId must be non-empty");
     const cleanTid = tableId.trim();
@@ -4508,16 +4518,20 @@ export class CampfireClient {
       "POST",
       `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/close`,
     );
-    return raw ?? { channel_id: normCid, table_id: cleanTid, status: "closed" };
+    const tableRaw = raw?.table;
+    if (!tableRaw || typeof tableRaw !== "object" || Array.isArray(tableRaw)) {
+      throw new CampfireClientError("Invalid POST /close response: expected { table: {...} }");
+    }
+    return parseTableSession(tableRaw as Record<string, any>);
   }
 
   async postTableEnvelope(
     channelId: string,
     tableId: string,
     params: {
-      cartridgeId: string;
       tableEpoch: number;
       seq: number;
+      envelopeKind: TableEnvelopeKind;
       senderDeviceId: string;
       nonceB64: string;
       ciphertextB64: string;
@@ -4536,27 +4550,30 @@ export class CampfireClient {
     if (!Number.isInteger(params.seq) || params.seq < 0) {
       throw new RangeError(`seq must be an integer >= 0, got ${String(params.seq)}`);
     }
+    if (!VALID_TABLE_ENVELOPE_KINDS.has(params.envelopeKind)) {
+      throw new Error(
+        `Invalid envelopeKind '${String(params.envelopeKind)}'; expected one of ${[...VALID_TABLE_ENVELOPE_KINDS].sort().join(", ")}`,
+      );
+    }
     const raw = await this.request<Record<string, any>>(
       "POST",
       `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/envelope`,
       {
         body: {
-          cartridge_id: params.cartridgeId.trim(),
           table_epoch: params.tableEpoch,
           seq: params.seq,
-          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
+          envelope_kind: params.envelopeKind,
           nonce_b64: params.nonceB64,
           ciphertext_b64: params.ciphertextB64,
+          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
           sender_sig_b64: params.senderSigB64,
         },
       },
     );
-    const data = raw ?? {};
-    const envRaw =
-      data.envelope && typeof data.envelope === "object"
-        ? (data.envelope as Record<string, any>)
-        : data;
-    return parseTableStateEnvelope(envRaw, normCid);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new CampfireClientError("Invalid POST /envelope response: expected JSON object");
+    }
+    return parseTableStateEnvelope(raw, normCid);
   }
 
   async postTableSlices(
@@ -4564,10 +4581,11 @@ export class CampfireClient {
     tableId: string,
     params: {
       tableEpoch: number;
+      seatIndex: number;
       senderDeviceId: string;
-      slices: TablePrivateSlice[];
+      envelopes: TableSliceEnvelopeItem[];
     },
-  ): Promise<Record<string, any>> {
+  ): Promise<UploadTableSlicesResponse> {
     const normCid = channelId.trim().toLowerCase();
     if (!normCid) throw new Error("channelId must be non-empty");
     const cleanTid = tableId.trim();
@@ -4577,25 +4595,49 @@ export class CampfireClient {
     if (!Number.isInteger(params.tableEpoch) || params.tableEpoch < 1) {
       throw new RangeError(`tableEpoch must be an integer >= 1, got ${String(params.tableEpoch)}`);
     }
+    if (!Number.isInteger(params.seatIndex) || params.seatIndex < 0 || params.seatIndex > 7) {
+      throw new RangeError(
+        `seatIndex must be an integer in [0, 7], got ${String(params.seatIndex)}`,
+      );
+    }
+    if (params.envelopes.length < 1 || params.envelopes.length > MAX_TABLE_SLICES_PER_BATCH) {
+      throw new RangeError(
+        `envelopes must contain 1..${MAX_TABLE_SLICES_PER_BATCH} items, got ${params.envelopes.length}`,
+      );
+    }
+    const encodedEnvelopes = params.envelopes.map((item) => {
+      const parsed = parseTableSliceEnvelopeItem(item as Record<string, any>);
+      return {
+        recipient_user_id: parsed.recipient_user_id.trim().toLowerCase(),
+        recipient_device_id: parsed.recipient_device_id.trim().toLowerCase(),
+        kem_ciphertext_b64: parsed.kem_ciphertext_b64,
+        wrapped_slice_b64: parsed.wrapped_slice_b64,
+        sender_sig_b64: parsed.sender_sig_b64,
+      };
+    });
     const raw = await this.request<Record<string, any>>(
       "POST",
       `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/slices`,
       {
         body: {
           table_epoch: params.tableEpoch,
+          seat_index: params.seatIndex,
           sender_device_id: params.senderDeviceId.trim().toLowerCase(),
-          slices: params.slices,
+          envelopes: encodedEnvelopes,
         },
       },
     );
-    return raw ?? { accepted: params.slices.length };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new CampfireClientError("Invalid POST /slices response: expected JSON object");
+    }
+    return parseUploadTableSlicesResponse(raw);
   }
 
   async getTableSlices(
     channelId: string,
     tableId: string,
-    epoch: number,
-    deviceId: string,
+    epoch?: number | null,
+    deviceId?: string | null,
   ): Promise<TablePrivateSlice[]> {
     const normCid = channelId.trim().toLowerCase();
     if (!normCid) throw new Error("channelId must be non-empty");
@@ -4603,18 +4645,27 @@ export class CampfireClient {
     if (!cleanTid || cleanTid.includes("|")) {
       throw new Error("tableId must be non-empty and contain no '|'");
     }
-    if (!Number.isInteger(epoch) || epoch < 1) {
-      throw new RangeError(`epoch must be an integer >= 1, got ${String(epoch)}`);
+    const params = new URLSearchParams();
+    if (epoch !== undefined && epoch !== null) {
+      if (!Number.isInteger(epoch) || epoch < 1) {
+        throw new RangeError(`epoch must be an integer >= 1, got ${String(epoch)}`);
+      }
+      params.set("epoch", String(epoch));
     }
-    const normDid = deviceId.trim().toLowerCase();
-    if (!normDid) throw new Error("deviceId must be non-empty");
-    const q = new URLSearchParams({ epoch: String(epoch), device_id: normDid });
-    const raw = await this.request<Record<string, any> | Record<string, any>[]>(
+    if (deviceId !== undefined && deviceId !== null) {
+      const normDid = deviceId.trim().toLowerCase();
+      if (!normDid) throw new Error("deviceId must be non-empty");
+      params.set("device_id", normDid);
+    }
+    const qs = params.toString();
+    const raw = await this.request<Record<string, any>[]>(
       "GET",
-      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/slices?${q.toString()}`,
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/slices${qs ? `?${qs}` : ""}`,
     );
-    const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.slices) ? raw.slices : [];
-    return rows
+    if (!Array.isArray(raw)) {
+      throw new CampfireClientError("Invalid GET /slices response: expected JSON array");
+    }
+    return raw
       .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
       .map((r) => parseTablePrivateSlice(r, normCid));
   }

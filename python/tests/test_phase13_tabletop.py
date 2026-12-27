@@ -28,9 +28,10 @@ from campfire_sdk import (
     CampfireClient,
     CfcartError,
     TablePrivateSlice,
-    TableSeat,
     TableSession,
+    TableSliceEnvelopeItem,
     TableStateEnvelope,
+    UploadTableSlicesResponse,
     build_cartridge_pack_sig_payload,
     build_table_slice_aad,
     build_table_state_aad,
@@ -204,28 +205,59 @@ def _sample_manifest(wasm_bytes: bytes, **overrides: Any) -> dict[str, Any]:
     return manifest
 
 
-def _sample_session_dict() -> dict[str, Any]:
-    return {
-        "channel_id": CH_ID,
+def _sample_session_dict(**overrides: Any) -> dict[str, Any]:
+    d: dict[str, Any] = {
         "table_id": TABLE_ID,
+        "table_epoch": 2,
         "cartridge_id": CART_ID,
         "cartridge_sha384": "ab" * 48,
-        "table_epoch": 2,
-        "seq": 5,
         "max_seats": 4,
-        "status": "open",
         "host_user_id": USER_A,
-        "seats": [
-            {
-                "seat_index": 0,
-                "user_id": USER_A,
-                "device_id": DEV_A,
-                "joined_at": "2026-12-27T23:00:00Z",
-            }
-        ],
-        "created_at": "2026-12-27T22:59:00Z",
-        "updated_at": "2026-12-27T23:00:00Z",
+        "seats": {"0": USER_A},
+        "seq": 5,
+        "open": True,
     }
+    d.update(overrides)
+    return d
+
+
+def _sample_envelope_dict(**overrides: Any) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "channel_id": CH_ID,
+        "table_id": TABLE_ID,
+        "table_epoch": 2,
+        "seq": 6,
+        "envelope_kind": "state",
+        "sender_user_id": USER_A,
+        "sender_device_id": DEV_A,
+        "sender_ik_sig_pub_b64": "PPPP",
+        "nonce_b64": "AAAA",
+        "ciphertext_b64": "BBBB",
+        "sender_sig_b64": "CCCC",
+        "created_at": "2026-12-27T23:01:00Z",
+    }
+    d.update(overrides)
+    return d
+
+
+def _sample_slice_dict(**overrides: Any) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "channel_id": CH_ID,
+        "table_id": TABLE_ID,
+        "table_epoch": 2,
+        "seat_index": 0,
+        "sender_user_id": USER_A,
+        "sender_device_id": DEV_A,
+        "sender_ik_sig_pub_b64": "PPPP",
+        "recipient_user_id": USER_A,
+        "recipient_device_id": DEV_B,
+        "kem_ciphertext_b64": "KKKK",
+        "wrapped_slice_b64": "WWWW",
+        "sender_sig_b64": "SSSS",
+        "created_at": "2026-12-27T23:01:00Z",
+    }
+    d.update(overrides)
+    return d
 
 
 def test_exports_and_domain_constants() -> None:
@@ -241,9 +273,10 @@ def test_exports_and_domain_constants() -> None:
         == TABLETOP_WS_EVENTS
     )
     for name in (
-        "TableSeat",
         "TableSession",
         "TableStateEnvelope",
+        "TableSliceEnvelopeItem",
+        "UploadTableSlicesResponse",
         "TablePrivateSlice",
         "parse_tabletop_ws_event",
         "build_cartridge_pack_sig_payload",
@@ -365,53 +398,47 @@ def test_models_and_ws_event_parsing() -> None:
     session = TableSession.from_dict(session_dict)
     assert session.to_dict() == session_dict
     assert session.table_id == TABLE_ID
-    assert isinstance(session.seats[0], TableSeat)
+    assert session.seats == {"0": USER_A}
 
-    env_dict = {
-        "channel_id": CH_ID,
-        "table_id": TABLE_ID,
-        "cartridge_id": CART_ID,
-        "table_epoch": 2,
-        "seq": 6,
-        "sender_device_id": DEV_A,
-        "nonce_b64": "AAAA",
-        "ciphertext_b64": "BBBB",
-        "sender_sig_b64": "CCCC",
-        "envelope_id": "env-1",
-        "sender_user_id": USER_A,
-        "created_at": "2026-12-27T23:01:00Z",
-    }
+    # Newly opened session has seq == -1; closed session has empty cartridge & seq == -1.
+    fresh_dict = _sample_session_dict(seq=-1)
+    assert TableSession.from_dict(fresh_dict).seq == -1
+    closed_dict = _sample_session_dict(
+        cartridge_id="",
+        cartridge_sha384="",
+        host_user_id=None,
+        seats={},
+        seq=-1,
+        open=False,
+    )
+    assert TableSession.from_dict(closed_dict).to_dict() == closed_dict
+
+    env_dict = _sample_envelope_dict()
     env = TableStateEnvelope.from_dict(env_dict)
     assert env.to_dict() == env_dict
+    assert env.envelope_kind == "state"
 
-    slice_dict = {
-        "channel_id": CH_ID,
-        "table_id": TABLE_ID,
-        "table_epoch": 2,
-        "seat_index": 0,
-        "sender_device_id": DEV_A,
-        "recipient_device_id": DEV_B,
-        "kem_ct_b64": "KKKK",
-        "nonce_b64": "NNNN",
-        "ciphertext_b64": "CCCC",
-        "sender_sig_b64": "SSSS",
-        "slice_id": "sl-1",
-        "created_at": "2026-12-27T23:01:00Z",
-    }
+    slice_dict = _sample_slice_dict()
     sl = TablePrivateSlice.from_dict(slice_dict)
     assert sl.to_dict() == slice_dict
+    assert sl.kem_ciphertext_b64 == "KKKK"
+    assert sl.wrapped_slice_b64 == "WWWW"
 
-    ev1 = parse_tabletop_ws_event({"type": "table_session_updated", "payload": session_dict})
-    assert ev1 is not None and ev1["type"] == "table_session_updated"
-    assert ev1["session"].table_id == TABLE_ID
-
-    ev2 = parse_tabletop_ws_event(
-        {"type": "table_state_updated", "payload": {"envelope": env_dict}}
+    ev1 = parse_tabletop_ws_event(
+        {
+            "type": "table_session_updated",
+            "payload": {"channel_id": CH_ID, "table": session_dict, "actor_user_id": USER_A},
+        }
     )
+    assert ev1 is not None and ev1["type"] == "table_session_updated"
+    assert ev1["table"].table_id == TABLE_ID
+    assert ev1["actor_user_id"] == USER_A
+
+    ev2 = parse_tabletop_ws_event({"type": "table_state_updated", "payload": env_dict})
     assert ev2 is not None and ev2["type"] == "table_state_updated"
     assert ev2["envelope"].seq == 6
 
-    ev3 = parse_tabletop_ws_event({"type": "table_private_slice", "payload": {"slice": slice_dict}})
+    ev3 = parse_tabletop_ws_event({"type": "table_private_slice", "payload": slice_dict})
     assert ev3 is not None and ev3["type"] == "table_private_slice"
     assert ev3["slice"].seat_index == 0
 
@@ -420,62 +447,54 @@ def test_models_and_ws_event_parsing() -> None:
 
 def test_rest_tabletop_endpoints() -> None:
     recorded: list[tuple[str, str, str, dict[str, Any] | None]] = []
+    closed_dict = _sample_session_dict(
+        cartridge_id="",
+        cartridge_sha384="",
+        host_user_id=None,
+        seats={},
+        seq=-1,
+        open=False,
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8")) if request.content else None
         recorded.append((request.method, request.url.path, request.url.query.decode("ascii"), body))
         path = request.url.path
         if request.method == "GET" and path == f"/api/v1/channels/{CH_ID}/tables":
-            return httpx.Response(200, json={"tables": [_sample_session_dict()]})
+            return httpx.Response(
+                200, json={"channel_id": CH_ID, "tables": [_sample_session_dict(seq=-1)]}
+            )
         if request.method == "POST" and path == f"/api/v1/channels/{CH_ID}/tables/{TABLE_ID}/open":
-            return httpx.Response(200, json={"session": _sample_session_dict()})
+            return httpx.Response(
+                200, json={"channel_id": CH_ID, "table": _sample_session_dict(seq=-1)}
+            )
         if request.method == "POST" and path == f"/api/v1/channels/{CH_ID}/tables/{TABLE_ID}/seat":
-            return httpx.Response(200, json=_sample_session_dict())
+            return httpx.Response(
+                200, json={"channel_id": CH_ID, "table": _sample_session_dict()}
+            )
         if request.method == "POST" and path == f"/api/v1/channels/{CH_ID}/tables/{TABLE_ID}/close":
-            return httpx.Response(200, json={"table_id": TABLE_ID, "status": "closed"})
+            return httpx.Response(200, json={"channel_id": CH_ID, "table": closed_dict})
         if (
             request.method == "POST"
             and path == f"/api/v1/channels/{CH_ID}/tables/{TABLE_ID}/envelope"
         ):
-            return httpx.Response(
-                200,
-                json={
-                    "channel_id": CH_ID,
-                    "table_id": TABLE_ID,
-                    "cartridge_id": CART_ID,
-                    "table_epoch": 2,
-                    "seq": 6,
-                    "sender_device_id": DEV_A,
-                    "nonce_b64": "AAAA",
-                    "ciphertext_b64": "BBBB",
-                    "sender_sig_b64": "CCCC",
-                },
-            )
+            return httpx.Response(200, json=_sample_envelope_dict(envelope_kind="rng_commit"))
         if (
             request.method == "POST"
             and path == f"/api/v1/channels/{CH_ID}/tables/{TABLE_ID}/slices"
         ):
-            return httpx.Response(200, json={"accepted": 1})
-        if request.method == "GET" and path == f"/api/v1/channels/{CH_ID}/tables/{TABLE_ID}/slices":
             return httpx.Response(
-                200,
+                201,
                 json={
-                    "slices": [
-                        {
-                            "channel_id": CH_ID,
-                            "table_id": TABLE_ID,
-                            "table_epoch": 2,
-                            "seat_index": 0,
-                            "sender_device_id": DEV_A,
-                            "recipient_device_id": DEV_B,
-                            "kem_ct_b64": "KKKK",
-                            "nonce_b64": "NNNN",
-                            "ciphertext_b64": "CCCC",
-                            "sender_sig_b64": "SSSS",
-                        }
-                    ]
+                    "channel_id": CH_ID,
+                    "table_id": TABLE_ID,
+                    "table_epoch": 2,
+                    "seat_index": 0,
+                    "stored_count": 1,
                 },
             )
+        if request.method == "GET" and path == f"/api/v1/channels/{CH_ID}/tables/{TABLE_ID}/slices":
+            return httpx.Response(200, json=[_sample_slice_dict()])
         return httpx.Response(404, json={"detail": f"unexpected {request.method} {path}"})
 
     async def run() -> None:
@@ -486,57 +505,80 @@ def test_rest_tabletop_endpoints() -> None:
         ) as client:
             tables = await client.list_tables(CH_ID.upper())
             assert len(tables) == 1 and tables[0].table_id == TABLE_ID
+            assert tables[0].seq == -1
 
             opened = await client.open_table(CH_ID, TABLE_ID, CART_ID, "AB" * 48, max_seats=4)
-            assert opened.table_id == TABLE_ID
+            assert opened.table_id == TABLE_ID and opened.open is True and opened.seq == -1
 
-            seated = await client.seat_table(CH_ID, TABLE_ID, "sit", seat_index=0)
-            assert seated.table_epoch == 2
+            seated = await client.seat_table(CH_ID, TABLE_ID, "join", seat_index=0)
+            assert seated.table_epoch == 2 and seated.seats == {"0": USER_A}
 
             closed = await client.close_table(CH_ID, TABLE_ID)
-            assert closed["status"] == "closed"
+            assert closed.open is False and closed.seq == -1 and closed.seats == {}
 
             env = await client.post_table_envelope(
                 CH_ID,
                 TABLE_ID,
-                cartridge_id=CART_ID,
                 table_epoch=2,
                 seq=6,
+                envelope_kind="rng_commit",
                 sender_device_id=DEV_A,
                 nonce_b64="AAAA",
                 ciphertext_b64="BBBB",
                 sender_sig_b64="CCCC",
             )
-            assert env.seq == 6
+            assert env.seq == 6 and env.envelope_kind == "rng_commit"
 
             sl_resp = await client.post_table_slices(
                 CH_ID,
                 TABLE_ID,
                 table_epoch=2,
+                seat_index=0,
                 sender_device_id=DEV_A,
-                slices=[
-                    TablePrivateSlice(
-                        channel_id=CH_ID,
-                        table_id=TABLE_ID,
-                        table_epoch=2,
-                        seat_index=0,
-                        sender_device_id=DEV_A,
+                envelopes=[
+                    TableSliceEnvelopeItem(
+                        recipient_user_id=USER_A,
                         recipient_device_id=DEV_B,
-                        kem_ct_b64="KKKK",
-                        nonce_b64="NNNN",
-                        ciphertext_b64="CCCC",
+                        kem_ciphertext_b64="KKKK",
+                        wrapped_slice_b64="WWWW",
                         sender_sig_b64="SSSS",
                     )
                 ],
             )
-            assert sl_resp["accepted"] == 1
+            assert isinstance(sl_resp, UploadTableSlicesResponse)
+            assert sl_resp.stored_count == 1 and sl_resp.seat_index == 0
 
             got_slices = await client.get_table_slices(CH_ID, TABLE_ID, 2, DEV_B.upper())
             assert len(got_slices) == 1 and got_slices[0].recipient_device_id == DEV_B
+            assert got_slices[0].wrapped_slice_b64 == "WWWW"
 
     asyncio.run(run())
     assert len(recorded) == 7
     assert recorded[1][1].endswith(f"/tables/{TABLE_ID}/open")
+    assert recorded[2][3] == {"action": "join", "seat_index": 0}
+    assert recorded[4][3] == {
+        "table_epoch": 2,
+        "seq": 6,
+        "envelope_kind": "rng_commit",
+        "nonce_b64": "AAAA",
+        "ciphertext_b64": "BBBB",
+        "sender_device_id": DEV_A,
+        "sender_sig_b64": "CCCC",
+    }
+    assert recorded[5][3] == {
+        "table_epoch": 2,
+        "seat_index": 0,
+        "sender_device_id": DEV_A,
+        "envelopes": [
+            {
+                "recipient_user_id": USER_A,
+                "recipient_device_id": DEV_B,
+                "kem_ciphertext_b64": "KKKK",
+                "wrapped_slice_b64": "WWWW",
+                "sender_sig_b64": "SSSS",
+            }
+        ],
+    }
     assert recorded[6][2] == f"epoch=2&device_id={DEV_B}"
 
 
@@ -652,6 +694,52 @@ def test_cfcart_security_rejections(tmp_path: Path) -> None:
     missing_exp_wasm = _build_wasm_module(exports=[("memory", 0x02, 0)])
     with pytest.raises(CfcartError, match="missing required exports"):
         validate_wasm_module(missing_exp_wasm)
+
+    # Start section (SEC_START = 8) must be rejected
+    start_sec = _wasm_section(8, _uleb(2))
+    valid_base = _build_wasm_module()
+    # Inject SEC_START right before Code section (sec 10)
+    pos = 8
+    inject_at = len(valid_base)
+    while pos < len(valid_base):
+        sid = valid_base[pos]
+        pos += 1
+        slen = 0
+        shift = 0
+        while True:
+            b = valid_base[pos]
+            pos += 1
+            slen |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                break
+            shift += 7
+        if sid == 10:
+            inject_at = pos - 2  # section id + 1-byte len
+            break
+        pos += slen
+    with_start = valid_base[:inject_at] + start_sec + valid_base[inject_at:]
+    with pytest.raises(CfcartError, match="start section \\(8\\) is forbidden"):
+        validate_wasm_module(with_start)
+
+    # Mismatched ABI signature for campfire import (clear expects (i32)->(), give ()->())
+    bad_import_sig = _build_wasm_module(imports=[("campfire", "clear", 4)])
+    with pytest.raises(CfcartError, match="Mismatched ABI signature for import campfire.clear"):
+        validate_wasm_module(bad_import_sig)
+
+    # Mismatched ABI signature for required export (cf_render expects ()->(), give (i32)->())
+    bad_export_sig = _build_wasm_module(
+        exports=[
+            ("memory", 0x02, 0),
+            ("cf_io_buf", 0x00, 2),
+            ("cf_io_cap", 0x00, 3),
+            ("cf_init", 0x00, 4),
+            ("cf_on_input", 0x00, 5),
+            ("cf_on_state_sync", 0x00, 6),
+            ("cf_render", 0x00, 2),  # type 2 is () -> i32 instead of () -> ()
+        ]
+    )
+    with pytest.raises(CfcartError, match="mismatched ABI signature"):
+        validate_wasm_module(bad_export_sig)
 
     # Tampered archive: extra file
     valid_wasm = _build_wasm_module()

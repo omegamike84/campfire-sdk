@@ -24,7 +24,7 @@ import websockets
 
 from campfire_sdk import crypto
 from campfire_sdk.models import (
-    TABLE_SEAT_ACTION_RE,
+    MAX_TABLE_SLICES_PER_BATCH,
     VALID_ACTIVITY_VISIBILITIES,
     VALID_BARD_SOURCE_KINDS,
     VALID_BARD_TRANSPORT_ACTIONS,
@@ -33,6 +33,8 @@ from campfire_sdk.models import (
     VALID_POSTURES,
     VALID_PRESENCE_STATES,
     VALID_PUSH_TRANSPORTS,
+    VALID_TABLE_ENVELOPE_KINDS,
+    VALID_TABLE_SEAT_ACTIONS,
     VALID_TRACE_KINDS,
     ActivityStatus,
     ActivityVisibility,
@@ -90,12 +92,16 @@ from campfire_sdk.models import (
     ReadState,
     ServerCard,
     ServerInfo,
+    TableEnvelopeKind,
     TablePrivateSlice,
+    TableSeatAction,
     TableSession,
+    TableSliceEnvelopeItem,
     TableStateEnvelope,
     ToyEvent,
     TraceKind,
     UndecryptableMessageEntry,
+    UploadTableSlicesResponse,
     UserDirectoryEntry,
     UserDirectoryPage,
     UserPublic,
@@ -4346,7 +4352,7 @@ class CampfireClient:
     # ------------------------------------------------------------------
 
     async def list_tables(self, channel_id: str) -> list[TableSession]:
-        """List tabletop cartridge sessions for a channel."""
+        """List open ephemeral tabletop cartridge sessions for a channel."""
         norm_cid = channel_id.strip().lower()
         if not norm_cid:
             raise ValueError("channel_id must be non-empty")
@@ -4354,11 +4360,12 @@ class CampfireClient:
             "GET",
             f"/api/v1/channels/{quote(norm_cid, safe='')}/tables",
         )
-        data = resp.json() if resp.content else []
-        rows = data.get("tables", []) if isinstance(data, Mapping) else data
+        data = resp.json() if resp.content else {}
+        if not isinstance(data, Mapping) or not isinstance(data.get("tables"), list):
+            raise CampfireClientError("Invalid GET /tables response: expected {'tables': [...]}")
         return [
-            TableSession.from_dict(row, channel_id=norm_cid)
-            for row in rows
+            TableSession.from_dict(row)
+            for row in data["tables"]
             if isinstance(row, Mapping)
         ]
 
@@ -4388,27 +4395,29 @@ class CampfireClient:
             },
         )
         data = resp.json() if resp.content else {}
-        raw_session = data.get("session") if isinstance(data, Mapping) else None
-        return TableSession.from_dict(
-            raw_session if isinstance(raw_session, Mapping) else data,
-            channel_id=norm_cid,
-        )
+        raw_table = data.get("table") if isinstance(data, Mapping) else None
+        if not isinstance(raw_table, Mapping):
+            raise CampfireClientError("Invalid POST /open response: expected {'table': {...}}")
+        return TableSession.from_dict(raw_table)
 
     async def seat_table(
         self,
         channel_id: str,
         table_id: str,
-        action: str,
+        action: TableSeatAction,
         seat_index: int | None = None,
     ) -> TableSession:
-        """Take or leave a seat at a tabletop session."""
+        """Join or leave a seat at a tabletop session."""
         norm_cid = channel_id.strip().lower()
         if not norm_cid:
             raise ValueError("channel_id must be non-empty")
         clean_tid = _validate_table_id(table_id, "table_id")
         clean_action = action.strip() if isinstance(action, str) else ""
-        if not TABLE_SEAT_ACTION_RE.fullmatch(clean_action):
-            raise ValueError(f"Invalid table seat action {action!r}")
+        if clean_action not in VALID_TABLE_SEAT_ACTIONS:
+            raise ValueError(
+                f"Invalid table seat action {action!r}; expected one of "
+                f"{sorted(VALID_TABLE_SEAT_ACTIONS)}"
+            )
         body: dict[str, Any] = {"action": clean_action}
         if seat_index is not None:
             body["seat_index"] = _validate_table_seat_index(seat_index)
@@ -4418,14 +4427,13 @@ class CampfireClient:
             json_body=body,
         )
         data = resp.json() if resp.content else {}
-        raw_session = data.get("session") if isinstance(data, Mapping) else None
-        return TableSession.from_dict(
-            raw_session if isinstance(raw_session, Mapping) else data,
-            channel_id=norm_cid,
-        )
+        raw_table = data.get("table") if isinstance(data, Mapping) else None
+        if not isinstance(raw_table, Mapping):
+            raise CampfireClientError("Invalid POST /seat response: expected {'table': {...}}")
+        return TableSession.from_dict(raw_table)
 
-    async def close_table(self, channel_id: str, table_id: str) -> dict[str, Any]:
-        """Close an active tabletop cartridge session."""
+    async def close_table(self, channel_id: str, table_id: str) -> TableSession:
+        """Close an active tabletop cartridge session and purge its RAM state."""
         norm_cid = channel_id.strip().lower()
         if not norm_cid:
             raise ValueError("channel_id must be non-empty")
@@ -4434,35 +4442,39 @@ class CampfireClient:
             "POST",
             f"/api/v1/channels/{quote(norm_cid, safe='')}/tables/{quote(clean_tid, safe='')}/close",
         )
-        return (
-            dict(resp.json())
-            if resp.content
-            else {"channel_id": norm_cid, "table_id": clean_tid, "status": "closed"}
-        )
+        data = resp.json() if resp.content else {}
+        raw_table = data.get("table") if isinstance(data, Mapping) else None
+        if not isinstance(raw_table, Mapping):
+            raise CampfireClientError("Invalid POST /close response: expected {'table': {...}}")
+        return TableSession.from_dict(raw_table)
 
     async def post_table_envelope(
         self,
         channel_id: str,
         table_id: str,
         *,
-        cartridge_id: str,
         table_epoch: int,
         seq: int,
+        envelope_kind: TableEnvelopeKind,
         sender_device_id: str,
         nonce_b64: str,
         ciphertext_b64: str,
         sender_sig_b64: str,
     ) -> TableStateEnvelope:
-        """Upload a PQ-signed, AES-256-GCM encrypted tabletop state delta envelope."""
+        """Upload a PQ-signed, AES-256-GCM encrypted tabletop state or RNG envelope."""
         norm_cid = channel_id.strip().lower()
         if not norm_cid:
             raise ValueError("channel_id must be non-empty")
         clean_tid = _validate_table_id(table_id, "table_id")
-        clean_cart = _validate_table_id(cartridge_id, "cartridge_id")
         if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
             raise ValueError(f"table_epoch must be an integer >= 1, got {table_epoch!r}")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
             raise ValueError(f"seq must be an integer >= 0, got {seq!r}")
+        if envelope_kind not in VALID_TABLE_ENVELOPE_KINDS:
+            raise ValueError(
+                f"Invalid envelope_kind {envelope_kind!r}; expected one of "
+                f"{sorted(VALID_TABLE_ENVELOPE_KINDS)}"
+            )
         path = (
             f"/api/v1/channels/{quote(norm_cid, safe='')}"
             f"/tables/{quote(clean_tid, safe='')}/envelope"
@@ -4471,21 +4483,19 @@ class CampfireClient:
             "POST",
             path,
             json_body={
-                "cartridge_id": clean_cart,
                 "table_epoch": table_epoch,
                 "seq": seq,
-                "sender_device_id": sender_device_id.strip().lower(),
+                "envelope_kind": envelope_kind,
                 "nonce_b64": nonce_b64,
                 "ciphertext_b64": ciphertext_b64,
+                "sender_device_id": sender_device_id.strip().lower(),
                 "sender_sig_b64": sender_sig_b64,
             },
         )
         data = resp.json() if resp.content else {}
-        raw_env = data.get("envelope") if isinstance(data, Mapping) else None
-        return TableStateEnvelope.from_dict(
-            raw_env if isinstance(raw_env, Mapping) else data,
-            channel_id=norm_cid,
-        )
+        if not isinstance(data, Mapping):
+            raise CampfireClientError("Invalid POST /envelope response: expected JSON object")
+        return TableStateEnvelope.from_dict(data, channel_id=norm_cid)
 
     async def post_table_slices(
         self,
@@ -4493,24 +4503,31 @@ class CampfireClient:
         table_id: str,
         *,
         table_epoch: int,
+        seat_index: int,
         sender_device_id: str,
-        slices: Sequence[TablePrivateSlice | Mapping[str, Any]],
-    ) -> dict[str, Any]:
-        """Upload per-seat ML-KEM-768 wrapped private state slices."""
+        envelopes: Sequence[TableSliceEnvelopeItem | Mapping[str, Any]],
+    ) -> UploadTableSlicesResponse:
+        """Upload per-seat ML-KEM-768 wrapped private state slice envelopes."""
         norm_cid = channel_id.strip().lower()
         if not norm_cid:
             raise ValueError("channel_id must be non-empty")
         clean_tid = _validate_table_id(table_id, "table_id")
         if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
             raise ValueError(f"table_epoch must be an integer >= 1, got {table_epoch!r}")
-        encoded_slices: list[dict[str, Any]] = []
-        for item in slices:
-            if isinstance(item, TablePrivateSlice):
-                encoded_slices.append(item.to_dict())
+        _validate_table_seat_index(seat_index)
+        if not (1 <= len(envelopes) <= MAX_TABLE_SLICES_PER_BATCH):
+            raise ValueError(
+                f"envelopes must contain 1..{MAX_TABLE_SLICES_PER_BATCH} items, "
+                f"got {len(envelopes)}"
+            )
+        encoded_envelopes: list[dict[str, str]] = []
+        for item in envelopes:
+            if isinstance(item, TableSliceEnvelopeItem):
+                encoded_envelopes.append(item.to_dict())
             elif isinstance(item, Mapping):
-                encoded_slices.append(dict(item))
+                encoded_envelopes.append(TableSliceEnvelopeItem.from_dict(item).to_dict())
             else:
-                raise TypeError("Each slice must be a TablePrivateSlice or Mapping")
+                raise TypeError("Each envelope must be a TableSliceEnvelopeItem or Mapping")
         path = (
             f"/api/v1/channels/{quote(norm_cid, safe='')}"
             f"/tables/{quote(clean_tid, safe='')}/slices"
@@ -4520,29 +4537,38 @@ class CampfireClient:
             path,
             json_body={
                 "table_epoch": table_epoch,
+                "seat_index": seat_index,
                 "sender_device_id": sender_device_id.strip().lower(),
-                "slices": encoded_slices,
+                "envelopes": encoded_envelopes,
             },
         )
-        return dict(resp.json()) if resp.content else {"accepted": len(encoded_slices)}
+        data = resp.json() if resp.content else {}
+        if not isinstance(data, Mapping):
+            raise CampfireClientError("Invalid POST /slices response: expected JSON object")
+        return UploadTableSlicesResponse.from_dict(data)
 
     async def get_table_slices(
         self,
         channel_id: str,
         table_id: str,
-        epoch: int,
-        device_id: str,
+        epoch: int | None = None,
+        device_id: str | None = None,
     ) -> list[TablePrivateSlice]:
-        """Fetch per-seat private tabletop slices addressed to ``device_id`` for ``epoch``."""
+        """Fetch per-seat private tabletop slices addressed to the caller's device."""
         norm_cid = channel_id.strip().lower()
         if not norm_cid:
             raise ValueError("channel_id must be non-empty")
         clean_tid = _validate_table_id(table_id, "table_id")
-        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
-            raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
-        norm_did = device_id.strip().lower()
-        if not norm_did:
-            raise ValueError("device_id must be non-empty")
+        params: dict[str, Any] = {}
+        if epoch is not None:
+            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+                raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
+            params["epoch"] = epoch
+        if device_id is not None:
+            norm_did = device_id.strip().lower()
+            if not norm_did:
+                raise ValueError("device_id must be non-empty")
+            params["device_id"] = norm_did
         path = (
             f"/api/v1/channels/{quote(norm_cid, safe='')}"
             f"/tables/{quote(clean_tid, safe='')}/slices"
@@ -4550,12 +4576,13 @@ class CampfireClient:
         resp = await self._request(
             "GET",
             path,
-            params={"epoch": epoch, "device_id": norm_did},
+            params=params or None,
         )
         data = resp.json() if resp.content else []
-        rows = data.get("slices", []) if isinstance(data, Mapping) else data
+        if not isinstance(data, list):
+            raise CampfireClientError("Invalid GET /slices response: expected JSON array")
         return [
             TablePrivateSlice.from_dict(row, channel_id=norm_cid)
-            for row in rows
+            for row in data
             if isinstance(row, Mapping)
         ]

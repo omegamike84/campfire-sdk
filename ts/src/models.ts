@@ -2248,11 +2248,21 @@ export const TABLETOP_WS_EVENTS: ReadonlySet<string> = new Set([
   "table_private_slice",
 ]);
 
-export const VALID_TABLE_SEAT_ACTIONS: ReadonlySet<string> = new Set(["sit", "leave"]);
+export type TableSeatAction = "join" | "leave";
+export const VALID_TABLE_SEAT_ACTIONS: ReadonlySet<string> = new Set(["join", "leave"]);
+
+export type TableEnvelopeKind = "state" | "rng_commit" | "rng_reveal";
+export const VALID_TABLE_ENVELOPE_KINDS: ReadonlySet<string> = new Set([
+  "state",
+  "rng_commit",
+  "rng_reveal",
+]);
+
+export const MAX_TABLE_SLICES_PER_BATCH = 64;
 
 const TABLE_MODEL_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/;
 const TABLE_HEX_SHA384_MODEL_RE = /^[0-9a-fA-F]{96}$/;
-export const TABLE_SEAT_ACTION_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const TABLE_SEAT_KEY_RE = /^[0-7]$/;
 
 function validateTableIdModel(value: unknown, fieldName = "table_id"): string {
   if (typeof value !== "string") {
@@ -2279,41 +2289,47 @@ function validateTableSha384Model(value: unknown, fieldName = "cartridge_sha384"
   return cleaned.toLowerCase();
 }
 
-export interface TableSeat {
-  seat_index: number;
-  user_id: string;
-  device_id: string | null;
-  joined_at: string | null;
-}
-
 export interface TableSession {
-  channel_id: string;
   table_id: string;
+  table_epoch: number;
   cartridge_id: string;
   cartridge_sha384: string;
-  table_epoch: number;
-  seq: number;
   max_seats: number;
-  status: string;
   host_user_id: string | null;
-  seats: TableSeat[];
-  created_at: string | null;
-  updated_at: string | null;
+  seats: Record<string, string>;
+  seq: number;
+  open: boolean;
 }
 
 export interface TableStateEnvelope {
   channel_id: string;
   table_id: string;
-  cartridge_id: string;
   table_epoch: number;
   seq: number;
+  envelope_kind: TableEnvelopeKind;
+  sender_user_id: string;
   sender_device_id: string;
+  sender_ik_sig_pub_b64: string;
   nonce_b64: string;
   ciphertext_b64: string;
   sender_sig_b64: string;
-  envelope_id: string | null;
-  sender_user_id: string | null;
-  created_at: string | null;
+  created_at: string;
+}
+
+export interface TableSliceEnvelopeItem {
+  recipient_user_id: string;
+  recipient_device_id: string;
+  kem_ciphertext_b64: string;
+  wrapped_slice_b64: string;
+  sender_sig_b64: string;
+}
+
+export interface UploadTableSlicesResponse {
+  channel_id: string;
+  table_id: string;
+  table_epoch: number;
+  seat_index: number;
+  stored_count: number;
 }
 
 export interface TablePrivateSlice {
@@ -2321,21 +2337,23 @@ export interface TablePrivateSlice {
   table_id: string;
   table_epoch: number;
   seat_index: number;
+  sender_user_id: string;
   sender_device_id: string;
+  sender_ik_sig_pub_b64: string;
+  recipient_user_id: string;
   recipient_device_id: string;
-  kem_ct_b64: string;
-  nonce_b64: string;
-  ciphertext_b64: string;
+  kem_ciphertext_b64: string;
+  wrapped_slice_b64: string;
   sender_sig_b64: string;
-  slice_id: string | null;
-  created_at: string | null;
+  created_at: string;
 }
 
 export type ParsedTabletopWsEvent =
   | {
       type: "table_session_updated";
       channel_id: string;
-      session: TableSession;
+      table: TableSession;
+      actor_user_id?: string;
     }
   | {
       type: "table_state_updated";
@@ -2348,67 +2366,65 @@ export type ParsedTabletopWsEvent =
       slice: TablePrivateSlice;
     };
 
-export function parseTableSeat(raw: Record<string, any>): TableSeat {
-  const seatIndex = Number(raw.seat_index);
-  if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex > 7) {
-    throw new RangeError(`seat_index must be an integer in [0, 7], got ${String(raw.seat_index)}`);
-  }
-  const userId = String(raw.user_id ?? "");
-  if (!userId.trim()) {
-    throw new Error("TableSeat.user_id must be a non-empty string");
-  }
-  return {
-    seat_index: seatIndex,
-    user_id: userId,
-    device_id:
-      raw.device_id !== null && raw.device_id !== undefined ? String(raw.device_id) : null,
-    joined_at:
-      raw.joined_at !== null && raw.joined_at !== undefined ? String(raw.joined_at) : null,
-  };
-}
-
-export function parseTableSession(
-  raw: Record<string, any>,
-  fallbackChannelId = "",
-): TableSession {
+export function parseTableSession(raw: Record<string, any>): TableSession {
   const tableId = validateTableIdModel(raw.table_id, "table_id");
-  const cartridgeId = validateTableIdModel(raw.cartridge_id, "cartridge_id");
-  const cartridgeSha384 = validateTableSha384Model(raw.cartridge_sha384, "cartridge_sha384");
-  const tableEpoch =
-    raw.table_epoch !== null && raw.table_epoch !== undefined ? Number(raw.table_epoch) : 1;
-  const seq = raw.seq !== null && raw.seq !== undefined ? Number(raw.seq) : 0;
-  const maxSeats =
-    raw.max_seats !== null && raw.max_seats !== undefined ? Number(raw.max_seats) : 4;
-  if (!Number.isInteger(tableEpoch) || tableEpoch < 1) {
-    throw new RangeError(`table_epoch must be an integer >= 1, got ${String(raw.table_epoch)}`);
+  const open = raw.open;
+  if (typeof open !== "boolean") {
+    throw new Error(`open must be a boolean, got ${String(open)}`);
   }
-  if (!Number.isInteger(seq) || seq < 0) {
-    throw new RangeError(`seq must be an integer >= 0, got ${String(raw.seq)}`);
+  const tableEpoch = Number(raw.table_epoch);
+  const seq = Number(raw.seq);
+  const maxSeats = Number(raw.max_seats);
+  if (!Number.isInteger(tableEpoch) || tableEpoch < 0) {
+    throw new RangeError(`table_epoch must be an integer >= 0, got ${String(raw.table_epoch)}`);
+  }
+  if (!Number.isInteger(seq) || seq < -1) {
+    throw new RangeError(`seq must be an integer >= -1, got ${String(raw.seq)}`);
   }
   if (!Number.isInteger(maxSeats) || maxSeats < 1 || maxSeats > 8) {
     throw new RangeError(`max_seats must be an integer in [1, 8], got ${String(raw.max_seats)}`);
   }
-  const rawSeats = Array.isArray(raw.seats) ? raw.seats : [];
+  let cartridgeId: string;
+  let cartridgeSha384: string;
+  if (open) {
+    cartridgeId = validateTableIdModel(raw.cartridge_id, "cartridge_id");
+    cartridgeSha384 = validateTableSha384Model(raw.cartridge_sha384, "cartridge_sha384");
+  } else {
+    const rawCid = raw.cartridge_id ?? "";
+    if (typeof rawCid !== "string") throw new Error("cartridge_id must be a string");
+    cartridgeId = rawCid ? validateTableIdModel(rawCid, "cartridge_id") : "";
+    const rawSha = raw.cartridge_sha384 ?? "";
+    if (typeof rawSha !== "string") throw new Error("cartridge_sha384 must be a string");
+    cartridgeSha384 = rawSha ? validateTableSha384Model(rawSha, "cartridge_sha384") : "";
+  }
+  const seats: Record<string, string> = {};
+  if (raw.seats !== null && raw.seats !== undefined) {
+    if (typeof raw.seats !== "object" || Array.isArray(raw.seats)) {
+      throw new Error("TableSession.seats must be an object mapping seat index to user_id");
+    }
+    for (const [k, v] of Object.entries(raw.seats as Record<string, unknown>)) {
+      if (!TABLE_SEAT_KEY_RE.test(k)) {
+        throw new Error(`Invalid seat key '${k}'; expected '0'..'7'`);
+      }
+      if (typeof v !== "string" || !v.trim()) {
+        throw new Error(`Seat '${k}' user_id must be a non-empty string`);
+      }
+      seats[k] = v;
+    }
+  }
   return {
-    channel_id: String(raw.channel_id ?? fallbackChannelId),
     table_id: tableId,
+    table_epoch: tableEpoch,
     cartridge_id: cartridgeId,
     cartridge_sha384: cartridgeSha384,
-    table_epoch: tableEpoch,
-    seq,
     max_seats: maxSeats,
-    status: String(raw.status ?? "open"),
     host_user_id:
       raw.host_user_id !== null && raw.host_user_id !== undefined
         ? String(raw.host_user_id)
         : null,
-    seats: rawSeats
-      .filter((s): s is Record<string, any> => Boolean(s && typeof s === "object"))
-      .map(parseTableSeat),
-    created_at:
-      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
-    updated_at:
-      raw.updated_at !== null && raw.updated_at !== undefined ? String(raw.updated_at) : null,
+    seats,
+    seq,
+    open,
   };
 }
 
@@ -2417,7 +2433,6 @@ export function parseTableStateEnvelope(
   fallbackChannelId = "",
 ): TableStateEnvelope {
   const tableId = validateTableIdModel(raw.table_id, "table_id");
-  const cartridgeId = validateTableIdModel(raw.cartridge_id, "cartridge_id");
   const tableEpoch = Number(raw.table_epoch);
   const seq = Number(raw.seq);
   if (!Number.isInteger(tableEpoch) || tableEpoch < 1) {
@@ -2426,24 +2441,47 @@ export function parseTableStateEnvelope(
   if (!Number.isInteger(seq) || seq < 0) {
     throw new RangeError(`seq must be an integer >= 0, got ${String(raw.seq)}`);
   }
-  const envId = raw.envelope_id ?? raw.id;
+  const envelopeKind = String(raw.envelope_kind ?? "");
+  if (!VALID_TABLE_ENVELOPE_KINDS.has(envelopeKind)) {
+    throw new Error(
+      `envelope_kind must be one of ${[...VALID_TABLE_ENVELOPE_KINDS].sort().join(", ")}, got '${envelopeKind}'`,
+    );
+  }
   return {
     channel_id: String(raw.channel_id ?? fallbackChannelId),
     table_id: tableId,
-    cartridge_id: cartridgeId,
     table_epoch: tableEpoch,
     seq,
-    sender_device_id: String(raw.sender_device_id ?? ""),
-    nonce_b64: String(raw.nonce_b64 ?? ""),
-    ciphertext_b64: String(raw.ciphertext_b64 ?? ""),
-    sender_sig_b64: String(raw.sender_sig_b64 ?? ""),
-    envelope_id: envId !== null && envId !== undefined ? String(envId) : null,
-    sender_user_id:
-      raw.sender_user_id !== null && raw.sender_user_id !== undefined
-        ? String(raw.sender_user_id)
-        : null,
-    created_at:
-      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+    envelope_kind: envelopeKind as TableEnvelopeKind,
+    sender_user_id: String(raw.sender_user_id),
+    sender_device_id: String(raw.sender_device_id),
+    sender_ik_sig_pub_b64: String(raw.sender_ik_sig_pub_b64),
+    nonce_b64: String(raw.nonce_b64),
+    ciphertext_b64: String(raw.ciphertext_b64),
+    sender_sig_b64: String(raw.sender_sig_b64),
+    created_at: String(raw.created_at),
+  };
+}
+
+export function parseTableSliceEnvelopeItem(raw: Record<string, any>): TableSliceEnvelopeItem {
+  return {
+    recipient_user_id: String(raw.recipient_user_id),
+    recipient_device_id: String(raw.recipient_device_id),
+    kem_ciphertext_b64: String(raw.kem_ciphertext_b64),
+    wrapped_slice_b64: String(raw.wrapped_slice_b64),
+    sender_sig_b64: String(raw.sender_sig_b64),
+  };
+}
+
+export function parseUploadTableSlicesResponse(
+  raw: Record<string, any>,
+): UploadTableSlicesResponse {
+  return {
+    channel_id: String(raw.channel_id),
+    table_id: String(raw.table_id),
+    table_epoch: Number(raw.table_epoch),
+    seat_index: Number(raw.seat_index),
+    stored_count: Number(raw.stored_count),
   };
 }
 
@@ -2460,21 +2498,20 @@ export function parseTablePrivateSlice(
   if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex > 7) {
     throw new RangeError(`seat_index must be an integer in [0, 7], got ${String(raw.seat_index)}`);
   }
-  const sliceId = raw.slice_id ?? raw.id;
   return {
     channel_id: String(raw.channel_id ?? fallbackChannelId),
     table_id: tableId,
     table_epoch: tableEpoch,
     seat_index: seatIndex,
-    sender_device_id: String(raw.sender_device_id ?? ""),
-    recipient_device_id: String(raw.recipient_device_id ?? ""),
-    kem_ct_b64: String(raw.kem_ct_b64 ?? ""),
-    nonce_b64: String(raw.nonce_b64 ?? ""),
-    ciphertext_b64: String(raw.ciphertext_b64 ?? ""),
-    sender_sig_b64: String(raw.sender_sig_b64 ?? ""),
-    slice_id: sliceId !== null && sliceId !== undefined ? String(sliceId) : null,
-    created_at:
-      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+    sender_user_id: String(raw.sender_user_id),
+    sender_device_id: String(raw.sender_device_id),
+    sender_ik_sig_pub_b64: String(raw.sender_ik_sig_pub_b64),
+    recipient_user_id: String(raw.recipient_user_id),
+    recipient_device_id: String(raw.recipient_device_id),
+    kem_ciphertext_b64: String(raw.kem_ciphertext_b64),
+    wrapped_slice_b64: String(raw.wrapped_slice_b64),
+    sender_sig_b64: String(raw.sender_sig_b64),
+    created_at: String(raw.created_at),
   };
 }
 
@@ -2491,34 +2528,28 @@ export function parseTabletopWsEvent(
       : frame;
   const channelId = String(payload.channel_id ?? frame.channel_id ?? "");
   if (eventType === "table_session_updated") {
-    const sessionData =
-      payload.session && typeof payload.session === "object"
-        ? (payload.session as Record<string, any>)
-        : payload;
+    const rawTable = payload.table;
+    if (!rawTable || typeof rawTable !== "object" || Array.isArray(rawTable)) {
+      throw new Error("table_session_updated payload must include a 'table' object");
+    }
+    const rawActor = payload.actor_user_id ?? frame.actor_user_id;
     return {
       type: "table_session_updated",
       channel_id: channelId,
-      session: parseTableSession(sessionData, channelId),
+      table: parseTableSession(rawTable as Record<string, any>),
+      ...(rawActor !== null && rawActor !== undefined ? { actor_user_id: String(rawActor) } : {}),
     };
   }
   if (eventType === "table_state_updated") {
-    const envData =
-      payload.envelope && typeof payload.envelope === "object"
-        ? (payload.envelope as Record<string, any>)
-        : payload;
     return {
       type: "table_state_updated",
       channel_id: channelId,
-      envelope: parseTableStateEnvelope(envData, channelId),
+      envelope: parseTableStateEnvelope(payload, channelId),
     };
   }
-  const sliceData =
-    payload.slice && typeof payload.slice === "object"
-      ? (payload.slice as Record<string, any>)
-      : payload;
   return {
     type: "table_private_slice",
     channel_id: channelId,
-    slice: parseTablePrivateSlice(sliceData, channelId),
+    slice: parseTablePrivateSlice(payload, channelId),
   };
 }

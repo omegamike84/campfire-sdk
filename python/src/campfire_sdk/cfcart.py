@@ -91,14 +91,43 @@ _REPRODUCIBLE_ZIP_DATE: Final[tuple[int, int, int, int, int, int]] = (2026, 1, 1
 _SEC_CUSTOM: Final[int] = 0
 _SEC_TYPE: Final[int] = 1
 _SEC_IMPORT: Final[int] = 2
+_SEC_FUNCTION: Final[int] = 3
 _SEC_MEMORY: Final[int] = 5
+_SEC_GLOBAL: Final[int] = 6
 _SEC_EXPORT: Final[int] = 7
+_SEC_START: Final[int] = 8
+_SEC_DATACOUNT: Final[int] = 12
 _SEC_MAX_KNOWN: Final[int] = 12
 
-# WASM import/export external kind tags
+# WASM value / import / export tags
+_VAL_I32: Final[int] = 0x7F
 _KIND_FUNC: Final[int] = 0x00
 _KIND_MEMORY: Final[int] = 0x02
 _KIND_GLOBAL: Final[int] = 0x03
+
+# Exact 10 ABI import signatures matching campfire_cart.h, wasm_runtime.cpp & wasm_cartridge_host.js
+_WasmFuncSig = tuple[tuple[int, ...], tuple[int, ...]]
+
+CFCART_ABI_IMPORT_SIGNATURES: Final[dict[str, _WasmFuncSig]] = {
+    "clear": ((_VAL_I32,), ()),
+    "draw_rect": ((_VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32), ()),
+    "draw_circle": ((_VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32), ()),
+    "draw_line": ((_VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32), ()),
+    "draw_text": ((_VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32, _VAL_I32), ()),
+    "draw_pixel": ((_VAL_I32, _VAL_I32, _VAL_I32), ()),
+    "play_sfx": ((_VAL_I32,), ()),
+    "emit_state": ((_VAL_I32, _VAL_I32), ()),
+    "get_private_slice": ((_VAL_I32, _VAL_I32, _VAL_I32), (_VAL_I32,)),
+    "get_rng_u32": ((_VAL_I32,), (_VAL_I32,)),
+}
+
+_REQUIRED_FUNC_EXPORT_SIGNATURES: Final[dict[str, _WasmFuncSig]] = {
+    "cf_init": ((_VAL_I32, _VAL_I32), ()),
+    "cf_on_input": ((_VAL_I32, _VAL_I32), ()),
+    "cf_on_state_sync": ((_VAL_I32, _VAL_I32), ()),
+    "cf_render": ((), ()),
+}
+_IO_FUNC_SIGNATURE: Final[_WasmFuncSig] = ((), (_VAL_I32,))
 
 
 class CfcartError(ValueError):
@@ -212,7 +241,99 @@ def _read_wasm_name(data: bytes, pos: int, end: int) -> tuple[str, int]:
         raise CfcartError("Invalid UTF-8 name in cartridge.wasm") from exc
 
 
-def _validate_wasm_imports(data: bytes, start: int, end: int) -> list[tuple[str, str]]:
+def _skip_leb(data: bytes, pos: int, end: int, max_bytes: int) -> int:
+    for _ in range(max_bytes):
+        if pos >= end:
+            raise CfcartError("Truncated LEB128 in cartridge.wasm")
+        byte = data[pos]
+        pos += 1
+        if (byte & 0x80) == 0:
+            return pos
+    raise CfcartError("Overlong LEB128 in cartridge.wasm")
+
+
+def _walk_init_expr(data: bytes, pos: int, end: int) -> int:
+    while pos < end:
+        op = data[pos]
+        pos += 1
+        if op == 0x0B:
+            return pos
+        if op in (0x23, 0x41):  # global.get / i32.const
+            pos = _skip_leb(data, pos, end, 5)
+        elif op == 0x42:  # i64.const
+            pos = _skip_leb(data, pos, end, 10)
+        elif op == 0x43:  # f32.const
+            pos += 4
+        elif op == 0x44:  # f64.const
+            pos += 8
+        else:
+            raise CfcartError(f"Unsupported init expression opcode 0x{op:02x} in cartridge.wasm")
+        if pos > end:
+            raise CfcartError("Truncated init expression in cartridge.wasm")
+    raise CfcartError("Unterminated init expression in cartridge.wasm")
+
+
+def _parse_wasm_types(data: bytes, start: int, end: int) -> list[_WasmFuncSig]:
+    pos = start
+    count, pos = _read_u32_leb(data, pos, end)
+    types: list[_WasmFuncSig] = []
+    for _ in range(count):
+        if pos >= end or data[pos] != 0x60:
+            raise CfcartError("Invalid function type form in WASM type section")
+        pos += 1
+        param_count, pos = _read_u32_leb(data, pos, end)
+        if pos + param_count > end:
+            raise CfcartError("Truncated params in WASM type section")
+        params = tuple(data[pos : pos + param_count])
+        pos += param_count
+        result_count, pos = _read_u32_leb(data, pos, end)
+        if pos + result_count > end:
+            raise CfcartError("Truncated results in WASM type section")
+        results = tuple(data[pos : pos + result_count])
+        pos += result_count
+        types.append((params, results))
+    if pos != end:
+        raise CfcartError("Trailing bytes in WASM type section")
+    return types
+
+
+def _parse_wasm_functions(data: bytes, start: int, end: int) -> list[int]:
+    pos = start
+    count, pos = _read_u32_leb(data, pos, end)
+    func_type_indices: list[int] = []
+    for _ in range(count):
+        type_idx, pos = _read_u32_leb(data, pos, end)
+        func_type_indices.append(type_idx)
+    if pos != end:
+        raise CfcartError("Trailing bytes in WASM function section")
+    return func_type_indices
+
+
+def _parse_wasm_globals(data: bytes, start: int, end: int) -> list[tuple[int, int]]:
+    pos = start
+    count, pos = _read_u32_leb(data, pos, end)
+    globals_list: list[tuple[int, int]] = []
+    for _ in range(count):
+        if pos + 2 > end:
+            raise CfcartError("Truncated global entry in WASM global section")
+        val_type = data[pos]
+        mutability = data[pos + 1]
+        pos += 2
+        if mutability not in (0, 1):
+            raise CfcartError("Invalid global mutability flag in cartridge.wasm")
+        pos = _walk_init_expr(data, pos, end)
+        globals_list.append((val_type, mutability))
+    if pos != end:
+        raise CfcartError("Trailing bytes in WASM global section")
+    return globals_list
+
+
+def _validate_wasm_imports(
+    data: bytes,
+    start: int,
+    end: int,
+    types: list[_WasmFuncSig],
+) -> list[tuple[str, str]]:
     pos = start
     count, pos = _read_u32_leb(data, pos, end)
     imports: list[tuple[str, str]] = []
@@ -233,12 +354,17 @@ def _validate_wasm_imports(data: bytes, start: int, end: int) -> list[tuple[str,
                 f"Unauthorized WASM import kind 0x{kind:02x} for "
                 f"{module_name}.{field_name}; only function imports are allowed"
             )
-        if field_name not in CFCART_ALLOWED_IMPORTS:
+        if field_name not in CFCART_ABI_IMPORT_SIGNATURES:
             raise CfcartError(
                 f"Unauthorized WASM import {module_name}.{field_name!r}"
             )
-        # Skip function type index
-        _, pos = _read_u32_leb(data, pos, end)
+        type_idx, pos = _read_u32_leb(data, pos, end)
+        actual_sig = types[type_idx] if 0 <= type_idx < len(types) else None
+        expected_sig = CFCART_ABI_IMPORT_SIGNATURES[field_name]
+        if actual_sig != expected_sig:
+            raise CfcartError(
+                f"Mismatched ABI signature for import {module_name}.{field_name}"
+            )
         imports.append((module_name, field_name))
     if pos != end:
         raise CfcartError("Trailing bytes in WASM import section")
@@ -275,10 +401,10 @@ def _validate_wasm_memory(data: bytes, start: int, end: int) -> tuple[int, int]:
     return min_pages, max_pages
 
 
-def _validate_wasm_exports(data: bytes, start: int, end: int) -> list[tuple[str, int]]:
+def _validate_wasm_exports(data: bytes, start: int, end: int) -> list[tuple[str, int, int]]:
     pos = start
     count, pos = _read_u32_leb(data, pos, end)
-    exports: list[tuple[str, int]] = []
+    exports: list[tuple[str, int, int]] = []
     seen_names: set[str] = set()
     for _ in range(count):
         export_name, pos = _read_wasm_name(data, pos, end)
@@ -286,11 +412,11 @@ def _validate_wasm_exports(data: bytes, start: int, end: int) -> list[tuple[str,
             raise CfcartError("Truncated export kind in cartridge.wasm")
         kind = data[pos]
         pos += 1
-        _, pos = _read_u32_leb(data, pos, end)
+        index, pos = _read_u32_leb(data, pos, end)
         if export_name in seen_names:
             raise CfcartError(f"Duplicate WASM export name {export_name!r}")
         seen_names.add(export_name)
-        exports.append((export_name, kind))
+        exports.append((export_name, kind, index))
     if pos != end:
         raise CfcartError("Trailing bytes in WASM export section")
     return exports
@@ -312,10 +438,13 @@ def validate_wasm_module(wasm_bytes: bytes) -> WasmValidationReport:
         )
 
     pos = 8
-    last_standard_sec = 0
+    last_standard_sec = 0.0
     seen_standard_secs: set[int] = set()
+    types: list[_WasmFuncSig] = []
     imports: list[tuple[str, str]] = []
-    exports: list[tuple[str, int]] = []
+    func_type_indices: list[int] = []
+    globals_list: list[tuple[int, int]] = []
+    exports: list[tuple[str, int, int]] = []
     memory_bounds: tuple[int, int] | None = None
 
     while pos < size:
@@ -328,20 +457,29 @@ def validate_wasm_module(wasm_bytes: bytes) -> WasmValidationReport:
         if sec_end > size:
             raise CfcartError(f"Truncated WASM section {sec_id}")
 
+        if sec_id == _SEC_START:
+            raise CfcartError("WASM start section (8) is forbidden")
+
         if sec_id != _SEC_CUSTOM:
             # WASM 1.0 MVP section ordering (DataCount=12 precedes Code=10).
             if sec_id in seen_standard_secs:
                 raise CfcartError(f"Duplicate WASM section id {sec_id}")
             seen_standard_secs.add(sec_id)
-            order_key = 9.5 if sec_id == 12 else float(sec_id)
+            order_key = 9.5 if sec_id == _SEC_DATACOUNT else float(sec_id)
             if order_key < last_standard_sec:
                 raise CfcartError(f"Out-of-order WASM section id {sec_id}")
             last_standard_sec = order_key
 
-        if sec_id == _SEC_IMPORT:
-            imports = _validate_wasm_imports(data, pos, sec_end)
+        if sec_id == _SEC_TYPE:
+            types = _parse_wasm_types(data, pos, sec_end)
+        elif sec_id == _SEC_IMPORT:
+            imports = _validate_wasm_imports(data, pos, sec_end, types)
+        elif sec_id == _SEC_FUNCTION:
+            func_type_indices = _parse_wasm_functions(data, pos, sec_end)
         elif sec_id == _SEC_MEMORY:
             memory_bounds = _validate_wasm_memory(data, pos, sec_end)
+        elif sec_id == _SEC_GLOBAL:
+            globals_list = _parse_wasm_globals(data, pos, sec_end)
         elif sec_id == _SEC_EXPORT:
             exports = _validate_wasm_exports(data, pos, sec_end)
         pos = sec_end
@@ -349,18 +487,44 @@ def validate_wasm_module(wasm_bytes: bytes) -> WasmValidationReport:
     if memory_bounds is None:
         raise CfcartError("cartridge.wasm is missing required memory section")
 
-    export_map = dict(exports)
+    export_map = {name: (kind, idx) for name, kind, idx in exports}
     missing = sorted(CFCART_REQUIRED_EXPORTS - export_map.keys())
     if missing:
         raise CfcartError(f"cartridge.wasm missing required exports: {', '.join(missing)}")
 
-    if export_map["memory"] != _KIND_MEMORY:
-        raise CfcartError("WASM export 'memory' must be a memory export")
-    for fn_name in ("cf_init", "cf_on_input", "cf_on_state_sync", "cf_render"):
-        if export_map[fn_name] != _KIND_FUNC:
+    mem_kind, mem_idx = export_map["memory"]
+    if mem_kind != _KIND_MEMORY or mem_idx != 0:
+        raise CfcartError("WASM export 'memory' must refer to linear memory 0")
+
+    func_import_count = len(imports)
+
+    def _lookup_func_sig(func_idx: int) -> _WasmFuncSig | None:
+        if func_idx < 0:
+            return None
+        if func_idx < func_import_count:
+            return CFCART_ABI_IMPORT_SIGNATURES[imports[func_idx][1]]
+        local_idx = func_idx - func_import_count
+        if local_idx >= len(func_type_indices):
+            return None
+        type_idx = func_type_indices[local_idx]
+        return types[type_idx] if 0 <= type_idx < len(types) else None
+
+    for fn_name, expected_sig in _REQUIRED_FUNC_EXPORT_SIGNATURES.items():
+        exp_kind, exp_idx = export_map[fn_name]
+        if exp_kind != _KIND_FUNC:
             raise CfcartError(f"WASM export {fn_name!r} must be a function export")
+        if _lookup_func_sig(exp_idx) != expected_sig:
+            raise CfcartError(f"WASM export {fn_name!r} has mismatched ABI signature")
+
     for io_name in ("cf_io_buf", "cf_io_cap"):
-        if export_map[io_name] not in (_KIND_FUNC, _KIND_GLOBAL):
+        exp_kind, exp_idx = export_map[io_name]
+        if exp_kind == _KIND_FUNC:
+            if _lookup_func_sig(exp_idx) != _IO_FUNC_SIGNATURE:
+                raise CfcartError(f"WASM export {io_name!r} must have signature () -> i32")
+        elif exp_kind == _KIND_GLOBAL:
+            if not (0 <= exp_idx < len(globals_list)) or globals_list[exp_idx][0] != _VAL_I32:
+                raise CfcartError(f"WASM global export {io_name!r} must be i32")
+        else:
             raise CfcartError(
                 f"WASM export {io_name!r} must be a function or global export"
             )
@@ -369,7 +533,7 @@ def validate_wasm_module(wasm_bytes: bytes) -> WasmValidationReport:
         size_bytes=size,
         sha384=hashlib.sha384(data).hexdigest(),
         imports=tuple(imports),
-        exports=tuple(exports),
+        exports=tuple((name, kind) for name, kind, _ in exports),
         memory_min_pages=memory_bounds[0],
         memory_max_pages=memory_bounds[1],
     )
