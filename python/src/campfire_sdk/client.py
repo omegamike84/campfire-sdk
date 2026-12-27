@@ -81,6 +81,7 @@ from campfire_sdk.models import (
     build_text_envelope,
     build_toy_event_envelope,
     parse_message_envelope,
+    resolve_archived_origin,
 )
 
 logger = logging.getLogger("campfire_sdk.client")
@@ -1456,22 +1457,89 @@ class CampfireClient:
 
     async def list_channels(self) -> list[Channel]:
         rows = (await self._request("GET", "/api/v1/channels")).json()
-        return [
-            Channel(
-                id=str(r["id"]),
-                name=str(r["name"]),
-                type=str(r["type"]),
-                position=int(r.get("position", 0)),
-                is_private=bool(r.get("is_private", False)),
-                current_key_epoch=int(r.get("current_key_epoch", 1)),
-                max_occupants=int(r.get("max_occupants", 16)),
-                occupant_count=int(r.get("occupant_count", 0)),
-                scene_id=r.get("scene_id"),
-                theme_tag=r.get("theme_tag"),
-                is_listed=bool(r.get("is_listed", False)),
+        return [Channel.from_dict(r) for r in rows]
+
+    async def create_channel(
+        self,
+        *,
+        name: str,
+        type: str = "text",
+        is_private: bool = False,
+        is_archived: bool = False,
+        is_listed: bool = False,
+        position: int = 0,
+        federation_access: str = "local_only",
+        theme_tag: str | None = None,
+        scene_id: str | None = None,
+        max_occupants: int = 16,
+        member_ids: Sequence[str] | None = None,
+        creator_device_id: str | None = None,
+    ) -> Channel:
+        """Create a channel via ``POST /api/v1/channels`` (requires owner/admin)."""
+        payload: dict[str, Any] = {
+            "name": name,
+            "type": type,
+            "position": position,
+            "is_private": bool(is_private),
+            "is_listed": bool(is_listed),
+            "federation_access": federation_access,
+            "max_occupants": max_occupants,
+        }
+        if is_archived:
+            payload["is_archived"] = True
+        if theme_tag is not None:
+            payload["theme_tag"] = theme_tag
+        if scene_id is not None:
+            payload["scene_id"] = scene_id
+        if member_ids is not None:
+            payload["member_ids"] = [str(mid) for mid in member_ids]
+        if creator_device_id is not None:
+            payload["creator_device_id"] = str(creator_device_id)
+        data = (await self._request("POST", "/api/v1/channels", json_body=payload)).json()
+        return Channel.from_dict(data)
+
+    async def update_channel(
+        self,
+        channel_id: str,
+        *,
+        name: str | None = None,
+        position: int | None = None,
+        is_private: bool | None = None,
+        is_listed: bool | None = None,
+        is_archived: bool | None = None,
+        federation_access: str | None = None,
+        theme_tag: str | None = _UNSET,
+        scene_id: str | None = _UNSET,
+        max_occupants: int | None = None,
+    ) -> Channel:
+        """Update a channel via ``PATCH /api/v1/channels/{channel_id}`` (requires owner/admin)."""
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        if position is not None:
+            payload["position"] = position
+        if is_private is not None:
+            payload["is_private"] = bool(is_private)
+        if is_listed is not None:
+            payload["is_listed"] = bool(is_listed)
+        if is_archived is not None:
+            payload["is_archived"] = bool(is_archived)
+        if federation_access is not None:
+            payload["federation_access"] = federation_access
+        if theme_tag is not _UNSET:
+            payload["theme_tag"] = theme_tag
+        if scene_id is not _UNSET:
+            payload["scene_id"] = scene_id
+        if max_occupants is not None:
+            payload["max_occupants"] = max_occupants
+        data = (
+            await self._request(
+                "PATCH",
+                f"/api/v1/channels/{quote(channel_id, safe='')}",
+                json_body=payload,
             )
-            for r in rows
-        ]
+        ).json()
+        return Channel.from_dict(data)
 
     async def get_channel_keys(
         self, channel_id: str, *, verify_tofu: bool = True
@@ -1817,6 +1885,116 @@ class CampfireClient:
         )
         return dict(resp.json())
 
+    async def import_messages_batch(
+        self,
+        channel_id: str,
+        *,
+        epoch: int,
+        items: Sequence[Mapping[str, Any]],
+        cek: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Encrypt, sign, and upload a batch (1..100) of archived messages zero-knowledge.
+
+        All plaintext bodies, author attributions, timestamps, and attachment metadata
+        are encrypted strictly inside AES-256-GCM ciphertext before transmission.
+        """
+        if self.sig_keypair is None:
+            raise CampfireClientError("sig_keypair is required to sign imported messages")
+        _validate_positive_int("epoch", epoch)
+        if not items or len(items) > 100:
+            raise ValueError(f"import_messages_batch requires 1..100 items, got {len(items)}")
+        if not self.user_id:
+            await self.get_me()
+        assert self.user_id is not None
+
+        if cek is None:
+            cached = self.get_channel_cek(channel_id, epoch)
+            if cached is None:
+                raise MissingChannelKeyError(
+                    f"No CEK cached for channel {channel_id} epoch {epoch}"
+                )
+            actual_cek = cached
+        else:
+            if len(cek) != crypto.AES256GCM_KEY_LEN:
+                raise ValueError(f"CEK must be {crypto.AES256GCM_KEY_LEN} bytes")
+            actual_cek = cek
+
+        author_id = self.user_id
+        sig_priv = self.sig_keypair.private_key
+
+        def _encrypt_and_sign_item(item: Mapping[str, Any]) -> dict[str, Any]:
+            raw_id = item.get("id") if item.get("id") is not None else item.get("message_id")
+            msg_id = str(raw_id) if raw_id is not None else str(uuid4())
+            raw_reply = item.get("reply_to_id")
+            reply_to_id = str(raw_reply) if raw_reply is not None else None
+            msg_type = str(item.get("message_type", "default"))
+            if msg_type not in ("default", "system"):
+                raise ValueError(
+                    f"Invalid imported message_type: {msg_type!r}; expected 'default' or 'system'"
+                )
+            raw_env = item.get("envelope")
+            if isinstance(raw_env, MessageEnvelope):
+                env = raw_env
+            elif isinstance(item.get("body"), str):
+                env = build_text_envelope(
+                    item["body"],
+                    archived_origin=item.get("archived_origin"),
+                    attachments=item.get("attachments"),
+                )
+            else:
+                raise ValueError("Each imported item must provide 'envelope' or string 'body'")
+
+            encrypted = crypto.encrypt_message(
+                cek=actual_cek,
+                channel_id=channel_id,
+                obj_uuid=msg_id,
+                author_id=author_id,
+                epoch=epoch,
+                plaintext=env.to_bytes(),
+                reply_to_id=reply_to_id,
+            )
+            if not (16 <= len(encrypted.ciphertext) <= 65536):
+                raise ValueError(
+                    f"Encrypted message ciphertext length {len(encrypted.ciphertext)} "
+                    "outside 16..65536 byte wire limit"
+                )
+            sig = crypto.sign_message(
+                sig_priv,
+                encrypted.aad,
+                encrypted.nonce,
+                encrypted.ciphertext,
+            )
+            att_ids_raw = item.get("attachment_ids") or ()
+            att_ids = [str(aid) for aid in att_ids_raw]
+            wire: dict[str, Any] = {
+                "id": msg_id,
+                "epoch": epoch,
+                "reply_to_id": reply_to_id,
+                "message_type": msg_type,
+                "nonce": crypto.b64_encode(encrypted.nonce),
+                "ciphertext": crypto.b64_encode(encrypted.ciphertext),
+                "sender_sig": crypto.b64_encode(sig),
+                "attachment_ids": att_ids,
+            }
+            created_at = item.get("created_at")
+            if isinstance(created_at, str) and created_at.strip():
+                wire["created_at"] = created_at.strip()
+            return wire
+
+        encrypted_messages = await asyncio.to_thread(
+            lambda: [_encrypt_and_sign_item(it) for it in items]
+        )
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(channel_id, safe='')}/messages/import-batch",
+            json_body={
+                "sender_device_id": self.device_id,
+                "messages": encrypted_messages,
+            },
+            retry_on_429=True,
+        )
+        return dict(resp.json())
+
     async def send_toy_event(
         self,
         channel_id: str,
@@ -1914,6 +2092,7 @@ class CampfireClient:
         require_valid_signature: bool = True,
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
+        channel_is_archived: bool = False,
     ) -> MessageHistoryPage:
         clamped_limit = max(1, min(100, int(limit)))
         params: dict[str, Any] = {"paginated": "true", "limit": clamped_limit}
@@ -1983,7 +2162,9 @@ class CampfireClient:
             try:
                 messages.append(
                     await self.decrypt_message_payload(
-                        r, require_valid_signature=require_valid_signature
+                        r,
+                        require_valid_signature=require_valid_signature,
+                        channel_is_archived=channel_is_archived,
                     )
                 )
             except TofuKeyMismatchError:
@@ -2036,6 +2217,7 @@ class CampfireClient:
         require_valid_signature: bool = True,
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
+        channel_is_archived: bool = False,
     ) -> list[DecryptedMessage]:
         page = await self.list_messages_page(
             channel_id,
@@ -2046,6 +2228,7 @@ class CampfireClient:
             require_valid_signature=require_valid_signature,
             skip_undecryptable=skip_undecryptable,
             auto_fetch_envelopes=auto_fetch_envelopes,
+            channel_is_archived=channel_is_archived,
         )
         return page.messages
 
@@ -2058,6 +2241,7 @@ class CampfireClient:
         require_valid_signature: bool = True,
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
+        channel_is_archived: bool = False,
     ) -> AsyncIterator[DecryptedMessage]:
         """Yield decrypted messages from newest to oldest across paginated history."""
         if max_messages is not None and max_messages <= 0:
@@ -2079,6 +2263,7 @@ class CampfireClient:
                 require_valid_signature=require_valid_signature,
                 skip_undecryptable=skip_undecryptable,
                 auto_fetch_envelopes=auto_fetch_envelopes,
+                channel_is_archived=channel_is_archived,
             )
             for msg in page.messages:
                 yield msg
@@ -2101,6 +2286,7 @@ class CampfireClient:
         row: Mapping[str, Any],
         *,
         require_valid_signature: bool = True,
+        channel_is_archived: bool = False,
     ) -> DecryptedMessage:
         channel_id = str(row["channel_id"])
         epoch = int(row["epoch"])
@@ -2165,18 +2351,22 @@ class CampfireClient:
             ciphertext=ciphertext,
             reply_to_id=reply_to_id,
         )
+        env = parse_message_envelope(plaintext)
         return DecryptedMessage(
             id=msg_id,
             channel_id=channel_id,
             author_id=author_id,
             sender_device_id=sender_device_id,
             epoch=epoch,
-            envelope=parse_message_envelope(plaintext),
+            envelope=env,
             signature_valid=sig_valid,
             reply_to_id=str(reply_to_id) if reply_to_id else None,
             message_type=str(row.get("message_type", "default")),
             created_at=str(row["created_at"]) if row.get("created_at") else None,
             edited_at=str(row["edited_at"]) if row.get("edited_at") else None,
+            archived_origin=resolve_archived_origin(
+                env, channel_is_archived=channel_is_archived
+            ),
         )
 
     # ------------------------------------------------------------------

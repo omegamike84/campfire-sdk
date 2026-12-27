@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 MessageKind = Literal["text", "embed", "command", "interactive", "toy_event"]
+ArchiveSource = Literal["discord", "matrix"]
+VALID_ARCHIVE_SOURCES: frozenset[str] = frozenset({"discord", "matrix"})
 PresenceStatus = Literal["online", "idle", "dnd"]
 VALID_PRESENCE_STATES: frozenset[str] = frozenset({"online", "idle", "dnd"})
 ButtonStyle = Literal["accent", "default", "danger", "primary", "secondary", "success"]
@@ -544,6 +546,73 @@ class ToyEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class ArchivedOrigin:
+    """Original provenance metadata for an imported archived message.
+
+    Stored strictly inside AES-256-GCM message ciphertext (never sent as plaintext
+    server metadata).
+
+    **Anti-spoofing invariant:** Callers and UIs MUST only surface
+    ``archived_origin`` as an attributed archive origin for channels where
+    ``channel.is_archived is True``. Use :func:`resolve_archived_origin` to enforce
+    this boundary consistently.
+    """
+
+    source: ArchiveSource
+    original_author: str
+    original_author_name: str | None = None
+    original_timestamp: str | None = None
+    original_message_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.source not in VALID_ARCHIVE_SOURCES:
+            raise ValueError(
+                f"Invalid ArchivedOrigin.source: {self.source!r}; "
+                f"expected one of {sorted(VALID_ARCHIVE_SOURCES)}"
+            )
+        if not isinstance(self.original_author, str) or not self.original_author.strip():
+            raise ValueError("ArchivedOrigin.original_author must be a non-empty string")
+        if len(self.original_author) > 256:
+            raise ValueError("ArchivedOrigin.original_author must be <= 256 chars")
+        if self.original_author_name is not None and len(self.original_author_name) > 256:
+            raise ValueError("ArchivedOrigin.original_author_name must be <= 256 chars")
+        if self.original_timestamp is not None and len(self.original_timestamp) > 64:
+            raise ValueError("ArchivedOrigin.original_timestamp must be <= 64 chars")
+        if self.original_message_id is not None and len(self.original_message_id) > 256:
+            raise ValueError("ArchivedOrigin.original_message_id must be <= 256 chars")
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source": self.source,
+            "original_author": self.original_author,
+        }
+        if self.original_author_name is not None:
+            payload["original_author_name"] = self.original_author_name
+        if self.original_timestamp is not None:
+            payload["original_timestamp"] = self.original_timestamp
+        if self.original_message_id is not None:
+            payload["original_message_id"] = self.original_message_id
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ArchivedOrigin:
+        source = data.get("source")
+        author = data.get("original_author")
+        if not isinstance(source, str) or not isinstance(author, str):
+            raise ValueError("ArchivedOrigin requires string 'source' and 'original_author'")
+        author_name = data.get("original_author_name")
+        timestamp = data.get("original_timestamp")
+        message_id = data.get("original_message_id")
+        return cls(
+            source=source,  # type: ignore[arg-type]
+            original_author=author,
+            original_author_name=str(author_name) if isinstance(author_name, str) else None,
+            original_timestamp=str(timestamp) if isinstance(timestamp, str) else None,
+            original_message_id=str(message_id) if isinstance(message_id, str) else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MessageEnvelope:
     """Versioned client-side JSON envelope decrypted from message ciphertext."""
 
@@ -556,6 +625,8 @@ class MessageEnvelope:
     args: dict[str, Any] | str = field(default_factory=dict)
     interaction: dict[str, Any] | None = None
     toy: ToyEvent | None = None
+    archived_origin: ArchivedOrigin | None = None
+    attachments: tuple[dict[str, Any], ...] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     def to_bytes(self) -> bytes:
@@ -574,11 +645,27 @@ class MessageEnvelope:
             obj["interaction"] = self.interaction
         if self.toy is not None:
             obj["toy"] = self.toy.to_dict()
+        if self.archived_origin is not None:
+            obj["archived_origin"] = self.archived_origin.to_dict()
+        if self.attachments is not None:
+            obj["attachments"] = [dict(a) for a in self.attachments]
         return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-def build_text_envelope(body: str) -> MessageEnvelope:
-    return MessageEnvelope(v=1, kind="text", body=body)
+def build_text_envelope(
+    body: str,
+    *,
+    archived_origin: ArchivedOrigin | None = None,
+    attachments: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+) -> MessageEnvelope:
+    att_tuple = tuple(dict(a) for a in attachments) if attachments is not None else None
+    return MessageEnvelope(
+        v=1,
+        kind="text",
+        body=body,
+        archived_origin=archived_origin,
+        attachments=att_tuple,
+    )
 
 
 def build_embed_envelope(embed: Embed, *, body: str | None = None) -> MessageEnvelope:
@@ -696,6 +783,17 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
                 )
             except (KeyError, ValueError, TypeError):
                 toy = None
+    archived_origin: ArchivedOrigin | None = None
+    raw_origin = data.get("archived_origin")
+    if isinstance(raw_origin, Mapping):
+        try:
+            archived_origin = ArchivedOrigin.from_dict(raw_origin)
+        except (KeyError, ValueError, TypeError):
+            archived_origin = None
+    attachments: tuple[dict[str, Any], ...] | None = None
+    raw_attachments = data.get("attachments")
+    if isinstance(raw_attachments, list):
+        attachments = tuple(dict(a) for a in raw_attachments if isinstance(a, Mapping))
     return MessageEnvelope(
         v=v,
         kind=kind,
@@ -706,6 +804,8 @@ def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
         args=args,
         interaction=interaction,
         toy=toy,
+        archived_origin=archived_origin,
+        attachments=attachments,
         raw=data,
     )
 
@@ -841,6 +941,24 @@ class Channel:
     scene_id: str | None = None
     theme_tag: str | None = None
     is_listed: bool = False
+    is_archived: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Channel:
+        return cls(
+            id=str(data["id"]),
+            name=str(data["name"]),
+            type=str(data["type"]),
+            position=int(data.get("position", 0)),
+            is_private=bool(data.get("is_private", False)),
+            current_key_epoch=int(data.get("current_key_epoch", 1)),
+            max_occupants=int(data.get("max_occupants", 16)),
+            occupant_count=int(data.get("occupant_count", 0)),
+            scene_id=str(data["scene_id"]) if data.get("scene_id") is not None else None,
+            theme_tag=str(data["theme_tag"]) if data.get("theme_tag") is not None else None,
+            is_listed=bool(data.get("is_listed", False)),
+            is_archived=bool(data.get("is_archived", False)),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -869,6 +987,25 @@ class DecryptedMessage:
     message_type: str = "default"
     created_at: str | None = None
     edited_at: str | None = None
+    archived_origin: ArchivedOrigin | None = None
+
+
+def resolve_archived_origin(
+    message_or_envelope: DecryptedMessage | MessageEnvelope,
+    *,
+    channel_is_archived: bool,
+) -> ArchivedOrigin | None:
+    """Enforce the archive anti-spoofing invariant.
+
+    Returns ``archived_origin`` **only** when ``channel_is_archived`` is ``True``.
+    In regular live channels, any embedded ``archived_origin`` claim is ignored so
+    a member cannot spoof another person's attributed archive message.
+    """
+    if not channel_is_archived:
+        return None
+    if isinstance(message_or_envelope, DecryptedMessage):
+        return message_or_envelope.archived_origin or message_or_envelope.envelope.archived_origin
+    return message_or_envelope.archived_origin
 
 
 @dataclass(frozen=True, slots=True)

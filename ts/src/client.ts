@@ -27,12 +27,16 @@ import {
   parseMessageEnvelope,
   parseNotificationPreferences,
   parsePushSubscription,
+  resolveArchivedOrigin,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
   VALID_TRACE_KINDS,
+  type ArchivedOrigin,
+  type ArchiveSource,
   type AvatarResult,
   type Channel,
   type ChannelTracesResponse,
+  type CreateChannelOptions,
   type CustomEmoji,
   type CommandSpec,
   type DecryptedMessage,
@@ -58,6 +62,8 @@ import {
   type HearthStatus,
   type HearthTrace,
   type IceServerConfig,
+  type ImportBatchResponse,
+  type ImportMessageItem,
   type ListMessagesOptions,
   type LitChannel,
   type MessageEnvelope,
@@ -75,6 +81,7 @@ import {
   type TraceKind,
   type UndecryptableMessageEntry,
   type UndecryptableMessageReason,
+  type UpdateChannelOptions,
   type UserDirectoryEntry,
   type UserDirectoryPage,
   type VerifiedServerCard,
@@ -1629,7 +1636,50 @@ export class CampfireClient {
   }
 
   async listChannels(): Promise<Channel[]> {
-    return this.request<Channel[]>("GET", "/api/v1/channels");
+    const rows = await this.request<Channel[]>("GET", "/api/v1/channels");
+    return rows.map((r) => ({ ...r, is_archived: Boolean(r.is_archived ?? false) }));
+  }
+
+  async createChannel(options: CreateChannelOptions): Promise<Channel> {
+    const payload: Record<string, unknown> = {
+      name: options.name,
+      type: options.type ?? "text",
+      position: options.position ?? 0,
+      is_private: Boolean(options.is_private ?? false),
+      is_listed: Boolean(options.is_listed ?? false),
+      federation_access: options.federation_access ?? "local_only",
+      max_occupants: options.max_occupants ?? 16,
+    };
+    if (options.is_archived) payload.is_archived = true;
+    if (options.theme_tag !== undefined) payload.theme_tag = options.theme_tag;
+    if (options.scene_id !== undefined) payload.scene_id = options.scene_id;
+    if (options.member_ids !== undefined) payload.member_ids = options.member_ids;
+    if (options.creator_device_id !== undefined) {
+      payload.creator_device_id = options.creator_device_id;
+    }
+    const ch = await this.request<Channel>("POST", "/api/v1/channels", { body: payload });
+    return { ...ch, is_archived: Boolean(ch.is_archived ?? false) };
+  }
+
+  async updateChannel(channelId: string, options: UpdateChannelOptions): Promise<Channel> {
+    const payload: Record<string, unknown> = {};
+    if (options.name !== undefined) payload.name = options.name;
+    if (options.is_private !== undefined) payload.is_private = Boolean(options.is_private);
+    if (options.is_archived !== undefined) payload.is_archived = Boolean(options.is_archived);
+    if (options.is_listed !== undefined) payload.is_listed = Boolean(options.is_listed);
+    if (options.position !== undefined) payload.position = options.position;
+    if (options.federation_access !== undefined) {
+      payload.federation_access = options.federation_access;
+    }
+    if (options.theme_tag !== undefined) payload.theme_tag = options.theme_tag;
+    if (options.scene_id !== undefined) payload.scene_id = options.scene_id;
+    if (options.max_occupants !== undefined) payload.max_occupants = options.max_occupants;
+    const ch = await this.request<Channel>(
+      "PATCH",
+      `/api/v1/channels/${encodeURIComponent(channelId)}`,
+      { body: payload },
+    );
+    return { ...ch, is_archived: Boolean(ch.is_archived ?? false) };
   }
 
   private parseDmThread(r: any): DmThread {
@@ -2568,6 +2618,101 @@ export class CampfireClient {
     });
   }
 
+  async importMessagesBatch(
+    channelId: string,
+    options: { epoch: number; items: ImportMessageItem[]; cek?: Uint8Array },
+  ): Promise<ImportBatchResponse> {
+    if (!this.sigKeypair) {
+      throw new CampfireClientError("sigKeypair is required to sign imported messages");
+    }
+    const epoch = options.epoch;
+    if (!Number.isInteger(epoch) || epoch < 1) {
+      throw new RangeError(`epoch must be a positive integer >= 1, got ${epoch}`);
+    }
+    if (!options.items.length || options.items.length > 100) {
+      throw new RangeError(
+        `importMessagesBatch requires 1..100 items, got ${options.items.length}`,
+      );
+    }
+    if (!this.userId) await this.getMe();
+    const cek = options.cek
+      ? Buffer.from(options.cek)
+      : this.getChannelCek(channelId, epoch);
+    if (!cek) {
+      throw new MissingChannelKeyError(`No CEK cached for channel ${channelId} epoch ${epoch}`);
+    }
+    if (cek.length !== crypto.AES256GCM_KEY_LEN) {
+      throw new RangeError(`CEK must be ${crypto.AES256GCM_KEY_LEN} bytes`);
+    }
+
+    const messages: Record<string, unknown>[] = [];
+    for (const item of options.items) {
+      const msgId = item.id ?? randomUUID();
+      const replyToId = item.reply_to_id ?? null;
+      const messageType = item.message_type ?? "default";
+      if (messageType !== "default" && messageType !== "system") {
+        throw new Error(`Invalid imported message_type: ${String(messageType)}`);
+      }
+      let env: MessageEnvelope;
+      if (item.envelope) {
+        env = item.envelope;
+      } else if (typeof item.body === "string") {
+        env = buildTextEnvelope(item.body, {
+          archived_origin: item.archived_origin,
+          attachments: item.attachments,
+        });
+      } else {
+        throw new Error("Each imported item must provide 'envelope' or string 'body'");
+      }
+      const encrypted = crypto.encryptMessage({
+        cek,
+        channelId,
+        objUuid: msgId,
+        authorId: this.userId!,
+        epoch,
+        plaintext: encodeEnvelope(env),
+        replyToId,
+      });
+      if (encrypted.ciphertext.length < 16 || encrypted.ciphertext.length > 65536) {
+        throw new RangeError(
+          `Encrypted ciphertext length ${encrypted.ciphertext.length} outside 16..65536 bytes`,
+        );
+      }
+      const sig = crypto.signMessage(
+        this.sigKeypair.privateKey,
+        encrypted.aad,
+        encrypted.nonce,
+        encrypted.ciphertext,
+      );
+      const wire: Record<string, unknown> = {
+        id: msgId,
+        epoch,
+        reply_to_id: replyToId,
+        message_type: messageType,
+        nonce: crypto.b64Encode(encrypted.nonce),
+        ciphertext: crypto.b64Encode(encrypted.ciphertext),
+        sender_sig: crypto.b64Encode(sig),
+        attachment_ids: item.attachment_ids ? [...item.attachment_ids] : [],
+      };
+      if (item.created_at && item.created_at.trim()) {
+        wire.created_at = item.created_at.trim();
+      }
+      messages.push(wire);
+    }
+
+    return this.request<ImportBatchResponse>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/import-batch`,
+      {
+        body: {
+          sender_device_id: this.deviceId,
+          messages,
+        },
+        retryOn429: true,
+      },
+    );
+  }
+
   async sendToyEvent(
     channelId: string,
     toyEvent: ToyEvent,
@@ -2646,9 +2791,10 @@ export class CampfireClient {
 
   async decryptMessagePayload(
     row: Record<string, any>,
-    options: { requireValidSignature?: boolean } = {},
+    options: { requireValidSignature?: boolean; channelIsArchived?: boolean } = {},
   ): Promise<DecryptedMessage> {
     const requireValidSignature = options.requireValidSignature ?? true;
+    const channelIsArchived = options.channelIsArchived ?? false;
     const channelId = String(row.channel_id);
     const epoch = Number(row.epoch);
     let cek = this.getChannelCek(channelId, epoch);
@@ -2733,18 +2879,20 @@ export class CampfireClient {
         replyToId,
       });
     }
+    const env = parseMessageEnvelope(plaintext);
     return {
       id: msgId,
       channel_id: channelId,
       author_id: authorId,
       sender_device_id: senderDeviceId,
       epoch,
-      envelope: parseMessageEnvelope(plaintext),
+      envelope: env,
       signature_valid: sigValid,
       reply_to_id: replyToId,
       message_type: String(row.message_type ?? "default"),
       created_at: row.created_at ? String(row.created_at) : null,
       edited_at: row.edited_at ? String(row.edited_at) : null,
+      archived_origin: resolveArchivedOrigin(env, channelIsArchived),
     };
   }
 
@@ -2756,6 +2904,7 @@ export class CampfireClient {
     const requireValidSignature = options.requireValidSignature ?? true;
     const skipUndecryptable = options.skipUndecryptable ?? true;
     const autoFetchEnvelopes = options.autoFetchEnvelopes ?? true;
+    const channelIsArchived = options.channelIsArchived ?? false;
 
     const params = new URLSearchParams();
     params.set("paginated", "true");
@@ -2819,7 +2968,9 @@ export class CampfireClient {
         }
       }
       try {
-        out.push(await this.decryptMessagePayload(r, { requireValidSignature }));
+        out.push(
+          await this.decryptMessagePayload(r, { requireValidSignature, channelIsArchived }),
+        );
       } catch (err) {
         if (err instanceof TofuKeyMismatchError) throw err;
         if (!skipUndecryptable) throw err;

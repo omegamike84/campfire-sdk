@@ -456,6 +456,82 @@ export interface CommandSpec {
   options?: CommandOption[];
 }
 
+export type ArchiveSource = "discord" | "matrix";
+export const VALID_ARCHIVE_SOURCES: ReadonlySet<string> = new Set(["discord", "matrix"]);
+
+/**
+ * Original provenance metadata for an imported archived message (stored strictly
+ * inside AES-256-GCM ciphertext).
+ *
+ * Anti-spoofing invariant: callers and UIs MUST only surface `archived_origin`
+ * as an attributed archive origin for channels where `channel.is_archived === true`.
+ * Use `resolveArchivedOrigin()` to enforce this boundary.
+ */
+export interface ArchivedOrigin {
+  source: ArchiveSource;
+  original_author: string;
+  original_author_name?: string | null;
+  original_timestamp?: string | null;
+  original_message_id?: string | null;
+}
+
+export function validateArchivedOrigin(origin: ArchivedOrigin): ArchivedOrigin {
+  if (!VALID_ARCHIVE_SOURCES.has(origin.source)) {
+    throw new Error(`Invalid ArchivedOrigin.source: ${String(origin.source)}`);
+  }
+  if (typeof origin.original_author !== "string" || !origin.original_author.trim()) {
+    throw new Error("ArchivedOrigin.original_author must be a non-empty string");
+  }
+  if (origin.original_author.length > 256) {
+    throw new Error("ArchivedOrigin.original_author must be <= 256 chars");
+  }
+  const out: ArchivedOrigin = {
+    source: origin.source,
+    original_author: origin.original_author,
+  };
+  if (origin.original_author_name !== undefined && origin.original_author_name !== null) {
+    if (origin.original_author_name.length > 256) {
+      throw new Error("ArchivedOrigin.original_author_name must be <= 256 chars");
+    }
+    out.original_author_name = origin.original_author_name;
+  }
+  if (origin.original_timestamp !== undefined && origin.original_timestamp !== null) {
+    if (origin.original_timestamp.length > 64) {
+      throw new Error("ArchivedOrigin.original_timestamp must be <= 64 chars");
+    }
+    out.original_timestamp = origin.original_timestamp;
+  }
+  if (origin.original_message_id !== undefined && origin.original_message_id !== null) {
+    if (origin.original_message_id.length > 256) {
+      throw new Error("ArchivedOrigin.original_message_id must be <= 256 chars");
+    }
+    out.original_message_id = origin.original_message_id;
+  }
+  return out;
+}
+
+export function parseArchivedOrigin(raw: unknown): ArchivedOrigin | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.source !== "string" || typeof obj.original_author !== "string") {
+    return undefined;
+  }
+  try {
+    return validateArchivedOrigin({
+      source: obj.source as ArchiveSource,
+      original_author: obj.original_author,
+      original_author_name:
+        typeof obj.original_author_name === "string" ? obj.original_author_name : undefined,
+      original_timestamp:
+        typeof obj.original_timestamp === "string" ? obj.original_timestamp : undefined,
+      original_message_id:
+        typeof obj.original_message_id === "string" ? obj.original_message_id : undefined,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 export interface MessageEnvelope {
   v: number;
   kind: string;
@@ -466,6 +542,8 @@ export interface MessageEnvelope {
   args?: Record<string, unknown> | string;
   interaction?: Record<string, unknown>;
   toy?: ToyEvent;
+  archived_origin?: ArchivedOrigin;
+  attachments?: Record<string, unknown>[];
   raw?: Record<string, unknown>;
 }
 
@@ -645,6 +723,53 @@ export interface Channel {
   scene_id: string | null;
   theme_tag: string | null;
   is_listed?: boolean;
+  is_archived?: boolean;
+}
+
+export interface CreateChannelOptions {
+  name: string;
+  type?: string;
+  is_private?: boolean;
+  is_archived?: boolean;
+  is_listed?: boolean;
+  position?: number;
+  federation_access?: string;
+  theme_tag?: string | null;
+  scene_id?: string | null;
+  max_occupants?: number;
+  member_ids?: string[];
+  creator_device_id?: string;
+}
+
+export interface UpdateChannelOptions {
+  name?: string;
+  is_private?: boolean;
+  is_archived?: boolean;
+  is_listed?: boolean;
+  position?: number;
+  federation_access?: string;
+  theme_tag?: string | null;
+  scene_id?: string | null;
+  max_occupants?: number;
+}
+
+export interface ImportMessageItem {
+  id?: string;
+  envelope?: MessageEnvelope;
+  body?: string;
+  archived_origin?: ArchivedOrigin;
+  attachments?: Record<string, unknown>[];
+  reply_to_id?: string | null;
+  message_type?: "default" | "system";
+  created_at?: string | null;
+  attachment_ids?: string[];
+}
+
+export interface ImportBatchResponse {
+  channel_id: string;
+  imported_count: number;
+  skipped_duplicate_count: number;
+  imported_ids: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -728,6 +853,22 @@ export interface DecryptedMessage {
   message_type: string;
   created_at: string | null;
   edited_at: string | null;
+  archived_origin?: ArchivedOrigin | null;
+}
+
+/**
+ * Enforce the archive anti-spoofing invariant: `archived_origin` is ONLY
+ * surfaced as attributed provenance when `channelIsArchived === true`.
+ */
+export function resolveArchivedOrigin(
+  messageOrEnvelope: DecryptedMessage | MessageEnvelope,
+  channelIsArchived: boolean,
+): ArchivedOrigin | null {
+  if (!channelIsArchived) return null;
+  if ("envelope" in messageOrEnvelope) {
+    return messageOrEnvelope.archived_origin ?? messageOrEnvelope.envelope.archived_origin ?? null;
+  }
+  return messageOrEnvelope.archived_origin ?? null;
 }
 
 export type UndecryptableMessageReason =
@@ -769,6 +910,8 @@ export interface ListMessagesOptions {
   skipUndecryptable?: boolean;
   /** Default true: attempt one fetchAndUnwrapEnvelopes(channelId, 1) on first missing-epoch row. */
   autoFetchEnvelopes?: boolean;
+  /** Default false: anti-spoofing gate — only surface `archived_origin` when the channel is archived. */
+  channelIsArchived?: boolean;
 }
 
 export interface DmParticipant {
@@ -850,9 +993,22 @@ export function validateCommandSpec(spec: CommandSpec): void {
   }
 }
 
-export function buildTextEnvelope(body: string): MessageEnvelope {
+export function buildTextEnvelope(
+  body: string,
+  options?: {
+    archived_origin?: ArchivedOrigin | null;
+    attachments?: Record<string, unknown>[] | null;
+  },
+): MessageEnvelope {
   if (body.length > MAX_BODY_LEN) throw new Error(`body exceeds ${MAX_BODY_LEN} chars`);
-  return { v: 1, kind: "text", body };
+  const env: MessageEnvelope = { v: 1, kind: "text", body };
+  if (options?.archived_origin) {
+    env.archived_origin = validateArchivedOrigin(options.archived_origin);
+  }
+  if (options?.attachments !== undefined && options?.attachments !== null) {
+    env.attachments = options.attachments.map((a) => ({ ...a }));
+  }
+  return env;
 }
 
 export function buildEmbedEnvelope(embed: Embed, body?: string): MessageEnvelope {
@@ -950,6 +1106,12 @@ export function encodeEnvelope(envelope: MessageEnvelope): Uint8Array {
       data: envelope.toy.data,
     };
   }
+  if (envelope.archived_origin) {
+    out.archived_origin = validateArchivedOrigin(envelope.archived_origin);
+  }
+  if (envelope.attachments !== undefined) {
+    out.attachments = envelope.attachments.map((a) => ({ ...a }));
+  }
   return utf8Encode(JSON.stringify(out));
 }
 
@@ -1041,6 +1203,13 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
         }
       }
     }
+    const archivedOrigin = parseArchivedOrigin(obj.archived_origin);
+    const attachments = Array.isArray(obj.attachments)
+      ? obj.attachments.filter(
+          (a): a is Record<string, unknown> =>
+            Boolean(a && typeof a === "object" && !Array.isArray(a)),
+        )
+      : undefined;
     return {
       v: typeof obj.v === "number" ? obj.v : 1,
       kind: typeof obj.kind === "string" ? obj.kind : "text",
@@ -1053,6 +1222,8 @@ export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
         ? { interaction: obj.interaction as Record<string, unknown> }
         : {}),
       ...(toy ? { toy } : {}),
+      ...(archivedOrigin ? { archived_origin: archivedOrigin } : {}),
+      ...(attachments !== undefined ? { attachments } : {}),
       raw: obj,
     };
   } catch {
