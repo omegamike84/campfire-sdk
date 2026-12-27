@@ -1017,15 +1017,30 @@ console.log("Canonical bytes length:", Buffer.byteLength(canonical, "utf8"));
 
 ---
 
-## 16. Troubleshooting
+## 16. Security Hardening, Scaling Defaults, and Localhost TLS
+
+Phase 9.1 enforces these defaults in both Python and TypeScript:
+
+- **Fail-Closed Signatures:** `decrypt_message_payload` / `decryptMessagePayload` verifies the sender's Hybrid `Ed25519 + ML-DSA-65` signature *before* `HKDF`/`AES-256-GCM` decryption (`require_valid_signature=True` / `requireValidSignature: true` by default). Missing, malformed, or invalid signatures raise `CampfireCryptoError`.
+- **Live `CEK` Rotation:** `CampfireBot` listens for `"cek_envelope_available"` (and keeps `"cek_envelope_created"` as an alias) and requests envelopes with `since_epoch = max_cached_epoch + 1` on forward cache misses.
+- **Chunked `CEK` Uploads & `429` Backoff:** `wrap_and_upload_cek` / `wrapAndUploadCek` splits uploads into batches of `<= 200` envelopes, verifies each device key once per call, flushes `TofuPinStore` once per batch, and honors HTTP `429 Retry-After` (capped at 30s) with exponential backoff.
+- **Aligned Vault AADs & Encrypted Bot Device Labels:** `VaultManager` binds AADs (`campfire-vault-wrap-v1|password`, `campfire-vault-wrap-v1|recovery`, `campfire-device-label-v1|<device_id>`) while keeping legacy `b""` decrypt fallback. Bot device labels are encrypted with `HKDF-SHA384` + `AES-256-GCM` before upload.
+- **Scoped Server TOFU & Transport Read Caps:** Server identity pins are scoped to `server:<base_url>` (migrating legacy `server:identity` entries on exact match). External/default HTTP reads are capped at `2 MiB` (`16 MiB` for `/keys`), and WebSocket frames are capped at `256 KiB`.
+- **Localhost Dev TLS (`tls internal`):** Extract Caddy's local root CA once (`docker compose -f docker-compose.dev.yml cp caddy:/data/caddy/pki/authorities/local/root.crt /tmp/campfire-caddy-root.crt`) and pass `SSL_CERT_FILE=/tmp/campfire-caddy-root.crt` (Python) or `NODE_EXTRA_CA_CERTS=/tmp/campfire-caddy-root.crt` (Node 24+).
+
+---
+
+## 17. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |
 | `401 Unauthorized` | Token is revoked, expired, or bot has no registered device key yet. | Call `GET /api/v1/users/me` and `POST /api/v1/keys/devices` first, or mint a new token. |
 | `403 Forbidden` on channel | Bot does not have a channel grant. | Grant the channel via **Admin Panel → Bots** or `POST /api/v1/admin/bots/{id}/channels/{channel_id}`. |
 | `403 Forbidden` on DM / Friends / Join | Bots cannot access DMs, Friends, or LiveKit voice rooms by design. | Use granted `text` (or message-only `campfire`/`video`) channels. |
+| `403 Forbidden` on `/users` or `/federation/directory` | Bots are blocked from local user listings and peer gossip directories. | Use `GET /api/v1/channels/{id}/keys` for granted channel recipients. |
 | `422 Unprocessable Entity` on `/bots/me/commands` | Command payload exceeds 25 commands, `args_schema` > 4096 bytes, depth > 4, or extra field present. | Use `name`, `description`, and `args_schema` only. Keep schema small and flat. |
+| `503 Service Unavailable` (`Retry-After: 2`) on auth | Server `Argon2id` worker queue is temporarily saturated. | Wait for `Retry-After` seconds and retry the request. |
 | Bot receives ciphertext but cannot decrypt | No `CEK` envelope was wrapped to the bot device yet. | Wait for an active channel member or admin client to rotate/share the channel `CEK`. |
 | `TofuKeyMismatchError` | Server or peer identity key changed after first pin. | Stop the bot. Confirm the key change with the server admin out of band before updating the TOFU pin file. |
-| Message silently ignored by bot | `signature_valid` is `false` (unknown or tampered sender key). | Confirm the sender registered a valid Hybrid PQ device key with `device_self_sig`. |
-| Node.js `ERR_CRYPTO_INVALID_ARG_VALUE` | Node.js is older than 24 or lacks OpenSSL PQ support. | Upgrade to Node.js 24+ and re-run `node --test test/*.test.ts`. |
+| `CampfireCryptoError` on incoming message | `sender_sig` is missing, malformed, or fails `Ed25519 + ML-DSA-65` verification. | Confirm the sender registered a valid Hybrid PQ device key with `device_self_sig`. |
+| Node.js `ERR_CRYPTO_INVALID_ARG_VALUE` | Node.js is older than 24 or lacks OpenSSL PQ support. | Upgrade to Node.js 24+ and re-run `npm test` in `ts/`. |

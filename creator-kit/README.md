@@ -118,7 +118,7 @@ All checks below are enforced identically by `cfroom_cli.py` and Godot's `Cfroom
 
 | Scope | Rule / Limit |
 | :--- | :--- |
-| **Archive format** | Data-only ZIP (`STORED` or `DEFLATED`, unencrypted) |
+| **Archive format** | Data-only ZIP (`STORED` or `DEFLATED`, unencrypted, ZIP64 disallowed, CD/LFH header & `flags` exact match, max `100:1` ratio above `64 KiB`) |
 | **Max compressed size** | `32 MiB` |
 | **Max uncompressed size** | `64 MiB` (enforced against both header and streamed bytes) |
 | **Max entries** | `64` files |
@@ -128,7 +128,7 @@ All checks below are enforced identically by `cfroom_cli.py` and Godot's `Cfroom
 | **`manifest.json`** | Required at root; `renderer` in `{"3d", "2d"}`; `scene_id` matches `^[a-z0-9_]{1,64}$`; `max_occupants` integer in `2..16`; `spawns`, `seats`, `screens`, `audio_zones` each `<= 64` |
 | **GLB v2 header & chunks** | Magic `0x46546C67`, version `2`, exact file length, 4-byte aligned in-bounds chunks (`JSON` first, optional `BIN`) |
 | **GLB URIs** | Zero external `uri` fields on `buffers` or `images` |
-| **GLB geometry & scene caps** | `nodes <= 512`, `meshes <= 256`, `materials <= 32`, `images <= 32`, total triangles `<= 75,000` |
+| **GLB geometry & scene caps** | Strict single-parent tree DAG (no cycles, no shared child nodes, no duplicate/parented scene roots), max tree depth `<= 32`, total instanced nodes `<= 512`, `nodes <= 512`, `meshes <= 256`, `materials <= 32`, `images <= 32`, recursive triangle sum from `scenes[*].nodes` `<= 75,000` (with flat node-mesh fallback on scene-less GLBs) |
 | **GLB image caps** | Each image `<= 2048×2048`, total RGBA8 VRAM (`sum(w * h * 4)`) `<= 64 MiB` |
 | **Tiled `.tmj` dimensions** | `tilewidth == tileheight` in `{16, 32}`, `width <= 128`, `height <= 128` |
 | **Tiled `.tmj` structure** | `layers <= 16` (including nested groups), `tilesets <= 8` |
