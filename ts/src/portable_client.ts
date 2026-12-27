@@ -11,15 +11,19 @@
 import { b64Decode, b64Encode, hexEncode, randomUuid, utf8Decode, utf8Encode } from "./bytes.ts";
 import {
   encodeEnvelope,
+  parseChannelTracesResponse,
   parseHearthSpark,
   parseHearthStatus,
+  parseHearthTrace,
   parseMessageEnvelope,
   parseNotificationPreferences,
   parsePushSubscription,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
+  VALID_TRACE_KINDS,
   type AvatarResult,
   type Channel,
+  type ChannelTracesResponse,
   type CustomEmoji,
   type DecryptedMessage,
   type DeviceKey,
@@ -34,6 +38,7 @@ import {
   type FriendEntry,
   type HearthSpark,
   type HearthStatus,
+  type HearthTrace,
   type IceServerConfig,
   type ListMessagesOptions,
   type LitChannel,
@@ -45,6 +50,7 @@ import {
   type PushTransport,
   type ReadState,
   type ServerInfo,
+  type TraceKind,
   type UndecryptableMessageEntry,
   type UndecryptableMessageReason,
   type UserDirectoryEntry,
@@ -80,6 +86,7 @@ const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024;
 const MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024;
+const MAX_TRACE_BLOB_BYTES = 8 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES = 256 * 1024;
 const CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200;
 
@@ -1899,6 +1906,127 @@ export class CampfirePortableClient {
       "DELETE",
       `/api/v1/push/subscriptions/${encodeURIComponent(subscriptionId)}`,
     );
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 10 Wave 3: Async Hearth Traces & Ember Warmth
+  // ------------------------------------------------------------------
+
+  async listChannelTraces(channelId: string): Promise<ChannelTracesResponse> {
+    const cid = encodeURIComponent(channelId);
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${cid}/traces`,
+    );
+    return parseChannelTracesResponse(raw);
+  }
+
+  async createChannelTrace(
+    channelId: string,
+    params: {
+      traceId: string;
+      surfaceId: string;
+      traceKind: TraceKind;
+      epoch: number;
+      metaNonce: string;
+      metaCiphertext: string;
+      senderSig: string;
+      expectedBlobBytes?: number;
+      ttlHours?: number;
+      senderDeviceId?: string | null;
+    },
+  ): Promise<HearthTrace> {
+    if (!VALID_TRACE_KINDS.has(params.traceKind)) {
+      throw new Error(
+        `Invalid traceKind '${String(params.traceKind)}'; expected one of ${[...VALID_TRACE_KINDS].sort().join(", ")}`,
+      );
+    }
+    validatePositiveInt("epoch", params.epoch);
+    const ttlHours = params.ttlHours ?? 24;
+    validatePositiveInt("ttlHours", ttlHours);
+    const expectedBlobBytes = params.expectedBlobBytes ?? 0;
+    if (!Number.isInteger(expectedBlobBytes) || expectedBlobBytes < 0) {
+      throw new Error(
+        `expectedBlobBytes must be a non-negative integer, got ${String(expectedBlobBytes)}`,
+      );
+    }
+    for (const [name, val] of [
+      ["traceId", params.traceId],
+      ["surfaceId", params.surfaceId],
+      ["metaNonce", params.metaNonce],
+      ["metaCiphertext", params.metaCiphertext],
+      ["senderSig", params.senderSig],
+    ] as const) {
+      if (typeof val !== "string" || !val.trim()) {
+        throw new Error(`${name} must be a non-empty string`);
+      }
+    }
+    const resolvedDeviceId =
+      params.senderDeviceId !== undefined ? params.senderDeviceId : this.deviceId;
+    const body: Record<string, unknown> = {
+      id: params.traceId,
+      surface_id: params.surfaceId,
+      trace_kind: params.traceKind,
+      epoch: params.epoch,
+      sender_device_id: resolvedDeviceId,
+      ttl_hours: ttlHours,
+      meta_nonce: params.metaNonce,
+      meta_ciphertext: params.metaCiphertext,
+      sender_sig: params.senderSig,
+      expected_blob_bytes: expectedBlobBytes,
+    };
+    const cid = encodeURIComponent(channelId);
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${cid}/traces`,
+      { body },
+    );
+    return parseHearthTrace(raw);
+  }
+
+  async uploadTraceBlob(
+    channelId: string,
+    traceId: string,
+    blobCiphertext: Uint8Array,
+  ): Promise<Record<string, any>> {
+    const cid = encodeURIComponent(channelId);
+    const tid = encodeURIComponent(traceId);
+    const headers: Record<string, string> = {
+      ...(this.accessToken ? { authorization: `Bearer ${this.accessToken}` } : {}),
+      "content-type": "application/octet-stream",
+    };
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${cid}/traces/${tid}/blob`,
+      {
+        method: "PUT",
+        headers,
+        body: blobCiphertext as BodyInit,
+      },
+    );
+    if (!res.ok) {
+      throw new PortableClientError(`HTTP ${res.status} uploading trace blob`, res.status);
+    }
+    const text = await res.text();
+    if (!text.trim()) return {};
+    return JSON.parse(text) as Record<string, any>;
+  }
+
+  async downloadTraceBlob(
+    channelId: string,
+    traceId: string,
+    options: { maxBytes?: number } = {},
+  ): Promise<Uint8Array> {
+    const cid = encodeURIComponent(channelId);
+    const tid = encodeURIComponent(traceId);
+    return this.requestBytes("GET", `/api/v1/channels/${cid}/traces/${tid}/blob`, {
+      maxBytes: options.maxBytes ?? MAX_TRACE_BLOB_BYTES,
+    });
+  }
+
+  async deleteChannelTrace(channelId: string, traceId: string): Promise<void> {
+    const cid = encodeURIComponent(channelId);
+    const tid = encodeURIComponent(traceId);
+    await this.requestJson<void>("DELETE", `/api/v1/channels/${cid}/traces/${tid}`);
   }
 
   connectWs(

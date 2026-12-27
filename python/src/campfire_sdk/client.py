@@ -26,10 +26,12 @@ from campfire_sdk import crypto
 from campfire_sdk.models import (
     VALID_PRESENCE_STATES,
     VALID_PUSH_TRANSPORTS,
+    VALID_TRACE_KINDS,
     AvatarPreset,
     AvatarResult,
     CekEnvelope,
     Channel,
+    ChannelTracesResponse,
     CommandSpec,
     CustomEmoji,
     DecryptedMessage,
@@ -54,6 +56,7 @@ from campfire_sdk.models import (
     GuestPassportResponse,
     HearthSpark,
     HearthStatus,
+    HearthTrace,
     IceServerConfig,
     MessageEnvelope,
     MessageHistoryPage,
@@ -67,6 +70,7 @@ from campfire_sdk.models import (
     ServerCard,
     ServerInfo,
     ToyEvent,
+    TraceKind,
     UndecryptableMessageEntry,
     UserDirectoryEntry,
     UserDirectoryPage,
@@ -90,6 +94,7 @@ MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB (2_097_152 bytes)
 MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB for large PQ key directories
 MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024  # 60 MiB cap for encrypted attachments
 MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024  # 4 MiB cap for encrypted previews
+MAX_TRACE_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB cap for encrypted Hearth Trace blobs
 MAX_WS_FRAME_BYTES = 256 * 1024  # 256 KiB (262_144 bytes)
 MAX_RETRY_AFTER_SECONDS = 30.0
 RETRY_BACKOFF_BASE_SECONDS = 0.5
@@ -3432,6 +3437,118 @@ class CampfireClient:
         await self._request(
             "DELETE", f"/api/v1/push/subscriptions/{quote(subscription_id, safe='')}"
         )
+
+    # ------------------------------------------------------------------
+    # Phase 10 Wave 3: Async Hearth Traces & Ember Warmth
+    # ------------------------------------------------------------------
+
+    async def list_channel_traces(self, channel_id: str) -> ChannelTracesResponse:
+        """List active Hearth Traces and Ember Warmth metrics for a channel."""
+        cid = quote(channel_id, safe="")
+        data = (await self._request("GET", f"/api/v1/channels/{cid}/traces")).json()
+        return ChannelTracesResponse.from_dict(data)
+
+    async def create_channel_trace(
+        self,
+        channel_id: str,
+        *,
+        trace_id: str,
+        surface_id: str,
+        trace_kind: TraceKind,
+        epoch: int,
+        meta_nonce: str,
+        meta_ciphertext: str,
+        sender_sig: str,
+        expected_blob_bytes: int = 0,
+        ttl_hours: int = 24,
+        sender_device_id: str | None = None,
+    ) -> HearthTrace:
+        """Create a pre-encrypted, Hybrid PQ-signed Hearth Trace in a channel."""
+        if trace_kind not in VALID_TRACE_KINDS:
+            raise ValueError(
+                f"Invalid trace_kind {trace_kind!r}; "
+                f"expected one of {sorted(VALID_TRACE_KINDS)}"
+            )
+        _validate_positive_int("epoch", epoch)
+        _validate_positive_int("ttl_hours", ttl_hours)
+        if (
+            isinstance(expected_blob_bytes, bool)
+            or not isinstance(expected_blob_bytes, int)
+            or expected_blob_bytes < 0
+        ):
+            raise ValueError(
+                f"expected_blob_bytes must be a non-negative integer, got {expected_blob_bytes!r}"
+            )
+        for name, val in (
+            ("trace_id", trace_id),
+            ("surface_id", surface_id),
+            ("meta_nonce", meta_nonce),
+            ("meta_ciphertext", meta_ciphertext),
+            ("sender_sig", sender_sig),
+        ):
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        resolved_device_id = sender_device_id if sender_device_id is not None else self.device_id
+        body: dict[str, Any] = {
+            "id": trace_id,
+            "surface_id": surface_id,
+            "trace_kind": trace_kind,
+            "epoch": epoch,
+            "sender_device_id": resolved_device_id,
+            "ttl_hours": ttl_hours,
+            "meta_nonce": meta_nonce,
+            "meta_ciphertext": meta_ciphertext,
+            "sender_sig": sender_sig,
+            "expected_blob_bytes": expected_blob_bytes,
+        }
+        cid = quote(channel_id, safe="")
+        data = (
+            await self._request("POST", f"/api/v1/channels/{cid}/traces", json_body=body)
+        ).json()
+        return HearthTrace.from_dict(data)
+
+    async def upload_trace_blob(
+        self,
+        channel_id: str,
+        trace_id: str,
+        blob_ciphertext: bytes,
+    ) -> dict[str, Any]:
+        """Upload raw encrypted octet-stream media blob for a Hearth Trace."""
+        cid = quote(channel_id, safe="")
+        tid = quote(trace_id, safe="")
+        resp = await self._request(
+            "PUT",
+            f"/api/v1/channels/{cid}/traces/{tid}/blob",
+            content=blob_ciphertext,
+            extra_headers={"Content-Type": "application/octet-stream"},
+            retry_on_429=True,
+        )
+        if not resp.content:
+            return {}
+        return dict(resp.json())
+
+    async def download_trace_blob(
+        self,
+        channel_id: str,
+        trace_id: str,
+        *,
+        max_bytes: int = MAX_TRACE_BLOB_BYTES,
+    ) -> bytes:
+        """Download opaque encrypted media blob bytes for a Hearth Trace."""
+        cid = quote(channel_id, safe="")
+        tid = quote(trace_id, safe="")
+        resp = await self._request(
+            "GET",
+            f"/api/v1/channels/{cid}/traces/{tid}/blob",
+            max_response_bytes=max_bytes,
+        )
+        return resp.content
+
+    async def delete_channel_trace(self, channel_id: str, trace_id: str) -> None:
+        """Delete a Hearth Trace from a channel."""
+        cid = quote(channel_id, safe="")
+        tid = quote(trace_id, safe="")
+        await self._request("DELETE", f"/api/v1/channels/{cid}/traces/{tid}")
 
     # ------------------------------------------------------------------
     # Realtime WebSocket (First-Frame Auth Only — NEVER Query-String!)

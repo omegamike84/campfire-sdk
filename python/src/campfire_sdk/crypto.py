@@ -116,6 +116,12 @@ POLL_OPTION_AAD_PREFIX: Final[bytes] = b"campfire-poll-opt-aad-v1|"
 POLL_SIG_DOMAIN: Final[bytes] = b"campfire-poll-sig-v1|"
 SPARK_NOTE_AAD_PREFIX: Final[bytes] = b"campfire-spark-note-v1|"
 SPARK_SIG_DOMAIN: Final[bytes] = b"campfire-spark-sig-v1|"
+TRACE_META_AAD_PREFIX: Final[bytes] = b"campfire-trace-meta-v1|"
+TRACE_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-trace-blob-v1|"
+TRACE_SIG_DOMAIN: Final[bytes] = b"campfire-trace-sig-v1|"
+TRACE_META_MIN_CIPHERTEXT_LEN: Final[int] = AES256GCM_TAG_LEN
+TRACE_META_MAX_CIPHERTEXT_LEN: Final[int] = 4096
+TRACE_AUDIO_MAX_DURATION_MS: Final[int] = 15000
 EMOJI_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-emoji-blob-aad-v1|"
 EMOJI_FEK_AAD_PREFIX: Final[bytes] = b"campfire-emoji-fek-aad-v1|"
 EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
@@ -2546,6 +2552,320 @@ def decrypt_spark_note(
     ):
         raise DecryptionError("spark note payload must be a v=1 JSON object with string 'note'")
     return payload["note"]
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedTrace:
+    """AES-256-GCM encrypted and Hybrid PQ-signed Hearth Trace envelope (+ optional blob)."""
+
+    meta_nonce: bytes  # 12 B
+    meta_ciphertext: bytes  # 16..4096 B
+    sender_sig: bytes  # 3373 B
+    meta_aad: bytes
+    expected_blob_bytes: int
+    blob_nonce: bytes | None = None  # 12 B when raw_media provided
+    blob_ciphertext: bytes | None = None  # raw_media_len + 16 B when raw_media provided
+    blob_aad: bytes | None = None
+    fek: bytes | None = None  # 32 B when raw_media provided
+    blob_sha384: str | None = None  # 96 lowercase hex chars when raw_media provided
+
+
+def _norm_trace_id(value: str | bytes, field_name: str) -> str:
+    raw = _to_utf8_no_pipe(value, field_name)
+    norm = raw.decode("utf-8").lower()
+    if not norm:
+        raise ValueError(f"{field_name} must be non-empty")
+    return norm
+
+
+def _validate_trace_duration_ms(
+    value: Any,
+    *,
+    exc_cls: type[Exception] = ValueError,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise exc_cls(f"duration_ms must be an integer, got {value!r}")
+    if value < 0 or value > TRACE_AUDIO_MAX_DURATION_MS:
+        raise exc_cls(
+            f"duration_ms must be in 0..{TRACE_AUDIO_MAX_DURATION_MS}, got {value}"
+        )
+    return value
+
+
+def build_trace_meta_aad(
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AAD for Hearth Trace encrypted metadata.
+
+    Format: ``campfire-trace-meta-v1|<channel_id>|<trace_id>|<surface_id>|<author_id>|<epoch>``
+    with lowercase UUIDs/IDs, no ``|`` in any field, and ``epoch >= 1``.
+    """
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
+    ch = _norm_trace_id(channel_id, "channel_id").encode("utf-8")
+    tid = _norm_trace_id(trace_id, "trace_id").encode("utf-8")
+    sid = _norm_trace_id(surface_id, "surface_id").encode("utf-8")
+    aid = _norm_trace_id(author_id, "author_id").encode("utf-8")
+    return (
+        TRACE_META_AAD_PREFIX
+        + ch
+        + b"|"
+        + tid
+        + b"|"
+        + sid
+        + b"|"
+        + aid
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_trace_blob_aad(
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+) -> bytes:
+    """Build canonical AAD for a Hearth Trace encrypted media blob.
+
+    Format: ``campfire-trace-blob-v1|<channel_id>|<trace_id>|<surface_id>``
+    with lowercase UUIDs/IDs and no ``|`` in any field.
+    """
+    ch = _norm_trace_id(channel_id, "channel_id").encode("utf-8")
+    tid = _norm_trace_id(trace_id, "trace_id").encode("utf-8")
+    sid = _norm_trace_id(surface_id, "surface_id").encode("utf-8")
+    return TRACE_BLOB_AAD_PREFIX + ch + b"|" + tid + b"|" + sid
+
+
+def encrypt_trace(
+    *,
+    cek: bytes,
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+    meta: dict[str, Any],
+    sender_ik_sig_priv: bytes,
+    raw_media: bytes | None = None,
+    meta_nonce: bytes | None = None,
+    blob_nonce: bytes | None = None,
+    fek: bytes | None = None,
+) -> EncryptedTrace:
+    """Encrypt and Hybrid PQ-sign a Hearth Trace metadata envelope (and optional blob)."""
+    if len(cek) != AES256GCM_KEY_LEN:
+        raise ValueError(f"cek must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
+    if not isinstance(meta, dict):
+        raise TypeError(f"meta must be a dict, got {type(meta).__name__}")
+    meta_obj: dict[str, Any] = dict(meta)
+    if "duration_ms" in meta_obj and meta_obj["duration_ms"] is not None:
+        _validate_trace_duration_ms(meta_obj["duration_ms"], exc_cls=ValueError)
+
+    norm_trace_id = _norm_trace_id(trace_id, "trace_id")
+    meta_aad = build_trace_meta_aad(channel_id, norm_trace_id, surface_id, author_id, epoch)
+
+    out_blob_nonce: bytes | None = None
+    out_blob_ct: bytes | None = None
+    out_blob_aad: bytes | None = None
+    out_fek: bytes | None = None
+    out_blob_sha384: str | None = None
+    expected_blob_bytes = 0
+
+    if raw_media is not None:
+        if not isinstance(raw_media, (bytes, bytearray)):
+            raise TypeError(f"raw_media must be bytes, got {type(raw_media).__name__}")
+        media_bytes = bytes(raw_media)
+        out_fek = os.urandom(AES256GCM_KEY_LEN) if fek is None else fek
+        out_blob_nonce = os.urandom(AES256GCM_NONCE_LEN) if blob_nonce is None else blob_nonce
+        if len(out_fek) != AES256GCM_KEY_LEN:
+            raise ValueError(f"fek must be {AES256GCM_KEY_LEN} bytes, got {len(out_fek)}")
+        if len(out_blob_nonce) != AES256GCM_NONCE_LEN:
+            raise ValueError(
+                f"blob_nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(out_blob_nonce)}"
+            )
+        out_blob_aad = build_trace_blob_aad(channel_id, norm_trace_id, surface_id)
+        out_blob_ct = aead_encrypt(out_fek, out_blob_nonce, media_bytes, out_blob_aad)
+        out_blob_sha384 = hashlib.sha384(media_bytes).hexdigest()
+        expected_blob_bytes = len(out_blob_ct)
+        meta_obj["fek"] = b64_encode(out_fek)
+        meta_obj["blob_nonce"] = b64_encode(out_blob_nonce)
+        meta_obj["blob_sha384"] = out_blob_sha384
+        meta_obj["blob_bytes"] = expected_blob_bytes
+
+    iv = os.urandom(AES256GCM_NONCE_LEN) if meta_nonce is None else meta_nonce
+    if len(iv) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"meta_nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
+    meta_plaintext = json.dumps(meta_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    meta_key = derive_object_key(cek, iv, norm_trace_id)
+    meta_ct = aead_encrypt(meta_key, iv, meta_plaintext, meta_aad)
+    if not (TRACE_META_MIN_CIPHERTEXT_LEN <= len(meta_ct) <= TRACE_META_MAX_CIPHERTEXT_LEN):
+        raise ValueError(
+            f"trace meta_ciphertext must be {TRACE_META_MIN_CIPHERTEXT_LEN}.."
+            f"{TRACE_META_MAX_CIPHERTEXT_LEN} bytes, got {len(meta_ct)}"
+        )
+    sig_input = (
+        meta_aad + b"|" + iv + meta_ct + b"|" + str(expected_blob_bytes).encode("ascii")
+    )
+    sender_sig = sig_sign(
+        sender_ik_sig_priv,
+        sig_input,
+        domain_prefix=TRACE_SIG_DOMAIN,
+    )
+    return EncryptedTrace(
+        meta_nonce=iv,
+        meta_ciphertext=meta_ct,
+        sender_sig=sender_sig,
+        meta_aad=meta_aad,
+        expected_blob_bytes=expected_blob_bytes,
+        blob_nonce=out_blob_nonce,
+        blob_ciphertext=out_blob_ct,
+        blob_aad=out_blob_aad,
+        fek=out_fek,
+        blob_sha384=out_blob_sha384,
+    )
+
+
+def decrypt_trace_meta(
+    *,
+    cek: bytes,
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+    meta_nonce: bytes,
+    meta_ciphertext: bytes,
+    sender_sig: bytes,
+    expected_blob_bytes: int,
+    sender_ik_sig_pub: bytes,
+) -> dict[str, Any]:
+    """Verify Hybrid PQ ``sender_sig`` BEFORE decrypting Hearth Trace metadata (fail-closed)."""
+    if len(cek) != AES256GCM_KEY_LEN:
+        raise DecryptionError(f"cek must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
+    if len(meta_nonce) != AES256GCM_NONCE_LEN:
+        raise DecryptionError(
+            f"trace meta_nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(meta_nonce)}"
+        )
+    if (
+        len(meta_ciphertext) < TRACE_META_MIN_CIPHERTEXT_LEN
+        or len(meta_ciphertext) > TRACE_META_MAX_CIPHERTEXT_LEN
+    ):
+        raise DecryptionError(
+            f"trace meta_ciphertext must be {TRACE_META_MIN_CIPHERTEXT_LEN}.."
+            f"{TRACE_META_MAX_CIPHERTEXT_LEN} bytes, got {len(meta_ciphertext)}"
+        )
+    if len(sender_sig) != HYBRID_SIG_LEN:
+        raise DecryptionError(
+            f"trace sender_sig must be {HYBRID_SIG_LEN} bytes, got {len(sender_sig)}"
+        )
+    if len(sender_ik_sig_pub) != HYBRID_SIG_PUB_LEN:
+        raise DecryptionError(
+            f"sender_ik_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes, got {len(sender_ik_sig_pub)}"
+        )
+    if (
+        isinstance(expected_blob_bytes, bool)
+        or not isinstance(expected_blob_bytes, int)
+        or expected_blob_bytes < 0
+    ):
+        raise DecryptionError(
+            f"expected_blob_bytes must be a non-negative integer, got {expected_blob_bytes!r}"
+        )
+    try:
+        norm_trace_id = _norm_trace_id(trace_id, "trace_id")
+        meta_aad = build_trace_meta_aad(channel_id, norm_trace_id, surface_id, author_id, epoch)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise DecryptionError(str(exc)) from exc
+    sig_input = (
+        meta_aad
+        + b"|"
+        + meta_nonce
+        + meta_ciphertext
+        + b"|"
+        + str(expected_blob_bytes).encode("ascii")
+    )
+    if not sig_verify(
+        sender_ik_sig_pub,
+        sig_input,
+        sender_sig,
+        domain_prefix=TRACE_SIG_DOMAIN,
+    ):
+        raise DecryptionError("Invalid hybrid sender_sig over trace metadata")
+    meta_key = derive_object_key(cek, meta_nonce, norm_trace_id)
+    plaintext = aead_decrypt(meta_key, meta_nonce, meta_ciphertext, meta_aad)
+    try:
+        payload = json.loads(plaintext.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DecryptionError("trace metadata plaintext is not valid UTF-8 JSON") from exc
+    if not isinstance(payload, dict):
+        raise DecryptionError("trace metadata payload must be a JSON object")
+    if "duration_ms" in payload and payload["duration_ms"] is not None:
+        _validate_trace_duration_ms(payload["duration_ms"], exc_cls=DecryptionError)
+    if "blob_bytes" in payload and payload["blob_bytes"] is not None:
+        blob_bytes = payload["blob_bytes"]
+        if isinstance(blob_bytes, bool) or not isinstance(blob_bytes, int):
+            raise DecryptionError("trace metadata blob_bytes must be an integer")
+        if blob_bytes != expected_blob_bytes:
+            raise DecryptionError(
+                f"trace metadata blob_bytes ({blob_bytes}) does not match "
+                f"expected_blob_bytes ({expected_blob_bytes})"
+            )
+    return payload
+
+
+def decrypt_trace_blob(
+    *,
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+    fek: bytes,
+    blob_nonce: bytes,
+    blob_ciphertext: bytes,
+    expected_sha384: str,
+    expected_blob_bytes: int | None = None,
+    duration_ms: int | None = None,
+) -> bytes:
+    """Decrypt a Hearth Trace media blob and verify its SHA-384 digest and size/duration."""
+    if len(fek) != AES256GCM_KEY_LEN:
+        raise DecryptionError(f"fek must be {AES256GCM_KEY_LEN} bytes, got {len(fek)}")
+    if len(blob_nonce) != AES256GCM_NONCE_LEN:
+        raise DecryptionError(
+            f"blob_nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(blob_nonce)}"
+        )
+    if len(blob_ciphertext) < AES256GCM_TAG_LEN:
+        raise DecryptionError("trace blob_ciphertext shorter than 16-byte GCM tag")
+    if expected_blob_bytes is not None:
+        if (
+            isinstance(expected_blob_bytes, bool)
+            or not isinstance(expected_blob_bytes, int)
+            or expected_blob_bytes < 0
+        ):
+            raise DecryptionError(
+                f"expected_blob_bytes must be a non-negative integer, got {expected_blob_bytes!r}"
+            )
+        if len(blob_ciphertext) != expected_blob_bytes:
+            raise DecryptionError(
+                f"trace blob_ciphertext size ({len(blob_ciphertext)}) does not match "
+                f"expected_blob_bytes ({expected_blob_bytes})"
+            )
+    if duration_ms is not None:
+        _validate_trace_duration_ms(duration_ms, exc_cls=DecryptionError)
+    if not isinstance(expected_sha384, str):
+        raise DecryptionError("expected_sha384 must be a 96-char hex string")
+    exp = expected_sha384.strip().lower()
+    if not _HEX_SHA384_LOWER_RE.fullmatch(exp):
+        raise DecryptionError("expected_sha384 must be 96 hex chars")
+    try:
+        blob_aad = build_trace_blob_aad(channel_id, trace_id, surface_id)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise DecryptionError(str(exc)) from exc
+    plaintext = aead_decrypt(fek, blob_nonce, blob_ciphertext, blob_aad)
+    actual = hashlib.sha384(plaintext).hexdigest()
+    if not hmac.compare_digest(actual, exp):
+        raise DecryptionError("Trace blob SHA-384 integrity check failed")
+    return plaintext
 
 
 def build_attachment_aad(

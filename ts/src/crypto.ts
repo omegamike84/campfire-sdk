@@ -87,6 +87,12 @@ export const POLL_OPTION_AAD_PREFIX = Buffer.from("campfire-poll-opt-aad-v1|", "
 export const POLL_SIG_DOMAIN = Buffer.from("campfire-poll-sig-v1|", "utf8");
 export const SPARK_NOTE_AAD_PREFIX = Buffer.from("campfire-spark-note-v1|", "utf8");
 export const SPARK_SIG_DOMAIN = Buffer.from("campfire-spark-sig-v1|", "utf8");
+export const TRACE_META_AAD_PREFIX = Buffer.from("campfire-trace-meta-v1|", "utf8");
+export const TRACE_BLOB_AAD_PREFIX = Buffer.from("campfire-trace-blob-v1|", "utf8");
+export const TRACE_SIG_DOMAIN = Buffer.from("campfire-trace-sig-v1|", "utf8");
+export const TRACE_META_MIN_CIPHERTEXT_LEN = AES256GCM_TAG_LEN;
+export const TRACE_META_MAX_CIPHERTEXT_LEN = 4096;
+export const TRACE_AUDIO_MAX_DURATION_MS = 15000;
 export const EMOJI_BLOB_AAD_PREFIX = Buffer.from("campfire-emoji-blob-aad-v1|", "utf8");
 export const EMOJI_FEK_AAD_PREFIX = Buffer.from("campfire-emoji-fek-aad-v1|", "utf8");
 export const EMOJI_SIG_DOMAIN = Buffer.from("campfire-emoji-sig-v1|", "utf8");
@@ -2107,6 +2113,348 @@ export function decryptSparkNote(params: {
     throw new DecryptionError("spark note payload must be a v=1 JSON object with string 'note'");
   }
   return (parsed as { v: number; note: string }).note;
+}
+
+export interface EncryptedTrace {
+  metaNonce: Buffer; // 12 B
+  metaCiphertext: Buffer; // 16..4096 B
+  senderSig: Buffer; // 3373 B
+  metaAad: Buffer;
+  expectedBlobBytes: number;
+  blobNonce: Buffer | null; // 12 B when rawMedia provided
+  blobCiphertext: Buffer | null; // rawMedia.length + 16 B when rawMedia provided
+  blobAad: Buffer | null;
+  fek: Buffer | null; // 32 B when rawMedia provided
+  blobSha384: string | null; // 96 lowercase hex chars when rawMedia provided
+}
+
+function normTraceId(value: string | Uint8Array, fieldName: string): string {
+  const raw = toUtf8NoPipe(value, fieldName);
+  const norm = raw.toString("utf8").toLowerCase();
+  if (!norm) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return norm;
+}
+
+function validateTraceDurationMs(value: unknown, decryptError: boolean): number {
+  const fail = (msg: string): never => {
+    throw decryptError ? new DecryptionError(msg) : new Error(msg);
+  };
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    fail(`duration_ms must be an integer, got ${String(value)}`);
+  }
+  const n = value as number;
+  if (n < 0 || n > TRACE_AUDIO_MAX_DURATION_MS) {
+    fail(`duration_ms must be in 0..${TRACE_AUDIO_MAX_DURATION_MS}, got ${n}`);
+  }
+  return n;
+}
+
+export function buildTraceMetaAad(
+  channelId: string | Uint8Array,
+  traceId: string | Uint8Array,
+  surfaceId: string | Uint8Array,
+  authorId: string | Uint8Array,
+  epoch: number,
+): Buffer {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be an integer >= 1, got ${String(epoch)}`);
+  }
+  const ch = Buffer.from(normTraceId(channelId, "channel_id"), "utf8");
+  const tid = Buffer.from(normTraceId(traceId, "trace_id"), "utf8");
+  const sid = Buffer.from(normTraceId(surfaceId, "surface_id"), "utf8");
+  const aid = Buffer.from(normTraceId(authorId, "author_id"), "utf8");
+  return Buffer.concat([
+    TRACE_META_AAD_PREFIX,
+    ch,
+    PIPE_BYTE,
+    tid,
+    PIPE_BYTE,
+    sid,
+    PIPE_BYTE,
+    aid,
+    PIPE_BYTE,
+    Buffer.from(String(epoch), "ascii"),
+  ]);
+}
+
+export function buildTraceBlobAad(
+  channelId: string | Uint8Array,
+  traceId: string | Uint8Array,
+  surfaceId: string | Uint8Array,
+): Buffer {
+  const ch = Buffer.from(normTraceId(channelId, "channel_id"), "utf8");
+  const tid = Buffer.from(normTraceId(traceId, "trace_id"), "utf8");
+  const sid = Buffer.from(normTraceId(surfaceId, "surface_id"), "utf8");
+  return Buffer.concat([TRACE_BLOB_AAD_PREFIX, ch, PIPE_BYTE, tid, PIPE_BYTE, sid]);
+}
+
+export function encryptTrace(params: {
+  cek: Uint8Array;
+  channelId: string | Uint8Array;
+  traceId: string | Uint8Array;
+  surfaceId: string | Uint8Array;
+  authorId: string | Uint8Array;
+  epoch: number;
+  meta: Record<string, unknown>;
+  senderIkSigPriv: Uint8Array;
+  rawMedia?: Uint8Array | null;
+  metaNonce?: Uint8Array;
+  blobNonce?: Uint8Array;
+  fek?: Uint8Array;
+}): EncryptedTrace {
+  if (params.cek.length !== AES256GCM_KEY_LEN) {
+    throw new Error(`cek must be ${AES256GCM_KEY_LEN} bytes, got ${params.cek.length}`);
+  }
+  if (!params.meta || typeof params.meta !== "object" || Array.isArray(params.meta)) {
+    throw new TypeError("meta must be a plain object");
+  }
+  const metaObj: Record<string, unknown> = { ...params.meta };
+  if (metaObj.duration_ms !== undefined && metaObj.duration_ms !== null) {
+    validateTraceDurationMs(metaObj.duration_ms, false);
+  }
+
+  const normTid = normTraceId(params.traceId, "trace_id");
+  const metaAad = buildTraceMetaAad(
+    params.channelId,
+    normTid,
+    params.surfaceId,
+    params.authorId,
+    params.epoch,
+  );
+
+  let outBlobNonce: Buffer | null = null;
+  let outBlobCt: Buffer | null = null;
+  let outBlobAad: Buffer | null = null;
+  let outFek: Buffer | null = null;
+  let outBlobSha384: string | null = null;
+  let expectedBlobBytes = 0;
+
+  if (params.rawMedia !== undefined && params.rawMedia !== null) {
+    if (!(params.rawMedia instanceof Uint8Array)) {
+      throw new TypeError("rawMedia must be a Uint8Array");
+    }
+    const mediaBytes = Buffer.from(
+      params.rawMedia.buffer,
+      params.rawMedia.byteOffset,
+      params.rawMedia.byteLength,
+    );
+    outFek = params.fek ? Buffer.from(params.fek) : nodeCrypto.randomBytes(AES256GCM_KEY_LEN);
+    outBlobNonce = params.blobNonce
+      ? Buffer.from(params.blobNonce)
+      : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+    if (outFek.length !== AES256GCM_KEY_LEN) {
+      throw new Error(`fek must be ${AES256GCM_KEY_LEN} bytes, got ${outFek.length}`);
+    }
+    if (outBlobNonce.length !== AES256GCM_NONCE_LEN) {
+      throw new Error(
+        `blobNonce must be ${AES256GCM_NONCE_LEN} bytes, got ${outBlobNonce.length}`,
+      );
+    }
+    outBlobAad = buildTraceBlobAad(params.channelId, normTid, params.surfaceId);
+    outBlobCt = aeadEncrypt(outFek, outBlobNonce, mediaBytes, outBlobAad);
+    outBlobSha384 = nodeCrypto.createHash("sha384").update(mediaBytes).digest("hex");
+    expectedBlobBytes = outBlobCt.length;
+    metaObj.fek = b64Encode(outFek);
+    metaObj.blob_nonce = b64Encode(outBlobNonce);
+    metaObj.blob_sha384 = outBlobSha384;
+    metaObj.blob_bytes = expectedBlobBytes;
+  }
+
+  const metaNonce = params.metaNonce
+    ? Buffer.from(params.metaNonce)
+    : nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+  if (metaNonce.length !== AES256GCM_NONCE_LEN) {
+    throw new Error(`metaNonce must be ${AES256GCM_NONCE_LEN} bytes, got ${metaNonce.length}`);
+  }
+  const metaPlaintext = Buffer.from(JSON.stringify(metaObj), "utf8");
+  const metaKey = deriveObjectKey(params.cek, metaNonce, normTid);
+  const metaCiphertext = aeadEncrypt(metaKey, metaNonce, metaPlaintext, metaAad);
+  if (
+    metaCiphertext.length < TRACE_META_MIN_CIPHERTEXT_LEN ||
+    metaCiphertext.length > TRACE_META_MAX_CIPHERTEXT_LEN
+  ) {
+    throw new Error(
+      `trace metaCiphertext must be ${TRACE_META_MIN_CIPHERTEXT_LEN}..${TRACE_META_MAX_CIPHERTEXT_LEN} bytes, got ${metaCiphertext.length}`,
+    );
+  }
+  const sigInput = Buffer.concat([
+    metaAad,
+    PIPE_BYTE,
+    metaNonce,
+    metaCiphertext,
+    PIPE_BYTE,
+    Buffer.from(String(expectedBlobBytes), "ascii"),
+  ]);
+  const senderSig = sigSign(params.senderIkSigPriv, sigInput, TRACE_SIG_DOMAIN);
+  return {
+    metaNonce,
+    metaCiphertext,
+    senderSig,
+    metaAad,
+    expectedBlobBytes,
+    blobNonce: outBlobNonce,
+    blobCiphertext: outBlobCt,
+    blobAad: outBlobAad,
+    fek: outFek,
+    blobSha384: outBlobSha384,
+  };
+}
+
+export function decryptTraceMeta(params: {
+  cek: Uint8Array;
+  channelId: string | Uint8Array;
+  traceId: string | Uint8Array;
+  surfaceId: string | Uint8Array;
+  authorId: string | Uint8Array;
+  epoch: number;
+  metaNonce: Uint8Array;
+  metaCiphertext: Uint8Array;
+  senderSig: Uint8Array;
+  expectedBlobBytes: number;
+  senderIkSigPub: Uint8Array;
+}): Record<string, unknown> {
+  if (params.cek.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`cek must be ${AES256GCM_KEY_LEN} bytes, got ${params.cek.length}`);
+  }
+  if (params.metaNonce.length !== AES256GCM_NONCE_LEN) {
+    throw new DecryptionError(
+      `trace metaNonce must be ${AES256GCM_NONCE_LEN} bytes, got ${params.metaNonce.length}`,
+    );
+  }
+  if (
+    params.metaCiphertext.length < TRACE_META_MIN_CIPHERTEXT_LEN ||
+    params.metaCiphertext.length > TRACE_META_MAX_CIPHERTEXT_LEN
+  ) {
+    throw new DecryptionError(
+      `trace metaCiphertext must be ${TRACE_META_MIN_CIPHERTEXT_LEN}..${TRACE_META_MAX_CIPHERTEXT_LEN} bytes, got ${params.metaCiphertext.length}`,
+    );
+  }
+  if (params.senderSig.length !== HYBRID_SIG_LEN) {
+    throw new DecryptionError(
+      `trace senderSig must be ${HYBRID_SIG_LEN} bytes, got ${params.senderSig.length}`,
+    );
+  }
+  if (params.senderIkSigPub.length !== HYBRID_SIG_PUB_LEN) {
+    throw new DecryptionError(
+      `senderIkSigPub must be ${HYBRID_SIG_PUB_LEN} bytes, got ${params.senderIkSigPub.length}`,
+    );
+  }
+  if (!Number.isInteger(params.expectedBlobBytes) || params.expectedBlobBytes < 0) {
+    throw new DecryptionError(
+      `expectedBlobBytes must be a non-negative integer, got ${String(params.expectedBlobBytes)}`,
+    );
+  }
+  let normTid: string;
+  let metaAad: Buffer;
+  try {
+    normTid = normTraceId(params.traceId, "trace_id");
+    metaAad = buildTraceMetaAad(
+      params.channelId,
+      normTid,
+      params.surfaceId,
+      params.authorId,
+      params.epoch,
+    );
+  } catch (err) {
+    throw new DecryptionError(err instanceof Error ? err.message : String(err));
+  }
+  const sigInput = Buffer.concat([
+    metaAad,
+    PIPE_BYTE,
+    params.metaNonce,
+    params.metaCiphertext,
+    PIPE_BYTE,
+    Buffer.from(String(params.expectedBlobBytes), "ascii"),
+  ]);
+  if (!sigVerify(params.senderIkSigPub, sigInput, params.senderSig, TRACE_SIG_DOMAIN)) {
+    throw new DecryptionError("Invalid hybrid sender_sig over trace metadata");
+  }
+  const metaKey = deriveObjectKey(params.cek, params.metaNonce, normTid);
+  const plaintext = aeadDecrypt(metaKey, params.metaNonce, params.metaCiphertext, metaAad);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(plaintext.toString("utf8"));
+  } catch {
+    throw new DecryptionError("trace metadata plaintext is not valid UTF-8 JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new DecryptionError("trace metadata payload must be a JSON object");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.duration_ms !== undefined && obj.duration_ms !== null) {
+    validateTraceDurationMs(obj.duration_ms, true);
+  }
+  if (obj.blob_bytes !== undefined && obj.blob_bytes !== null) {
+    if (typeof obj.blob_bytes !== "number" || !Number.isInteger(obj.blob_bytes)) {
+      throw new DecryptionError("trace metadata blob_bytes must be an integer");
+    }
+    if (obj.blob_bytes !== params.expectedBlobBytes) {
+      throw new DecryptionError(
+        `trace metadata blob_bytes (${obj.blob_bytes}) does not match expectedBlobBytes (${params.expectedBlobBytes})`,
+      );
+    }
+  }
+  return obj;
+}
+
+export function decryptTraceBlob(params: {
+  channelId: string | Uint8Array;
+  traceId: string | Uint8Array;
+  surfaceId: string | Uint8Array;
+  fek: Uint8Array;
+  blobNonce: Uint8Array;
+  blobCiphertext: Uint8Array;
+  expectedSha384: string;
+  expectedBlobBytes?: number;
+  durationMs?: number;
+}): Buffer {
+  if (params.fek.length !== AES256GCM_KEY_LEN) {
+    throw new DecryptionError(`fek must be ${AES256GCM_KEY_LEN} bytes, got ${params.fek.length}`);
+  }
+  if (params.blobNonce.length !== AES256GCM_NONCE_LEN) {
+    throw new DecryptionError(
+      `blobNonce must be ${AES256GCM_NONCE_LEN} bytes, got ${params.blobNonce.length}`,
+    );
+  }
+  if (params.blobCiphertext.length < AES256GCM_TAG_LEN) {
+    throw new DecryptionError("trace blobCiphertext shorter than 16-byte GCM tag");
+  }
+  if (params.expectedBlobBytes !== undefined) {
+    if (!Number.isInteger(params.expectedBlobBytes) || params.expectedBlobBytes < 0) {
+      throw new DecryptionError(
+        `expectedBlobBytes must be a non-negative integer, got ${String(params.expectedBlobBytes)}`,
+      );
+    }
+    if (params.blobCiphertext.length !== params.expectedBlobBytes) {
+      throw new DecryptionError(
+        `trace blobCiphertext size (${params.blobCiphertext.length}) does not match expectedBlobBytes (${params.expectedBlobBytes})`,
+      );
+    }
+  }
+  if (params.durationMs !== undefined) {
+    validateTraceDurationMs(params.durationMs, true);
+  }
+  if (typeof params.expectedSha384 !== "string") {
+    throw new DecryptionError("expectedSha384 must be a 96-char hex string");
+  }
+  const exp = params.expectedSha384.trim().toLowerCase();
+  if (!HEX_SHA384_LOWER_RE.test(exp)) {
+    throw new DecryptionError("expectedSha384 must be 96 hex chars");
+  }
+  let blobAad: Buffer;
+  try {
+    blobAad = buildTraceBlobAad(params.channelId, params.traceId, params.surfaceId);
+  } catch (err) {
+    throw new DecryptionError(err instanceof Error ? err.message : String(err));
+  }
+  const plaintext = aeadDecrypt(params.fek, params.blobNonce, params.blobCiphertext, blobAad);
+  const actual = nodeCrypto.createHash("sha384").update(plaintext).digest("hex");
+  if (!timingSafeHexEqual(actual, exp)) {
+    throw new DecryptionError("Trace blob SHA-384 integrity check failed");
+  }
+  return plaintext;
 }
 
 export function buildEmojiBlobAad(

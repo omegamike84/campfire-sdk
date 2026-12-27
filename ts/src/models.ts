@@ -1335,3 +1335,77 @@ export function parsePushSubscription(raw: Record<string, any>): PushSubscriptio
         : null,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 10 Wave 3: Async Hearth Traces & Ember Warmth Models
+// ---------------------------------------------------------------------------
+
+export type TraceKind = "pin_note" | "pin_image" | "audio_postcard";
+export const VALID_TRACE_KINDS: ReadonlySet<string> = new Set([
+  "pin_note",
+  "pin_image",
+  "audio_postcard",
+]);
+
+export interface HearthTrace {
+  trace_id: string;
+  channel_id: string;
+  surface_id: string;
+  author_id: string;
+  trace_kind: string;
+  epoch: number;
+  sender_device_id: string | null;
+  ttl_hours: number;
+  meta_nonce: string;
+  meta_ciphertext: string;
+  sender_sig: string;
+  expected_blob_bytes: number;
+  blob_uploaded: boolean;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface ChannelTracesResponse {
+  channel_id: string;
+  ember_warmth: number;
+  ember_tier: string;
+  traces: HearthTrace[];
+}
+
+export function parseHearthTrace(raw: Record<string, any>): HearthTrace {
+  return {
+    trace_id: String(raw.id ?? raw.trace_id),
+    channel_id: String(raw.channel_id ?? ""),
+    surface_id: String(raw.surface_id ?? ""),
+    author_id: String(raw.author_id ?? raw.user_id ?? ""),
+    trace_kind: String(raw.trace_kind ?? ""),
+    epoch: Number(raw.epoch ?? 1),
+    sender_device_id:
+      raw.sender_device_id !== null && raw.sender_device_id !== undefined
+        ? String(raw.sender_device_id)
+        : null,
+    ttl_hours: Number(raw.ttl_hours ?? 24),
+    meta_nonce: String(raw.meta_nonce ?? ""),
+    meta_ciphertext: String(raw.meta_ciphertext ?? ""),
+    sender_sig: String(raw.sender_sig ?? ""),
+    expected_blob_bytes: Number(raw.expected_blob_bytes ?? 0),
+    blob_uploaded: Boolean(raw.blob_uploaded ?? false),
+    expires_at: String(raw.expires_at ?? ""),
+    created_at: String(raw.created_at ?? ""),
+  };
+}
+
+export function parseChannelTracesResponse(
+  raw: Record<string, any>,
+): ChannelTracesResponse {
+  return {
+    channel_id: String(raw.channel_id),
+    ember_warmth: Number(raw.ember_warmth ?? 0),
+    ember_tier: String(raw.ember_tier ?? "cold"),
+    traces: Array.isArray(raw.traces)
+      ? raw.traces
+          .filter((t: unknown): t is Record<string, any> => Boolean(t && typeof t === "object"))
+          .map(parseHearthTrace)
+      : [],
+  };
+}

@@ -1589,3 +1589,80 @@ class PushSubscription:
                 str(data["last_used_at"]) if data.get("last_used_at") is not None else None
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 Wave 3: Async Hearth Traces & Ember Warmth Models
+# ---------------------------------------------------------------------------
+
+TraceKind = Literal["pin_note", "pin_image", "audio_postcard"]
+VALID_TRACE_KINDS: frozenset[str] = frozenset({"pin_note", "pin_image", "audio_postcard"})
+
+
+@dataclass(frozen=True, slots=True)
+class HearthTrace:
+    """Async Hearth Trace anchored to a channel surface (zero-knowledge encrypted)."""
+
+    trace_id: str
+    channel_id: str
+    surface_id: str
+    author_id: str
+    trace_kind: str
+    epoch: int
+    sender_device_id: str | None = None
+    ttl_hours: int = 24
+    meta_nonce: str = ""
+    meta_ciphertext: str = ""
+    sender_sig: str = ""
+    expected_blob_bytes: int = 0
+    blob_uploaded: bool = False
+    expires_at: str = ""
+    created_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HearthTrace:
+        raw_id = data.get("id") if data.get("id") is not None else data.get("trace_id")
+        return cls(
+            trace_id=str(raw_id),
+            channel_id=str(data.get("channel_id") or ""),
+            surface_id=str(data.get("surface_id") or ""),
+            author_id=str(data.get("author_id") or data.get("user_id") or ""),
+            trace_kind=str(data.get("trace_kind") or ""),
+            epoch=int(data.get("epoch", 1)),
+            sender_device_id=(
+                str(data["sender_device_id"])
+                if data.get("sender_device_id") is not None
+                else None
+            ),
+            ttl_hours=int(data.get("ttl_hours", 24)),
+            meta_nonce=str(data.get("meta_nonce") or ""),
+            meta_ciphertext=str(data.get("meta_ciphertext") or ""),
+            sender_sig=str(data.get("sender_sig") or ""),
+            expected_blob_bytes=int(data.get("expected_blob_bytes", 0)),
+            blob_uploaded=bool(data.get("blob_uploaded", False)),
+            expires_at=str(data.get("expires_at") or ""),
+            created_at=str(data.get("created_at") or ""),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelTracesResponse:
+    """Snapshot returned by ``GET /api/v1/channels/{channel_id}/traces``."""
+
+    channel_id: str
+    ember_warmth: float = 0.0
+    ember_tier: str = "cold"
+    traces: tuple[HearthTrace, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ChannelTracesResponse:
+        return cls(
+            channel_id=str(data["channel_id"]),
+            ember_warmth=float(data.get("ember_warmth", 0.0)),
+            ember_tier=str(data.get("ember_tier", "cold")),
+            traces=tuple(
+                HearthTrace.from_dict(t)
+                for t in data.get("traces", ())
+                if isinstance(t, Mapping)
+            ),
+        )
