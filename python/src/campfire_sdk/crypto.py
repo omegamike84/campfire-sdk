@@ -2572,7 +2572,15 @@ class EncryptedTrace:
 
 def _norm_trace_id(value: str | bytes, field_name: str) -> str:
     raw = _to_utf8_no_pipe(value, field_name)
-    norm = raw.decode("utf-8").lower()
+    norm = raw.decode("utf-8").strip().lower()
+    if not norm:
+        raise ValueError(f"{field_name} must be non-empty")
+    return norm
+
+
+def _norm_trace_surface_id(value: str | bytes, field_name: str = "surface_id") -> str:
+    raw = _to_utf8_no_pipe(value, field_name)
+    norm = raw.decode("utf-8").strip()
     if not norm:
         raise ValueError(f"{field_name} must be non-empty")
     return norm
@@ -2602,13 +2610,13 @@ def build_trace_meta_aad(
     """Build canonical AAD for Hearth Trace encrypted metadata.
 
     Format: ``campfire-trace-meta-v1|<channel_id>|<trace_id>|<surface_id>|<author_id>|<epoch>``
-    with lowercase UUIDs/IDs, no ``|`` in any field, and ``epoch >= 1``.
+    with lowercase UUIDs, exact-case ``surface_id``, no ``|`` in any field, and ``epoch >= 1``.
     """
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
         raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
     ch = _norm_trace_id(channel_id, "channel_id").encode("utf-8")
     tid = _norm_trace_id(trace_id, "trace_id").encode("utf-8")
-    sid = _norm_trace_id(surface_id, "surface_id").encode("utf-8")
+    sid = _norm_trace_surface_id(surface_id, "surface_id").encode("utf-8")
     aid = _norm_trace_id(author_id, "author_id").encode("utf-8")
     return (
         TRACE_META_AAD_PREFIX
@@ -2632,11 +2640,11 @@ def build_trace_blob_aad(
     """Build canonical AAD for a Hearth Trace encrypted media blob.
 
     Format: ``campfire-trace-blob-v1|<channel_id>|<trace_id>|<surface_id>``
-    with lowercase UUIDs/IDs and no ``|`` in any field.
+    with lowercase UUIDs, exact-case ``surface_id``, and no ``|`` in any field.
     """
     ch = _norm_trace_id(channel_id, "channel_id").encode("utf-8")
     tid = _norm_trace_id(trace_id, "trace_id").encode("utf-8")
-    sid = _norm_trace_id(surface_id, "surface_id").encode("utf-8")
+    sid = _norm_trace_surface_id(surface_id, "surface_id").encode("utf-8")
     return TRACE_BLOB_AAD_PREFIX + ch + b"|" + tid + b"|" + sid
 
 
@@ -2690,8 +2698,8 @@ def encrypt_trace(
         out_blob_ct = aead_encrypt(out_fek, out_blob_nonce, media_bytes, out_blob_aad)
         out_blob_sha384 = hashlib.sha384(media_bytes).hexdigest()
         expected_blob_bytes = len(out_blob_ct)
-        meta_obj["fek"] = b64_encode(out_fek)
-        meta_obj["blob_nonce"] = b64_encode(out_blob_nonce)
+        meta_obj["fek_b64"] = b64_encode(out_fek)
+        meta_obj["blob_nonce_b64"] = b64_encode(out_blob_nonce)
         meta_obj["blob_sha384"] = out_blob_sha384
         meta_obj["blob_bytes"] = expected_blob_bytes
 

@@ -8,9 +8,11 @@ import re
 import socket
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from campfire_sdk.bridge.types import (
@@ -96,69 +98,338 @@ class BoundedEchoDeduplicator:
         return len(self._seen)
 
 
+_UNSPECIFIED_V4_NETWORK = ipaddress.ip_network("0.0.0.0/8")
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+_TEREDO_NETWORK = ipaddress.ip_network("2001:0000::/32")
+_SIXTOFOUR_NETWORK = ipaddress.ip_network("2002::/16")
+_OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+_CLOUD_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "cookie"})
+
+
+def _normalize_hostname(host: str) -> str:
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return cleaned.rstrip(".")
+
+
+def _has_control_or_whitespace(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    """Return normalized ``(scheme, host, port)`` origin tuple for strict comparison."""
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    host = _normalize_hostname(parsed.hostname or "")
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _strip_cross_origin_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    if not headers:
+        return headers
+    return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_REDIRECT_HEADERS}
+
+
+def _unwrap_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr.sixtofour is not None:
+            return addr.sixtofour
+        if addr in _NAT64_WELL_KNOWN_NETWORK:
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if addr.teredo is not None:
+            return addr.teredo[1]
+    return addr
+
+
+def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Parse POSIX ``inet_aton``-style obfuscated IPv4 literals (decimal, octal, hex, short)."""
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    if not all(_OBFUSCATED_IPV4_PART_RE.fullmatch(part) for part in parts):
+        return None
+
+    values: list[int] = []
+    for part in parts:
+        if part.startswith(("0x", "0X")):
+            values.append(int(part, 16))
+        elif len(part) > 1 and part.startswith("0"):
+            values.append(int(part, 8))
+        else:
+            values.append(int(part, 10))
+
+    if len(values) == 1:
+        if not (0 <= values[0] <= 0xFFFFFFFF):
+            return None
+        packed = values[0]
+    elif len(values) == 2:
+        if not (0 <= values[0] <= 0xFF and 0 <= values[1] <= 0xFFFFFF):
+            return None
+        packed = (values[0] << 24) | values[1]
+    elif len(values) == 3:
+        if not (0 <= values[0] <= 0xFF and 0 <= values[1] <= 0xFF and 0 <= values[2] <= 0xFFFF):
+            return None
+        packed = (values[0] << 24) | (values[1] << 16) | values[2]
+    else:
+        if not all(0 <= val <= 0xFF for val in values):
+            return None
+        packed = (values[0] << 24) | (values[1] << 16) | (values[2] << 8) | values[3]
+
+    return ipaddress.IPv4Address(packed)
+
+
+def _parse_literal_ip(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if "%" in host:
+        raise BridgeError("Rejected attachment URL containing IPv6 zone identifier (%)")
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return _parse_obfuscated_ipv4(host)
+
+
 def is_ip_disallowed_for_ssrf(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool = False,
 ) -> bool:
-    """Return ``True`` for private, loopback, link-local, metadata, or reserved IPs."""
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+    """Return ``True`` for metadata, link-local, unspecified, transition, or private IPs.
+
+    Cloud metadata, link-local (``169.254.0.0/16``, ``fe80::/10``), unspecified
+    (``0.0.0.0/8``, ``::/128``), multicast, reserved, NAT64, Teredo, and 6to4
+    addresses remain blocked even when ``allow_private=True``.
+    """
+    if isinstance(addr, ipaddress.IPv6Address) and (
+        addr in _NAT64_WELL_KNOWN_NETWORK
+        or addr in _NAT64_LOCAL_USE_NETWORK
+        or addr in _TEREDO_NETWORK
+        or addr in _SIXTOFOUR_NETWORK
+    ):
+        return True
+
+    unwrapped = _unwrap_ip(addr)
+    if (
+        unwrapped in _CLOUD_METADATA_IPS
+        or unwrapped.is_link_local
+        or unwrapped.is_multicast
+        or unwrapped.is_reserved
+        or unwrapped.is_unspecified
+        or (isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _UNSPECIFIED_V4_NETWORK)
+    ):
+        return True
+
+    if allow_private:
+        return False
+
     return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
+        unwrapped.is_loopback
+        or (isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _CGNAT_NETWORK)
+        or unwrapped.is_private
     )
 
 
-def validate_external_url(url: str, *, allow_private: bool = False) -> str:
-    """Validate URL scheme and reject private/loopback/link-local/metadata destinations."""
+def validate_and_resolve_external_url(
+    url: str,
+    *,
+    allow_private: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Validate URL against SSRF policy and return ``(url, pinned_ips)``.
+
+    Callers performing outbound HTTP requests should pin TCP connections to
+    ``pinned_ips`` while preserving the original hostname for ``Host`` and TLS SNI.
+    """
     if not isinstance(url, str) or not url.strip():
         raise BridgeError("Attachment URL must be non-empty")
     cleaned = url.strip()
-    parsed = urlsplit(cleaned)
-    if parsed.scheme not in ("https", "http"):
+    if _has_control_or_whitespace(cleaned):
+        raise BridgeError("Rejected attachment URL containing control characters or whitespace")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise BridgeError(f"Malformed attachment URL: {exc}") from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
         raise BridgeError(f"Rejected unsupported URL scheme: {parsed.scheme!r}")
-    if parsed.username or parsed.password:
+    if parsed.fragment:
+        raise BridgeError("Rejected attachment URL containing fragment (#)")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise BridgeError("Rejected URL containing embedded credentials")
-    host = parsed.hostname
-    if not host:
+    raw_host = parsed.hostname
+    if not raw_host:
         raise BridgeError("Attachment URL missing hostname")
-
-    if allow_private:
-        return cleaned
-
     try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        literal = None
+        port = parsed.port
+    except ValueError as exc:
+        raise BridgeError("Rejected attachment URL with invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise BridgeError("Rejected attachment URL with invalid port")
+    norm_host = _normalize_hostname(raw_host)
+    if not norm_host:
+        raise BridgeError("Attachment URL missing hostname")
+    if "%" in norm_host:
+        raise BridgeError("Rejected attachment URL containing IPv6 zone identifier (%)")
 
+    literal = _parse_literal_ip(norm_host)
     if literal is not None:
-        if is_ip_disallowed_for_ssrf(literal):
-            raise BridgeError(f"Rejected disallowed IP address for attachment download: {host}")
-        return cleaned
+        if is_ip_disallowed_for_ssrf(literal, allow_private=allow_private):
+            raise BridgeError(f"Rejected disallowed IP address for attachment download: {raw_host}")
+        return cleaned, (str(_unwrap_ip(literal)),)
 
+    lookup_port = port if port is not None else (443 if scheme == "https" else 80)
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+        infos = socket.getaddrinfo(norm_host, lookup_port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        raise BridgeError(f"Failed to resolve attachment host {host!r}: {exc}") from exc
+        raise BridgeError(f"Failed to resolve attachment host {raw_host!r}: {exc}") from exc
 
     if not infos:
-        raise BridgeError(f"No IP addresses resolved for attachment host {host!r}")
+        raise BridgeError(f"No IP addresses resolved for attachment host {raw_host!r}")
 
+    pinned_ips: list[str] = []
+    seen_ips: set[str] = set()
     for info in infos:
         sockaddr = info[4]
-        ip_str = sockaddr[0]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0])
+        base_ip = ip_str.split("%", 1)[0]
         try:
-            addr = ipaddress.ip_address(ip_str)
+            addr = ipaddress.ip_address(base_ip)
         except ValueError as exc:
             raise BridgeError(f"Invalid resolved IP {ip_str!r}") from exc
-        if is_ip_disallowed_for_ssrf(addr):
+        if is_ip_disallowed_for_ssrf(addr, allow_private=allow_private):
             raise BridgeError(
-                f"Rejected attachment host {host!r} resolving to disallowed IP {ip_str}"
+                f"Rejected attachment host {raw_host!r} resolving to disallowed IP {ip_str}"
             )
-    return cleaned
+        canon = str(_unwrap_ip(addr))
+        if canon not in seen_ips:
+            seen_ips.add(canon)
+            pinned_ips.append(canon)
+    if not pinned_ips:
+        raise BridgeError(f"No valid IP addresses resolved for attachment host {raw_host!r}")
+    return cleaned, tuple(pinned_ips)
+
+
+def validate_external_url(url: str, *, allow_private: bool = False) -> str:
+    """Validate URL scheme and reject disallowed IP/metadata/obfuscated destinations."""
+    validated, _ = validate_and_resolve_external_url(url, allow_private=allow_private)
+    return validated
+
+
+class _HttpCoreAsyncByteStream(httpx.AsyncByteStream):
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._stream:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Connects TCP strictly to pre-validated IPs to eliminate DNS-rebinding TOCTOU."""
+
+    def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
+        self._expected_host = _normalize_hostname(expected_host)
+        self._pinned_ips = pinned_ips
+        self._delegate = httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        norm_host = _normalize_hostname(host)
+        if norm_host != self._expected_host:
+            raise httpcore.ConnectError(
+                f"DNS-pinning guard refused unexpected host {host!r}"
+            )
+        if not self._pinned_ips:
+            raise httpcore.ConnectError(
+                f"DNS-pinning guard has no validated IP addresses for {host!r}"
+            )
+        last_exc: Exception | None = None
+        for ip in self._pinned_ips:
+            try:
+                return await self._delegate.connect_tcp(
+                    ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Unix sockets are forbidden by SSRF policy")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._delegate.sleep(seconds)
+
+
+class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
+    """httpx transport pinning connections to resolved IPs while preserving Host/SNI."""
+
+    def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=True),
+            network_backend=_PinnedAsyncNetworkBackend(expected_host, pinned_ips),
+            max_connections=4,
+            max_keepalive_connections=2,
+            keepalive_expiry=10.0,
+            retries=0,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,  # type: ignore[arg-type]
+            extensions=request.extensions,
+        )
+        resp = await self._pool.handle_async_request(req)
+        return httpx.Response(
+            status_code=resp.status,
+            headers=resp.headers,
+            stream=_HttpCoreAsyncByteStream(resp.stream),
+            extensions=resp.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
 
 
 async def download_external_attachment(
@@ -170,26 +441,46 @@ async def download_external_attachment(
     headers: Mapping[str, str] | None = None,
     timeout: float = 15.0,
 ) -> bytes:
-    """SSRF-safe bounded attachment downloader (streams chunks and checks redirects)."""
+    """SSRF-safe bounded attachment downloader with DNS pinning and redirect header stripping."""
     if max_bytes < 1:
         raise ValueError("max_bytes must be >= 1")
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
     current_url = url
-    try:
-        for _ in range(MAX_SSRF_REDIRECTS + 1):
-            validated = validate_external_url(current_url, allow_private=allow_private)
+    current_headers: dict[str, str] | None = dict(headers) if headers else None
+    for _ in range(MAX_SSRF_REDIRECTS + 1):
+        validated, pinned_ips = validate_and_resolve_external_url(
+            current_url, allow_private=allow_private
+        )
+        parsed = urlsplit(validated)
+        expected_host = _normalize_hostname(parsed.hostname or "")
+        if client is not None:
+            http = client
+            owns_hop_client = False
+        else:
+            http = httpx.AsyncClient(
+                transport=_PinnedAsyncTransport(expected_host, pinned_ips),
+                timeout=timeout,
+                follow_redirects=False,
+            )
+            owns_hop_client = True
+        try:
             async with http.stream(
                 "GET",
                 validated,
-                headers=dict(headers) if headers else None,
+                headers=current_headers,
                 follow_redirects=False,
             ) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("Location")
                     if not location:
                         raise BridgeError("Redirect response missing Location header")
-                    current_url = urljoin(validated, location)
+                    next_url = urljoin(validated, location)
+                    try:
+                        same_origin = _origin_tuple(next_url) == _origin_tuple(validated)
+                    except ValueError:
+                        same_origin = False
+                    if not same_origin:
+                        current_headers = _strip_cross_origin_headers(current_headers)
+                    current_url = next_url
                     continue
                 resp.raise_for_status()
                 content_len = resp.headers.get("Content-Length")
@@ -209,10 +500,10 @@ async def download_external_attachment(
                         raise BridgeError(f"Attachment download exceeded {max_bytes} bytes")
                     chunks.append(chunk)
                 return b"".join(chunks)
-        raise BridgeError("Too many redirects while downloading attachment")
-    finally:
-        if owns_client:
-            await http.aclose()
+        finally:
+            if owns_hop_client:
+                await http.aclose()
+    raise BridgeError("Too many redirects while downloading attachment")
 
 
 MessageCallback = Callable[[ExternalMessage], Awaitable[None]]

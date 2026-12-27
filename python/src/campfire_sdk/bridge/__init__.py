@@ -17,6 +17,7 @@ from campfire_sdk.bridge.base import (
     is_ip_disallowed_for_ssrf,
     neutralize_mass_mentions,
     sanitize_bridge_text,
+    validate_and_resolve_external_url,
     validate_external_url,
 )
 from campfire_sdk.bridge.runner import BridgeRunner
@@ -51,5 +52,6 @@ __all__ = [
     "load_bridge_config",
     "neutralize_mass_mentions",
     "sanitize_bridge_text",
+    "validate_and_resolve_external_url",
     "validate_external_url",
 ]

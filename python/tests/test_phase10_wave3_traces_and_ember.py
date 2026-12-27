@@ -88,11 +88,11 @@ def test_trace_aad_builders_canonical_and_validation() -> None:
         CH_ID.upper(), TRACE_ID.upper(), "CAMPFIRE-Table-North", AUTHOR_ID.upper(), 5
     )
     assert meta_aad == (
-        f"campfire-trace-meta-v1|{CH_ID}|{TRACE_ID}|campfire-table-north|{AUTHOR_ID}|5".encode()
+        f"campfire-trace-meta-v1|{CH_ID}|{TRACE_ID}|CAMPFIRE-Table-North|{AUTHOR_ID}|5".encode()
     )
 
     blob_aad = build_trace_blob_aad(CH_ID.upper(), TRACE_ID.upper(), "CAMPFIRE-Table-North")
-    assert blob_aad == f"campfire-trace-blob-v1|{CH_ID}|{TRACE_ID}|campfire-table-north".encode()
+    assert blob_aad == f"campfire-trace-blob-v1|{CH_ID}|{TRACE_ID}|CAMPFIRE-Table-North".encode()
 
     for bad_epoch in (0, -1, True, False, "1"):
         with pytest.raises(ValueError, match="epoch"):
@@ -125,7 +125,7 @@ def test_pin_note_roundtrip_and_wire_contract() -> None:
         cek=cek,
         channel_id=CH_ID.upper(),
         trace_id=TRACE_ID.upper(),
-        surface_id=SURFACE_ID.upper(),
+        surface_id=SURFACE_ID,
         author_id=AUTHOR_ID.upper(),
         epoch=3,
         meta=meta,
@@ -231,8 +231,8 @@ def test_media_trace_roundtrip_pin_image_and_audio_postcard(
         channel_id=CH_ID,
         trace_id=TRACE_ID,
         surface_id=SURFACE_ID,
-        fek=_b64d(dec_meta["fek"]),
-        blob_nonce=_b64d(dec_meta["blob_nonce"]),
+        fek=_b64d(dec_meta["fek_b64"]),
+        blob_nonce=_b64d(dec_meta["blob_nonce_b64"]),
         blob_ciphertext=enc.blob_ciphertext,
         expected_sha384=dec_meta["blob_sha384"],
         expected_blob_bytes=enc.expected_blob_bytes,
@@ -706,7 +706,7 @@ def test_cross_language_python_to_ts_trace_decrypt_parity() -> None:
         "cek": _b64(cek),
         "channelId": CH_ID,
         "traceId": TRACE_ID,
-        "surfaceId": SURFACE_ID.upper(),
+        "surfaceId": SURFACE_ID,
         "authorId": AUTHOR_ID.upper(),
         "epoch": 9,
         "metaNonce": _b64(enc.meta_nonce),
@@ -737,8 +737,8 @@ def test_cross_language_python_to_ts_trace_decrypt_parity() -> None:
         "  channelId: d.channelId,"
         "  traceId: d.traceId,"
         "  surfaceId: d.surfaceId,"
-        "  fek: b(meta.fek),"
-        "  blobNonce: b(meta.blob_nonce),"
+        "  fek: b(meta.fek_b64),"
+        "  blobNonce: b(meta.blob_nonce_b64),"
         "  blobCiphertext: b(d.blobCiphertext),"
         "  expectedSha384: meta.blob_sha384,"
         "  expectedBlobBytes: d.expectedBlobBytes,"

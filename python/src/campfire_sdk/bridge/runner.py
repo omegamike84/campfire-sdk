@@ -163,14 +163,17 @@ class BridgeRunner:
             reason = str(payload.get("reason") or "").strip().lower()
             excl_user = str(payload.get("excluded_user_id") or "").strip().lower()
             excl_dev = str(payload.get("excluded_device_id") or "").strip().lower()
-            is_self = bool(
-                (excl_user and self_user and excl_user == self_user)
-                or (excl_dev and self_dev and excl_dev == self_dev)
-            )
-            if is_self or (reason == "bot_removed" and not excl_user and not excl_dev):
-                if channel_id and norm_cid in self._by_channel and not (
-                    excl_dev and self_dev and excl_dev == self_dev
-                ):
+            is_self_dev = bool(excl_dev and self_dev and excl_dev == self_dev)
+            is_self_user = bool(excl_user and self_user and excl_user == self_user)
+            if is_self_dev or (
+                is_self_user
+                and reason
+                in ("device_revoked", "user_banned", "ban", "member_deleted", "identity_reset")
+            ):
+                self._deactivate_all(reason=reason or "cek_rotation_required")
+                return True
+            if is_self_user or (reason == "bot_removed" and not excl_user and not excl_dev):
+                if channel_id and norm_cid in self._by_channel:
                     self._deactivate_channel(channel_id, reason=reason or "cek_rotation_required")
                 elif not channel_id:
                     self._deactivate_all(reason=reason or "cek_rotation_required")

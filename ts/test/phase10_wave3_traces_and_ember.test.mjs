@@ -39,11 +39,11 @@ test("trace constants and canonical AAD validation", () => {
 
   assert.deepEqual(
     buildTraceMetaAad(CH_ID.toUpperCase(), TRACE_ID.toUpperCase(), "CAMPFIRE-Table-North", AUTHOR_ID.toUpperCase(), 5),
-    Buffer.from(`campfire-trace-meta-v1|${CH_ID}|${TRACE_ID}|campfire-table-north|${AUTHOR_ID}|5`, "utf8"),
+    Buffer.from(`campfire-trace-meta-v1|${CH_ID}|${TRACE_ID}|CAMPFIRE-Table-North|${AUTHOR_ID}|5`, "utf8"),
   );
   assert.deepEqual(
     buildTraceBlobAad(CH_ID.toUpperCase(), TRACE_ID.toUpperCase(), "CAMPFIRE-Table-North"),
-    Buffer.from(`campfire-trace-blob-v1|${CH_ID}|${TRACE_ID}|campfire-table-north`, "utf8"),
+    Buffer.from(`campfire-trace-blob-v1|${CH_ID}|${TRACE_ID}|CAMPFIRE-Table-North`, "utf8"),
   );
 
   for (const badEpoch of [0, -1, 1.5]) {
@@ -71,7 +71,7 @@ test("trace E2EE round-trips for pin_note, pin_image, and audio_postcard", () =>
     cek,
     channelId: CH_ID.toUpperCase(),
     traceId: TRACE_ID.toUpperCase(),
-    surfaceId: SURFACE_ID.toUpperCase(),
+    surfaceId: SURFACE_ID,
     authorId: AUTHOR_ID.toUpperCase(),
     epoch: 3,
     meta: noteMeta,
@@ -152,8 +152,8 @@ test("trace E2EE round-trips for pin_note, pin_image, and audio_postcard", () =>
       channelId: CH_ID,
       traceId: TRACE_ID,
       surfaceId: SURFACE_ID,
-      fek: b64Decode(String(meta.fek)),
-      blobNonce: b64Decode(String(meta.blob_nonce)),
+      fek: b64Decode(String(meta.fek_b64)),
+      blobNonce: b64Decode(String(meta.blob_nonce_b64)),
       blobCiphertext: enc.blobCiphertext,
       expectedSha384: String(meta.blob_sha384),
       expectedBlobBytes: enc.expectedBlobBytes,

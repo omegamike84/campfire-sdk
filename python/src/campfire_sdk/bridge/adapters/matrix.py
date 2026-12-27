@@ -16,6 +16,7 @@ from campfire_sdk.bridge.base import (
     BridgeAdapter,
     BridgeError,
     MessageCallback,
+    _origin_tuple,
     download_external_attachment,
     format_bridged_body,
     sanitize_bridge_text,
@@ -357,10 +358,11 @@ class MatrixBridgeAdapter(BridgeAdapter):
             target_url = self.mxc_to_download_url(attachment.extra["mxc_url"])
         if not target_url:
             return None
+        same_origin = _origin_tuple(target_url) == _origin_tuple(self.homeserver_url)
         return await download_external_attachment(
             target_url,
             client=self._http,
             max_bytes=limit,
             allow_private=self.allow_private_attachment_urls,
-            headers=self._auth_headers(),
+            headers=self._auth_headers() if same_origin else None,
         )

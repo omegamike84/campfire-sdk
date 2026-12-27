@@ -633,7 +633,7 @@ async def test_discord_adapter_parse_loop_filter_and_send() -> None:
         assert msg.external_handle == "carol"
         assert msg.attachments[0].filename == "pic.png"
 
-        sent_id = await adapter.send_to_external("222", "Alice", "hello @everyone")
+        sent_id = await adapter.send_to_external("123456789012345678", "Alice", "hello @everyone")
         assert sent_id == "999"
         assert captured[0]["allowed_mentions"] == {"parse": []}
         assert "[at]everyone" in captured[0]["content"]

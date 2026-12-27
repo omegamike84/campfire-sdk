@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -25,6 +26,7 @@ DEFAULT_DISCORD_API_BASE = "https://discord.com/api/v10"
 DEFAULT_DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 DISCORD_MAX_CONTENT_LEN = 2000
 DISCORD_INTENTS_GUILD_MESSAGES = (1 << 9) | (1 << 15)  # GUILD_MESSAGES | MESSAGE_CONTENT
+_DISCORD_SNOWFLAKE_RE = re.compile(r"^[0-9]{15,22}$")
 
 
 class DiscordBridgeAdapter(BridgeAdapter):
@@ -218,6 +220,8 @@ class DiscordBridgeAdapter(BridgeAdapter):
         if len(content) > DISCORD_MAX_CONTENT_LEN:
             content = content[:DISCORD_MAX_CONTENT_LEN]
 
+        if not isinstance(room_id, str) or not _DISCORD_SNOWFLAKE_RE.fullmatch(room_id):
+            raise BridgeError(f"Invalid Discord room_id snowflake: {room_id!r}")
         url = f"{self.api_base_url}/channels/{room_id}/messages"
         payload: dict[str, Any] = {
             "content": content,

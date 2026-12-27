@@ -2130,7 +2130,16 @@ export interface EncryptedTrace {
 
 function normTraceId(value: string | Uint8Array, fieldName: string): string {
   const raw = toUtf8NoPipe(value, fieldName);
-  const norm = raw.toString("utf8").toLowerCase();
+  const norm = raw.toString("utf8").trim().toLowerCase();
+  if (!norm) {
+    throw new Error(`${fieldName} must be non-empty`);
+  }
+  return norm;
+}
+
+function normTraceSurfaceId(value: string | Uint8Array, fieldName = "surface_id"): string {
+  const raw = toUtf8NoPipe(value, fieldName);
+  const norm = raw.toString("utf8").trim();
   if (!norm) {
     throw new Error(`${fieldName} must be non-empty`);
   }
@@ -2163,7 +2172,7 @@ export function buildTraceMetaAad(
   }
   const ch = Buffer.from(normTraceId(channelId, "channel_id"), "utf8");
   const tid = Buffer.from(normTraceId(traceId, "trace_id"), "utf8");
-  const sid = Buffer.from(normTraceId(surfaceId, "surface_id"), "utf8");
+  const sid = Buffer.from(normTraceSurfaceId(surfaceId, "surface_id"), "utf8");
   const aid = Buffer.from(normTraceId(authorId, "author_id"), "utf8");
   return Buffer.concat([
     TRACE_META_AAD_PREFIX,
@@ -2186,7 +2195,7 @@ export function buildTraceBlobAad(
 ): Buffer {
   const ch = Buffer.from(normTraceId(channelId, "channel_id"), "utf8");
   const tid = Buffer.from(normTraceId(traceId, "trace_id"), "utf8");
-  const sid = Buffer.from(normTraceId(surfaceId, "surface_id"), "utf8");
+  const sid = Buffer.from(normTraceSurfaceId(surfaceId, "surface_id"), "utf8");
   return Buffer.concat([TRACE_BLOB_AAD_PREFIX, ch, PIPE_BYTE, tid, PIPE_BYTE, sid]);
 }
 
@@ -2256,8 +2265,8 @@ export function encryptTrace(params: {
     outBlobCt = aeadEncrypt(outFek, outBlobNonce, mediaBytes, outBlobAad);
     outBlobSha384 = nodeCrypto.createHash("sha384").update(mediaBytes).digest("hex");
     expectedBlobBytes = outBlobCt.length;
-    metaObj.fek = b64Encode(outFek);
-    metaObj.blob_nonce = b64Encode(outBlobNonce);
+    metaObj.fek_b64 = b64Encode(outFek);
+    metaObj.blob_nonce_b64 = b64Encode(outBlobNonce);
     metaObj.blob_sha384 = outBlobSha384;
     metaObj.blob_bytes = expectedBlobBytes;
   }
