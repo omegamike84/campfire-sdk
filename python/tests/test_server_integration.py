@@ -33,7 +33,9 @@ from sqlalchemy.pool import StaticPool  # noqa: E402
 from campfire_sdk import (  # noqa: E402
     CampfireBot,
     CampfireClient,
+    MfaRequiredError,
     ToyEvent,
+    bip39,
     build_command_envelope,
     crypto,
     load_or_generate_bot_keys,
@@ -674,5 +676,118 @@ async def test_pager_friend_lifecycle_and_read_states_integration(tmp_path: Path
         finally:
             await alice.close()
             await bob.close()
+    finally:
+        sqlite_db.dispose()
+
+
+async def test_human_onboarding_bip39_new_device_mfa_and_claim(tmp_path: Path) -> None:
+    sqlite_db = _SqliteTestDb()
+    settings = Settings(
+        _env_file=None,
+        secret_key="77" * 32,
+        dev_mode=False,
+        community_name="SDK Onboarding Integration Test",
+        home_domain="camp.local",
+        require_invite=True,
+        uploads_dir=tmp_path / "uploads",
+        livekit_api_key="campfire-sdk-onboard-lk-key",
+        livekit_api_secret="campfire-sdk-onboard-livekit-secret-not-placeholder-32ch",
+        livekit_public_url="wss://camp.local/livekit",
+    )
+    app = create_app(
+        settings=settings,
+        session_factory=sqlite_db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+        ws_hub=AppWsHub(),
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    mnemonic = bip39.generate_mnemonic_24()
+    assert len(mnemonic.split(" ")) == 24
+    assert bip39.validate_mnemonic_24(mnemonic) is True
+    assert bip39.validate_mnemonic_24(mnemonic.replace(" ", "  ").upper()) is True
+    spot = bip39.pick_spot_check_indices(3)
+    assert len(spot) == 3 and spot == sorted(set(spot))
+
+    try:
+        invite_code = f"INV-{secrets.token_urlsafe(12)}"
+        with sqlite_db.sync_session() as db:
+            db.add(
+                Invite(
+                    id=uuid4(),
+                    code_hash=hash_invite_code(invite_code),
+                    code_prefix=invite_code_prefix(invite_code),
+                    grants_role="owner",
+                    max_uses=1,
+                )
+            )
+            db.commit()
+
+        # 1. Register via invite code + BIP-39 24-word recovery key
+        async with CampfireClient("http://campfire.local", transport=transport) as owner:
+            reg = await owner.register(
+                username="founder",
+                display_name="Founder",
+                password="super-strong-password-2026!",
+                recovery_key=mnemonic,
+                invite_code=invite_code,
+                device_label="Primary Desktop",
+            )
+            assert reg["user"]["username"] == "founder"
+
+            # Enroll TOTP MFA and grab a backup code
+            enroll = (await owner._request("POST", "/api/v1/auth/mfa/enroll")).json()
+            from campfire_server.security.totp import compute_totp
+
+            code = compute_totp(enroll["secret_b32"], int(__import__("time").time()) // 30)
+            confirm = (
+                await owner._request(
+                    "POST",
+                    "/api/v1/auth/mfa/confirm",
+                    json_body={
+                        "pending_enrollment_token": enroll["pending_enrollment_token"],
+                        "totp_code": code,
+                    },
+                )
+            ).json()
+            backup_code = confirm["backup_codes"][0]
+
+            # 2. Second device (pager) hits MfaRequiredError then logs in w/ backup_code + new dev
+            async with CampfireClient("http://campfire.local", transport=transport) as pager:
+                with pytest.raises(MfaRequiredError):
+                    await pager.login(
+                        username="founder",
+                        password="super-strong-password-2026!",
+                        register_device_if_new=True,
+                        device_label="Campfire Pager",
+                    )
+                sess = await pager.login(
+                    username="founder",
+                    password="super-strong-password-2026!",
+                    backup_code=backup_code,
+                    register_device_if_new=True,
+                    device_label="Campfire Pager",
+                )
+                assert sess["device_id"] == pager.device_id
+                assert pager.sig_keypair is not None and pager.kem_keypair is not None
+
+            # 3. Admin provisions pending_claim account -> user claims via client.claim_account
+            prov = (
+                await owner._request(
+                    "POST",
+                    "/api/v1/admin/users/provision",
+                    json_body={"username": "newcomer", "display_name": "Newcomer"},
+                )
+            ).json()
+            claim_token = prov["claim_token"]
+            async with CampfireClient("http://campfire.local", transport=transport) as claimed:
+                cmn = bip39.generate_mnemonic_24()
+                csess = await claimed.claim_account(
+                    claim_token=claim_token,
+                    password="claimed-user-password-2026!",
+                    recovery_key=cmn,
+                    device_label="Campfire Pager Claimed",
+                )
+                assert csess["user"]["username"] == "newcomer"
     finally:
         sqlite_db.dispose()

@@ -1,11 +1,12 @@
 """Campfire open-source E2EE Client & Bot SDK (Apache-2.0)."""
 
-from campfire_sdk import crypto
+from campfire_sdk import bip39, crypto
 from campfire_sdk.bot import BotContext, CampfireBot, parse_slash_text
 from campfire_sdk.client import (
     BotKeyBundle,
     CampfireClient,
     CampfireClientError,
+    MfaRequiredError,
     MissingChannelKeyError,
     TofuKeyMismatchError,
     TofuPinStore,
@@ -120,6 +121,7 @@ __all__ = [
     "IceServerConfig",
     "ListedRoomSummary",
     "MessageEnvelope",
+    "MfaRequiredError",
     "MissingChannelKeyError",
     "NexusDirectoryResponse",
     "NexusEdge",
@@ -137,6 +139,7 @@ __all__ = [
     "UserPublic",
     "VerifiedServerCard",
     "WellKnownServerInfo",
+    "bip39",
     "build_command_envelope",
     "build_embed_envelope",
     "build_interactive_envelope",

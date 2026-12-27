@@ -9,7 +9,7 @@
  * Apache-2.0 License.
  */
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -54,6 +54,7 @@ import {
   type VerifiedServerCard,
   type WellKnownServerInfo,
 } from "./models.ts";
+import type { CampfireCryptoProvider } from "./provider.ts";
 
 const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
@@ -321,6 +322,195 @@ export class MissingChannelKeyError extends CampfireClientError {
     super(message);
     this.name = "MissingChannelKeyError";
   }
+}
+
+export class MfaRequiredError extends CampfireClientError {
+  readonly mfaRequired = true;
+  readonly status = 401;
+
+  constructor(message = "Multi-factor authentication code required") {
+    super(message);
+    this.name = "MfaRequiredError";
+  }
+}
+
+/** Create a `CampfireCryptoProvider` backed by Node 24+ native OpenSSL (`./crypto.ts`). */
+export function createNodeCryptoProvider(): CampfireCryptoProvider {
+  return {
+    async randomBytes(length) {
+      return new Uint8Array(randomBytes(length));
+    },
+    async sha256(data) {
+      return new Uint8Array(createHash("sha256").update(data).digest());
+    },
+    async sha384(data) {
+      return new Uint8Array(createHash("sha384").update(data).digest());
+    },
+    async aeadEncrypt(key, nonce, plaintext, aad) {
+      return crypto.aeadEncrypt(key, nonce, plaintext, aad ?? new Uint8Array(0));
+    },
+    async aeadDecrypt(key, nonce, ciphertext, aad) {
+      return crypto.aeadDecrypt(key, nonce, ciphertext, aad ?? new Uint8Array(0));
+    },
+    async sigKeygen() {
+      return crypto.sigKeygen();
+    },
+    async sigPublicFromPrivate(ikSigPriv) {
+      return crypto.sigPublicFromPrivate(ikSigPriv);
+    },
+    async kemKeygen() {
+      return crypto.kemKeygen();
+    },
+    async kemPublicFromPrivate(dkKemPriv) {
+      return crypto.kemPublicFromPrivate(dkKemPriv);
+    },
+    async kemEncapsulate(dkKemPub) {
+      const res = crypto.kemEncapsulate(dkKemPub);
+      return { ciphertext: res.ciphertext, sharedSecret: res.sharedSecret };
+    },
+    async kemDecapsulate(dkKemPriv, kemCiphertext) {
+      return crypto.kemDecapsulate(dkKemPriv, kemCiphertext);
+    },
+    async hybridSign(ikSigPriv, domain, message) {
+      return crypto.sigSign(ikSigPriv, message, domain);
+    },
+    async hybridVerify(ikSigPub, domain, message, signature) {
+      return crypto.sigVerify(ikSigPub, message, signature, domain);
+    },
+    async sigFingerprintSha384(ikSigPub) {
+      return crypto.sigFingerprintSha384(ikSigPub);
+    },
+    async derivePasswordKeys(password, salt, params) {
+      return crypto.derivePasswordKeys(
+        password,
+        salt,
+        params?.memoryKib,
+        params?.timeCost,
+        params?.parallelism,
+      );
+    },
+    async deriveRecoveryKeys(recoveryKey, salt, params) {
+      return crypto.deriveRecoveryKeys(
+        recoveryKey,
+        salt,
+        params?.memoryKib,
+        params?.timeCost,
+        params?.parallelism,
+      );
+    },
+    async signDeviceSelfSig(ikSigPriv, deviceId, ikSigPub, dkKemPub) {
+      return crypto.signDeviceSelfSig(ikSigPriv, deviceId, ikSigPub, dkKemPub);
+    },
+    async verifyDeviceSelfSig(ikSigPub, deviceId, dkKemPub, signature) {
+      return crypto.verifyDeviceSelfSig(deviceId, ikSigPub, dkKemPub, signature);
+    },
+    async wrapCekEnvelope(params) {
+      return crypto.wrapCekEnvelope(params);
+    },
+    async unwrapCekEnvelope(params) {
+      return crypto.unwrapCekEnvelope(params);
+    },
+    async encryptMessage(params) {
+      return crypto.encryptMessage({
+        cek: params.cek,
+        channelId: params.channelId,
+        objUuid: params.objUuid,
+        authorId: params.authorId,
+        epoch: params.epoch,
+        plaintext: params.plaintext,
+        replyToId: params.replyToId ?? null,
+        nonce: params.nonce,
+      });
+    },
+    async decryptMessage(params) {
+      return crypto.decryptMessage({
+        cek: params.cek,
+        channelId: params.channelId,
+        objUuid: params.objUuid,
+        authorId: params.authorId,
+        epoch: params.epoch,
+        nonce: params.nonce,
+        ciphertext: params.ciphertext,
+        replyToId: params.replyToId ?? null,
+      });
+    },
+    async signMessage(ikSigPriv, aad, nonce, ciphertext) {
+      return crypto.signMessage(ikSigPriv, aad, nonce, ciphertext);
+    },
+    async verifyMessageSignature(ikSigPub, aad, nonce, ciphertext, signature) {
+      return crypto.verifyMessageSig(ikSigPub, aad, nonce, ciphertext, signature);
+    },
+    async deriveMek(cek, channelId, epoch) {
+      return crypto.deriveMek(cek, channelId, epoch);
+    },
+    async encryptAttachmentBlob(params) {
+      const res = crypto.encryptAttachmentBlob({
+        plaintext: params.plaintext,
+        channelId: params.channelId,
+        attachmentId: params.attachmentId,
+        isPreview: params.isPreview,
+        fileKey: params.fileKey,
+        nonce: params.nonce,
+      });
+      return {
+        fileKey: res.fileKey,
+        nonce: res.nonce,
+        ciphertext: res.ciphertext,
+        sha384Hex: res.sha384,
+      };
+    },
+    async decryptAttachmentBlob(params) {
+      return crypto.decryptAttachmentBlob({
+        ciphertext: params.ciphertext,
+        channelId: params.channelId,
+        attachmentId: params.attachmentId,
+        fileKey: params.fileKey,
+        nonce: params.nonce,
+        isPreview: params.isPreview,
+        expectedSha384: params.expectedSha384Hex,
+      });
+    },
+    async encryptP2pSignal(params) {
+      return crypto.encryptP2pSignal(params);
+    },
+    async decryptP2pSignal(params) {
+      return crypto.decryptP2pSignal(params);
+    },
+    async wrapVault(key, plaintext, aad) {
+      return crypto.VaultManager.wrapVault(key, plaintext, aad);
+    },
+    async unwrapVault(key, blob, aad) {
+      return crypto.VaultManager.unwrapVault(key, blob, aad);
+    },
+    async encryptDeviceLabel(key, deviceId, label) {
+      return crypto.VaultManager.encryptDeviceLabel(key, deviceId, label);
+    },
+    async decryptDeviceLabel(key, deviceId, blob) {
+      return crypto.VaultManager.decryptDeviceLabel(key, deviceId, blob);
+    },
+    async encodeP2pChunk(params) {
+      return crypto.encryptP2pChunk({
+        fileKey: params.fileKey,
+        transferId: params.transferId,
+        chunkIndex: params.chunkIndex,
+        plaintextChunk: params.plaintext,
+        isFinal: params.isFinal,
+        nonce: params.nonce,
+      });
+    },
+    async decodeP2pChunk(params) {
+      const res = crypto.decryptP2pChunk({
+        fileKey: params.fileKey,
+        transferId: params.transferId,
+        frame: params.frame,
+        expectedIndex: params.expectedChunkIndex,
+      });
+      return {
+        plaintext: res.plaintext,
+        isFinal: res.flags === crypto.P2P_FLAG_FINAL,
+      };
+    },
+  };
 }
 
 export function validateWsUrl(wsUrl: string): string {
@@ -1739,6 +1929,269 @@ export class CampfireClient {
         this.setChannelCek(envelopeChannelId, Number(r.epoch), cek);
       }
     });
+  }
+
+  async loginChallenge(username: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("POST", "/api/v1/auth/login-challenge", {
+      body: { username: username.trim().toLowerCase() },
+      auth: false,
+    });
+  }
+
+  private applySessionBundle(data: Record<string, any>): void {
+    if (typeof data.access_token === "string") this.accessToken = data.access_token;
+    if (typeof data.refresh_token === "string") this.refreshToken = data.refresh_token;
+    if (typeof data.device_id === "string") this.deviceId = data.device_id;
+    const user = data.user;
+    if (user && typeof user === "object" && typeof user.id === "string") {
+      this.userId = user.id;
+    }
+  }
+
+  async register(params: {
+    username: string;
+    displayName: string;
+    password: string;
+    recoveryKey: string;
+    inviteCode?: string | null;
+    serverPassword?: string | null;
+    deviceLabel?: string;
+  }): Promise<Record<string, unknown>> {
+    if (!this.sigKeypair) this.sigKeypair = crypto.sigKeygen();
+    if (!this.kemKeypair) this.kemKeypair = crypto.kemKeygen();
+    const authSalt = randomBytes(crypto.ARGON2_SALT_LEN);
+    const recSalt = randomBytes(crypto.ARGON2_SALT_LEN);
+    const pwKeys = crypto.derivePasswordKeys(Buffer.from(params.password, "utf8"), authSalt);
+    const recKeys = crypto.deriveRecoveryKeys(Buffer.from(params.recoveryKey, "utf8"), recSalt);
+    const vaultPlain = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        device_id: this.deviceId,
+        ik_sig_priv_b64: crypto.b64Encode(this.sigKeypair.privateKey),
+        dk_kem_priv_b64: crypto.b64Encode(this.kemKeypair.privateKey),
+      }),
+      "utf8",
+    );
+    const pwVault = crypto.VaultManager.wrapVault(
+      pwKeys.vaultKey,
+      vaultPlain,
+      crypto.VAULT_AAD_PASSWORD,
+    );
+    const recVault = crypto.VaultManager.wrapVault(
+      recKeys.recoveryVaultKey,
+      vaultPlain,
+      crypto.VAULT_AAD_RECOVERY,
+    );
+    const labelCt = crypto.VaultManager.encryptDeviceLabel(
+      pwKeys.vaultKey,
+      this.deviceId,
+      params.deviceLabel ?? "campfire-sdk",
+    );
+    const selfSig = crypto.signDeviceSelfSig(
+      this.sigKeypair.privateKey,
+      this.deviceId,
+      this.sigKeypair.publicKey,
+      this.kemKeypair.publicKey,
+    );
+    const body: Record<string, unknown> = {
+      username: params.username.trim().toLowerCase(),
+      display_name: params.displayName,
+      auth_salt: crypto.b64Encode(authSalt),
+      auth_secret_b64: crypto.b64Encode(pwKeys.authSecret),
+      recovery_salt: crypto.b64Encode(recSalt),
+      recovery_auth_secret_b64: crypto.b64Encode(recKeys.recoveryAuthSecret),
+      device_id: this.deviceId,
+      device_label_ciphertext: crypto.b64Encode(labelCt),
+      ik_sig_pub: crypto.b64Encode(this.sigKeypair.publicKey),
+      dk_kem_pub: crypto.b64Encode(this.kemKeypair.publicKey),
+      device_self_sig: crypto.b64Encode(selfSig),
+      key_backup: {
+        kdf_params_json: {
+          alg: "argon2id",
+          memory_kib: crypto.ARGON2_MEMORY_KIB,
+          time_cost: crypto.ARGON2_TIME_COST,
+          parallelism: crypto.ARGON2_PARALLELISM,
+        },
+        password_wrapped_vault: crypto.b64Encode(pwVault),
+        recovery_wrapped_vault: crypto.b64Encode(recVault),
+      },
+    };
+    if (params.inviteCode) body.invite_code = params.inviteCode.trim();
+    if (params.serverPassword) body.server_password = params.serverPassword;
+    const data = await this.request<Record<string, any>>("POST", "/api/v1/auth/register", {
+      body,
+      auth: false,
+    });
+    this.applySessionBundle(data);
+    return data;
+  }
+
+  async login(params: {
+    username: string;
+    password: string;
+    totpCode?: string | null;
+    backupCode?: string | null;
+    registerDeviceIfNew?: boolean;
+    deviceLabel?: string;
+  }): Promise<Record<string, unknown>> {
+    const challenge = (await this.loginChallenge(params.username)) as Record<string, any>;
+    const authSalt = crypto.b64Decode(String(challenge.auth_salt));
+    const kdf = (challenge.kdf_params_json ?? {}) as Record<string, unknown>;
+    const pwKeys = crypto.derivePasswordKeys(
+      Buffer.from(params.password, "utf8"),
+      authSalt,
+      Number(kdf.memory_kib ?? crypto.ARGON2_MEMORY_KIB),
+      Number(kdf.time_cost ?? crypto.ARGON2_TIME_COST),
+      Number(kdf.parallelism ?? crypto.ARGON2_PARALLELISM),
+    );
+    const body: Record<string, unknown> = {
+      username: params.username.trim().toLowerCase(),
+      auth_secret_b64: crypto.b64Encode(pwKeys.authSecret),
+      device_id: this.deviceId,
+    };
+    if (params.totpCode) body.totp_code = params.totpCode.trim();
+    if (params.backupCode) body.backup_code = params.backupCode.trim();
+
+    let pendingSig: crypto.HybridSigKeypair | undefined;
+    let pendingKem: crypto.HybridKemKeypair | undefined;
+    if (params.registerDeviceIfNew) {
+      pendingSig = this.sigKeypair ?? crypto.sigKeygen();
+      pendingKem = this.kemKeypair ?? crypto.kemKeygen();
+      const labelCt = crypto.VaultManager.encryptDeviceLabel(
+        pwKeys.vaultKey,
+        this.deviceId,
+        params.deviceLabel ?? "campfire-sdk",
+      );
+      const selfSig = crypto.signDeviceSelfSig(
+        pendingSig.privateKey,
+        this.deviceId,
+        pendingSig.publicKey,
+        pendingKem.publicKey,
+      );
+      body.device_label_ciphertext = crypto.b64Encode(labelCt);
+      body.ik_sig_pub = crypto.b64Encode(pendingSig.publicKey);
+      body.dk_kem_pub = crypto.b64Encode(pendingKem.publicKey);
+      body.device_self_sig = crypto.b64Encode(selfSig);
+    }
+
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status} for POST /api/v1/auth/login`;
+      let mfa = false;
+      try {
+        const parsed = (await resp.json()) as Record<string, unknown>;
+        if (parsed.mfa_required === true || parsed.detail === "mfa_required") mfa = true;
+        if (typeof parsed.detail === "string") detail = parsed.detail;
+      } catch {
+        // ignore JSON parse error
+      }
+      if (resp.status === 401 && mfa) {
+        throw new MfaRequiredError(detail);
+      }
+      const err = new CampfireClientError(detail) as CampfireClientError & { status?: number };
+      err.status = resp.status;
+      throw err;
+    }
+    const data = (await resp.json()) as Record<string, any>;
+    this.applySessionBundle(data);
+    if (pendingSig && pendingKem) {
+      this.sigKeypair = pendingSig;
+      this.kemKeypair = pendingKem;
+    } else if (
+      !this.sigKeypair &&
+      data.key_backup &&
+      typeof data.key_backup.password_wrapped_vault === "string"
+    ) {
+      const blob = crypto.b64Decode(data.key_backup.password_wrapped_vault);
+      if (blob.length > crypto.AES256GCM_NONCE_LEN + crypto.AES256GCM_TAG_LEN) {
+        const plain = crypto.VaultManager.unwrapVault(
+          pwKeys.vaultKey,
+          blob,
+          crypto.VAULT_AAD_PASSWORD,
+        );
+        const vault = JSON.parse(plain.toString("utf8")) as Record<string, string>;
+        const sigPriv = crypto.b64Decode(vault.ik_sig_priv_b64);
+        const kemPriv = crypto.b64Decode(vault.dk_kem_priv_b64);
+        this.sigKeypair = { publicKey: crypto.sigPublicFromPrivate(sigPriv), privateKey: sigPriv };
+        this.kemKeypair = { publicKey: crypto.kemPublicFromPrivate(kemPriv), privateKey: kemPriv };
+      }
+    }
+    return data;
+  }
+
+  async claimAccount(params: {
+    claimToken: string;
+    password: string;
+    recoveryKey: string;
+    deviceLabel?: string;
+  }): Promise<Record<string, unknown>> {
+    if (!this.sigKeypair) this.sigKeypair = crypto.sigKeygen();
+    if (!this.kemKeypair) this.kemKeypair = crypto.kemKeygen();
+    const authSalt = randomBytes(crypto.ARGON2_SALT_LEN);
+    const recSalt = randomBytes(crypto.ARGON2_SALT_LEN);
+    const pwKeys = crypto.derivePasswordKeys(Buffer.from(params.password, "utf8"), authSalt);
+    const recKeys = crypto.deriveRecoveryKeys(Buffer.from(params.recoveryKey, "utf8"), recSalt);
+    const vaultPlain = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        device_id: this.deviceId,
+        ik_sig_priv_b64: crypto.b64Encode(this.sigKeypair.privateKey),
+        dk_kem_priv_b64: crypto.b64Encode(this.kemKeypair.privateKey),
+      }),
+      "utf8",
+    );
+    const pwVault = crypto.VaultManager.wrapVault(
+      pwKeys.vaultKey,
+      vaultPlain,
+      crypto.VAULT_AAD_PASSWORD,
+    );
+    const recVault = crypto.VaultManager.wrapVault(
+      recKeys.recoveryVaultKey,
+      vaultPlain,
+      crypto.VAULT_AAD_RECOVERY,
+    );
+    const labelCt = crypto.VaultManager.encryptDeviceLabel(
+      pwKeys.vaultKey,
+      this.deviceId,
+      params.deviceLabel ?? "campfire-sdk",
+    );
+    const selfSig = crypto.signDeviceSelfSig(
+      this.sigKeypair.privateKey,
+      this.deviceId,
+      this.sigKeypair.publicKey,
+      this.kemKeypair.publicKey,
+    );
+    const data = await this.request<Record<string, any>>("POST", "/api/v1/auth/claim-account", {
+      body: {
+        claim_token: params.claimToken.trim(),
+        auth_salt: crypto.b64Encode(authSalt),
+        auth_secret_b64: crypto.b64Encode(pwKeys.authSecret),
+        recovery_salt: crypto.b64Encode(recSalt),
+        recovery_auth_secret_b64: crypto.b64Encode(recKeys.recoveryAuthSecret),
+        device_id: this.deviceId,
+        device_label_ciphertext: crypto.b64Encode(labelCt),
+        ik_sig_pub: crypto.b64Encode(this.sigKeypair.publicKey),
+        dk_kem_pub: crypto.b64Encode(this.kemKeypair.publicKey),
+        device_self_sig: crypto.b64Encode(selfSig),
+        key_backup: {
+          kdf_params_json: {
+            alg: "argon2id",
+            memory_kib: crypto.ARGON2_MEMORY_KIB,
+            time_cost: crypto.ARGON2_TIME_COST,
+            parallelism: crypto.ARGON2_PARALLELISM,
+          },
+          password_wrapped_vault: crypto.b64Encode(pwVault),
+          recovery_wrapped_vault: crypto.b64Encode(recVault),
+        },
+      },
+      auth: false,
+    });
+    this.applySessionBundle(data);
+    return data;
   }
 
   async refreshSession(): Promise<Record<string, unknown>> {

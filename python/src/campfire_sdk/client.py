@@ -182,6 +182,13 @@ class CampfireClientError(Exception):
     """Base client error (never embeds secrets or plaintext messages)."""
 
 
+class MfaRequiredError(CampfireClientError):
+    """Raised when ``POST /api/v1/auth/login`` requires a TOTP or backup MFA code."""
+
+    mfa_required: bool = True
+    status_code: int = 401
+
+
 class TofuKeyMismatchError(CampfireClientError):
     """Raised when a peer device's identity key changes or fails self-signature check."""
 
@@ -1023,6 +1030,9 @@ class CampfireClient:
         username: str,
         password: str,
         totp_code: str | None = None,
+        backup_code: str | None = None,
+        register_device_if_new: bool = False,
+        device_label: str = "campfire-sdk",
     ) -> dict[str, Any]:
         challenge = await self.login_challenge(username)
         auth_salt = crypto.b64_decode(str(challenge["auth_salt"]))
@@ -1040,36 +1050,152 @@ class CampfireClient:
             "device_id": self.device_id,
         }
         if totp_code:
-            body["totp_code"] = totp_code
-        data = dict(
-            (await self._request("POST", "/api/v1/auth/login", json_body=body, auth=False)).json()
-        )
+            body["totp_code"] = totp_code.strip()
+        if backup_code:
+            body["backup_code"] = backup_code.strip()
+
+        pending_sig: crypto.HybridSigKeypair | None = None
+        pending_kem: crypto.HybridKemKeypair | None = None
+        if register_device_if_new:
+            pending_sig = self.sig_keypair or crypto.sig_keygen()
+            pending_kem = self.kem_keypair or crypto.kem_keygen()
+            label_ct = crypto.VaultManager.encrypt_device_label(
+                pw_keys.vault_key, self.device_id, device_label
+            )
+            device_self_sig = crypto.sign_device_self_sig(
+                pending_sig.private_key,
+                self.device_id,
+                pending_sig.public_key,
+                pending_kem.public_key,
+            )
+            body["device_label_ciphertext"] = crypto.b64_encode(label_ct)
+            body["ik_sig_pub"] = crypto.b64_encode(pending_sig.public_key)
+            body["dk_kem_pub"] = crypto.b64_encode(pending_kem.public_key)
+            body["device_self_sig"] = crypto.b64_encode(device_self_sig)
+
+        try:
+            resp = await self._request("POST", "/api/v1/auth/login", json_body=body, auth=False)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 401:
+                try:
+                    err_body = exc.response.json()
+                except ValueError:
+                    err_body = {}
+                if (
+                    isinstance(err_body, dict)
+                    and (
+                        err_body.get("mfa_required") is True
+                        or err_body.get("detail") == "mfa_required"
+                    )
+                ):
+                    raise MfaRequiredError(
+                        str(err_body.get("detail") or "Multi-factor authentication required")
+                    ) from exc
+            raise
+
+        data = dict(resp.json())
         self._apply_login_bundle(data)
 
-        backup = data.get("key_backup")
-        if (
-            self.sig_keypair is None
-            and isinstance(backup, dict)
-            and isinstance(backup.get("password_wrapped_vault"), str)
-        ):
-            blob = crypto.b64_decode(backup["password_wrapped_vault"])
-            if len(blob) > crypto.AES256GCM_NONCE_LEN + crypto.AES256GCM_TAG_LEN:
-                vault_bytes = crypto.VaultManager.unwrap_vault(
-                    pw_keys.vault_key,
-                    blob,
-                    crypto.VAULT_AAD_PASSWORD,
-                )
-                vault = json.loads(vault_bytes.decode("utf-8"))
-                sig_priv = crypto.b64_decode(vault["ik_sig_priv_b64"])
-                kem_priv = crypto.b64_decode(vault["dk_kem_priv_b64"])
-                self.sig_keypair = crypto.HybridSigKeypair(
-                    public_key=crypto.sig_public_from_private(sig_priv),
-                    private_key=sig_priv,
-                )
-                self.kem_keypair = crypto.HybridKemKeypair(
-                    public_key=crypto.kem_public_from_private(kem_priv),
-                    private_key=kem_priv,
-                )
+        if pending_sig is not None and pending_kem is not None:
+            self.sig_keypair = pending_sig
+            self.kem_keypair = pending_kem
+        else:
+            backup = data.get("key_backup")
+            if (
+                self.sig_keypair is None
+                and isinstance(backup, dict)
+                and isinstance(backup.get("password_wrapped_vault"), str)
+            ):
+                blob = crypto.b64_decode(backup["password_wrapped_vault"])
+                if len(blob) > crypto.AES256GCM_NONCE_LEN + crypto.AES256GCM_TAG_LEN:
+                    vault_bytes = crypto.VaultManager.unwrap_vault(
+                        pw_keys.vault_key,
+                        blob,
+                        crypto.VAULT_AAD_PASSWORD,
+                    )
+                    vault = json.loads(vault_bytes.decode("utf-8"))
+                    sig_priv = crypto.b64_decode(vault["ik_sig_priv_b64"])
+                    kem_priv = crypto.b64_decode(vault["dk_kem_priv_b64"])
+                    self.sig_keypair = crypto.HybridSigKeypair(
+                        public_key=crypto.sig_public_from_private(sig_priv),
+                        private_key=sig_priv,
+                    )
+                    self.kem_keypair = crypto.HybridKemKeypair(
+                        public_key=crypto.kem_public_from_private(kem_priv),
+                        private_key=kem_priv,
+                    )
+        return data
+
+    async def claim_account(
+        self,
+        *,
+        claim_token: str,
+        password: str,
+        recovery_key: str,
+        device_label: str = "campfire-sdk",
+    ) -> dict[str, Any]:
+        """Claim an admin-provisioned ``pending_claim`` account using client-generated PQ keys."""
+        if self.sig_keypair is None:
+            self.sig_keypair = crypto.sig_keygen()
+        if self.kem_keypair is None:
+            self.kem_keypair = crypto.kem_keygen()
+
+        auth_salt = os.urandom(crypto.ARGON2_SALT_LEN)
+        rec_salt = os.urandom(crypto.ARGON2_SALT_LEN)
+        pw_keys = crypto.derive_password_keys(password.encode("utf-8"), auth_salt)
+        rec_keys = crypto.derive_recovery_keys(recovery_key.encode("utf-8"), rec_salt)
+
+        vault_plain = json.dumps(
+            {
+                "v": 1,
+                "device_id": self.device_id,
+                "ik_sig_priv_b64": crypto.b64_encode(self.sig_keypair.private_key),
+                "dk_kem_priv_b64": crypto.b64_encode(self.kem_keypair.private_key),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        pw_vault = crypto.VaultManager.wrap_vault(
+            pw_keys.vault_key, vault_plain, crypto.VAULT_AAD_PASSWORD
+        )
+        rec_vault = crypto.VaultManager.wrap_vault(
+            rec_keys.recovery_vault_key, vault_plain, crypto.VAULT_AAD_RECOVERY
+        )
+        label_ct = crypto.VaultManager.encrypt_device_label(
+            pw_keys.vault_key, self.device_id, device_label
+        )
+        device_self_sig = crypto.sign_device_self_sig(
+            self.sig_keypair.private_key,
+            self.device_id,
+            self.sig_keypair.public_key,
+            self.kem_keypair.public_key,
+        )
+        body: dict[str, Any] = {
+            "claim_token": claim_token.strip(),
+            "auth_salt": crypto.b64_encode(auth_salt),
+            "auth_secret_b64": crypto.b64_encode(pw_keys.auth_secret),
+            "recovery_salt": crypto.b64_encode(rec_salt),
+            "recovery_auth_secret_b64": crypto.b64_encode(rec_keys.recovery_auth_secret),
+            "device_id": self.device_id,
+            "device_label_ciphertext": crypto.b64_encode(label_ct),
+            "ik_sig_pub": crypto.b64_encode(self.sig_keypair.public_key),
+            "dk_kem_pub": crypto.b64_encode(self.kem_keypair.public_key),
+            "device_self_sig": crypto.b64_encode(device_self_sig),
+            "key_backup": {
+                "kdf_params_json": {
+                    "alg": "argon2id",
+                    "memory_kib": crypto.ARGON2_MEMORY_KIB,
+                    "time_cost": crypto.ARGON2_TIME_COST,
+                    "parallelism": crypto.ARGON2_PARALLELISM,
+                },
+                "password_wrapped_vault": crypto.b64_encode(pw_vault),
+                "recovery_wrapped_vault": crypto.b64_encode(rec_vault),
+            },
+        }
+        resp = await self._request(
+            "POST", "/api/v1/auth/claim-account", json_body=body, auth=False
+        )
+        data = dict(resp.json())
+        self._apply_login_bundle(data)
         return data
 
     def _apply_login_bundle(self, data: Mapping[str, Any]) -> None:

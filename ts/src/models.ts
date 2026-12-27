@@ -4,6 +4,8 @@
  * Apache-2.0 License.
  */
 
+import { utf8Decode, utf8Encode } from "./bytes.ts";
+
 export type MessageKind = "text" | "embed" | "command" | "interactive" | "toy_event";
 export type PresenceStatus = "online" | "idle" | "dnd";
 export const VALID_PRESENCE_STATES: ReadonlySet<string> = new Set([
@@ -271,7 +273,7 @@ export function validateToyEvent(toy: ToyEvent): void {
     throw new Error(`ToyEvent.summary_body must be <= ${MAX_TOY_SUMMARY_LEN} chars`);
   }
   checkJsonContainerDepth(toy.data);
-  const encoded = Buffer.from(JSON.stringify(toy.data), "utf8");
+  const encoded = utf8Encode(JSON.stringify(toy.data));
   if (encoded.length > MAX_TOY_DATA_BYTES) {
     throw new Error(`ToyEvent.data exceeds ${MAX_TOY_DATA_BYTES} bytes`);
   }
@@ -581,9 +583,9 @@ export interface DeviceKey {
   user_id: string;
   username: string;
   device_id: string;
-  ik_sig_pub: Buffer;
-  dk_kem_pub: Buffer;
-  device_self_sig: Buffer;
+  ik_sig_pub: Uint8Array;
+  dk_kem_pub: Uint8Array;
+  device_self_sig: Uint8Array;
   fingerprint_sha384: string;
   is_bot?: boolean;
   home_domain?: string | null;
@@ -834,7 +836,7 @@ export function buildToyEventEnvelope(toyEvent: ToyEvent): MessageEnvelope {
   };
 }
 
-export function encodeEnvelope(envelope: MessageEnvelope): Buffer {
+export function encodeEnvelope(envelope: MessageEnvelope): Uint8Array {
   if (envelope.body.length > MAX_BODY_LEN) {
     throw new Error(`Envelope body exceeds ${MAX_BODY_LEN} chars`);
   }
@@ -868,7 +870,7 @@ export function encodeEnvelope(envelope: MessageEnvelope): Buffer {
       data: envelope.toy.data,
     };
   }
-  return Buffer.from(JSON.stringify(out), "utf8");
+  return utf8Encode(JSON.stringify(out));
 }
 
 function parseButtonArray(raw: unknown): CanonicalActionButton[] {
@@ -886,7 +888,7 @@ function parseButtonArray(raw: unknown): CanonicalActionButton[] {
 }
 
 export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
-  const text = Buffer.from(plaintext).toString("utf8");
+  const text = utf8Decode(plaintext);
   try {
     const parsed = JSON.parse(text) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -1043,7 +1045,7 @@ export interface DmCallJoinResult {
   expires_in_seconds: number;
   reservation_expires_in_seconds: number;
   current_key_epoch: number;
-  mek: Buffer | null;
+  mek: Uint8Array | null;
   is_federated: boolean;
   host_domain: string | null;
   room_snapshot: Record<string, unknown>;

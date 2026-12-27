@@ -1,0 +1,1410 @@
+/**
+ * Runtime-agnostic human & multi-account Campfire client for browsers, Tauri WebViews, and Node.
+ * Zero `node:*` imports and zero `Buffer` references.
+ *
+ * Inject a `CampfireCryptoProvider` (e.g. Rust Tauri IPC or Node 24 OpenSSL) plus optional
+ * `fetchImpl`, `wsFactory`, and `PinStorage` adapters.
+ *
+ * Apache-2.0 License.
+ */
+
+import { b64Decode, b64Encode, hexEncode, randomUuid, utf8Decode, utf8Encode } from "./bytes.ts";
+import {
+  encodeEnvelope,
+  parseMessageEnvelope,
+  VALID_PRESENCE_STATES,
+  type Channel,
+  type DecryptedMessage,
+  type DeviceKey,
+  type DmCallAcceptResult,
+  type DmCallActionResult,
+  type DmCallJoinResult,
+  type DmCallState,
+  type DmCallType,
+  type DmParticipant,
+  type DmThread,
+  type FederatedCallJoinInfo,
+  type FriendEntry,
+  type IceServerConfig,
+  type MessageEnvelope,
+  type PresenceStatus,
+  type ReadState,
+  type ServerInfo,
+} from "./models.ts";
+import {
+  AES256GCM_NONCE_LEN,
+  AES256GCM_TAG_LEN,
+  ARGON2_MEMORY_KIB,
+  ARGON2_PARALLELISM,
+  ARGON2_SALT_LEN,
+  ARGON2_TIME_COST,
+  HYBRID_SIG_PUB_LEN,
+  PortableClientError,
+  PortableMfaRequiredError,
+  PortableMissingKeyError,
+  PortableTofuPinStore,
+  PQC_SUITE_VERSION,
+  VAULT_AAD_PASSWORD,
+  VAULT_AAD_RECOVERY,
+  WS_STATE_OPEN,
+  type CampfireCryptoProvider,
+  type PinStorage,
+  type PortableKemKeypair,
+  type PortableSigKeypair,
+  type WsFactory,
+  type WsLike,
+} from "./provider.ts";
+
+const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
+const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024;
+const MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES = 256 * 1024;
+const CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200;
+
+export function validatePortableWsUrl(wsUrl: string): string {
+  const parsed = new URL(wsUrl);
+  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    throw new PortableClientError(`Unsupported WebSocket scheme: ${parsed.protocol}`);
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (FORBIDDEN_WS_QUERY_PARAMS.has(key.toLowerCase())) {
+      throw new PortableClientError(
+        `Query-string auth parameter '${key}' is forbidden; use first-frame auth`,
+      );
+    }
+  }
+  return wsUrl;
+}
+
+function httpToWsUrl(baseUrl: string): string {
+  const parsed = new URL(baseUrl);
+  const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  return `${proto}//${parsed.host}${basePath}/api/v1/ws`;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function validatePositiveInt(name: string, value: number): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be a positive integer >= 1, got ${value}`);
+  }
+  return value;
+}
+
+function isOriginMatch(baseUrl: string, candidateUrl: string): boolean {
+  try {
+    return new URL(baseUrl).origin === new URL(candidateUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+export interface PortableClientOptions {
+  cryptoProvider: CampfireCryptoProvider;
+  fetchImpl?: typeof fetch;
+  wsFactory?: WsFactory;
+  pinStorage?: PinStorage;
+  tofuStore?: PortableTofuPinStore;
+  accessToken?: string;
+  refreshToken?: string;
+  deviceId?: string;
+  userId?: string;
+  sigKeypair?: PortableSigKeypair;
+  kemKeypair?: PortableKemKeypair;
+  maxDeviceKeyCacheSize?: number;
+  maxCekCacheSize?: number;
+}
+
+export interface RegisterParams {
+  username: string;
+  displayName: string;
+  password: string;
+  recoveryKey: string;
+  inviteCode?: string | null;
+  serverPassword?: string | null;
+  deviceLabel?: string;
+}
+
+export interface LoginParams {
+  username: string;
+  password: string;
+  totpCode?: string | null;
+  backupCode?: string | null;
+  registerDeviceIfNew?: boolean;
+  deviceLabel?: string;
+}
+
+export interface ClaimAccountParams {
+  claimToken: string;
+  password: string;
+  recoveryKey: string;
+  deviceLabel?: string;
+}
+
+export class CampfirePortableClient {
+  readonly baseUrl: string;
+  readonly crypto: CampfireCryptoProvider;
+  readonly tofu: PortableTofuPinStore;
+  private readonly fetchImpl: typeof fetch;
+  private readonly wsFactory: WsFactory | undefined;
+  private readonly maxDeviceKeyCacheSize: number;
+  private readonly maxCekCacheSize: number;
+  private readonly cekCache = new Map<string, Uint8Array>();
+  private readonly deviceKeyCache = new Map<string, DeviceKey>();
+  private accessToken: string | undefined;
+  private refreshToken: string | undefined;
+  private activeWs: WsLike | null = null;
+  private cacheEvictionGen = 0;
+
+  deviceId: string;
+  userId: string | undefined;
+  sigKeypair: PortableSigKeypair | undefined;
+  kemKeypair: PortableKemKeypair | undefined;
+
+  constructor(baseUrl: string, options: PortableClientOptions) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.crypto = options.cryptoProvider;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.wsFactory = options.wsFactory;
+    this.tofu = options.tofuStore ?? new PortableTofuPinStore(options.cryptoProvider, options.pinStorage);
+    this.accessToken = options.accessToken;
+    this.refreshToken = options.refreshToken;
+    this.deviceId = options.deviceId ?? randomUuid();
+    this.userId = options.userId;
+    this.sigKeypair = options.sigKeypair;
+    this.kemKeypair = options.kemKeypair;
+    this.maxDeviceKeyCacheSize = validatePositiveInt(
+      "maxDeviceKeyCacheSize",
+      options.maxDeviceKeyCacheSize ?? 4096,
+    );
+    this.maxCekCacheSize = validatePositiveInt("maxCekCacheSize", options.maxCekCacheSize ?? 2048);
+  }
+
+  getAccessToken(): string | undefined {
+    return this.accessToken;
+  }
+
+  getRefreshToken(): string | undefined {
+    return this.refreshToken;
+  }
+
+  setTokens(accessToken?: string, refreshToken?: string): void {
+    this.accessToken = accessToken;
+    this.refreshToken = refreshToken;
+  }
+
+  private cekKey(channelId: string, epoch: number): string {
+    return `${channelId.toLowerCase()}:${epoch}`;
+  }
+
+  setChannelCek(channelId: string, epoch: number, cek: Uint8Array): void {
+    validatePositiveInt("epoch", epoch);
+    const copy = new Uint8Array(cek.byteLength);
+    copy.set(cek);
+    lruSet(this.cekCache, this.cekKey(channelId, epoch), copy, this.maxCekCacheSize);
+  }
+
+  getChannelCek(channelId: string, epoch: number): Uint8Array | undefined {
+    const key = this.cekKey(channelId, epoch);
+    const val = this.cekCache.get(key);
+    if (val) {
+      this.cekCache.delete(key);
+      this.cekCache.set(key, val);
+    }
+    return val;
+  }
+
+  getLatestChannelCek(channelId: string): { epoch: number; cek: Uint8Array } | undefined {
+    const prefix = `${channelId.toLowerCase()}:`;
+    let bestEpoch = -1;
+    let bestKey: string | undefined;
+    for (const key of this.cekCache.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const epoch = Number(key.slice(prefix.length));
+      if (Number.isInteger(epoch) && epoch > bestEpoch) {
+        bestEpoch = epoch;
+        bestKey = key;
+      }
+    }
+    if (bestKey === undefined) return undefined;
+    const cek = this.cekCache.get(bestKey)!;
+    this.cekCache.delete(bestKey);
+    this.cekCache.set(bestKey, cek);
+    return { epoch: bestEpoch, cek };
+  }
+
+  exportKeyring(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of this.cekCache.entries()) {
+      out[k] = b64Encode(v);
+    }
+    return out;
+  }
+
+  importKeyring(entries: Record<string, string>): void {
+    for (const [k, b64] of Object.entries(entries)) {
+      const idx = k.lastIndexOf(":");
+      if (idx <= 0) continue;
+      const chId = k.slice(0, idx);
+      const epoch = Number(k.slice(idx + 1));
+      if (Number.isInteger(epoch) && epoch >= 1) {
+        this.setChannelCek(chId, epoch, b64Decode(b64));
+      }
+    }
+  }
+
+  handleWsCacheEvent(event: Record<string, any>): void {
+    const eventType = String(event.type ?? "");
+    const payload = (event.payload ?? {}) as Record<string, any>;
+    if (eventType === "channel_deleted" || eventType === "dm_removed") {
+      const cid = String(payload.channel_id ?? payload.dm_id ?? "").toLowerCase();
+      if (cid) {
+        this.cacheEvictionGen += 1;
+        const prefix = `${cid}:`;
+        for (const k of [...this.cekCache.keys()]) {
+          if (k.startsWith(prefix)) this.cekCache.delete(k);
+        }
+      }
+    } else if (eventType === "member_kicked" || eventType === "user_banned") {
+      const uid = String(payload.user_id ?? "").toLowerCase();
+      if (uid) {
+        this.cacheEvictionGen += 1;
+        for (const [did, dk] of [...this.deviceKeyCache.entries()]) {
+          if (dk.user_id.toLowerCase() === uid) this.deviceKeyCache.delete(did);
+        }
+      }
+    }
+  }
+
+  private async requestJson<T>(
+    method: string,
+    path: string,
+    options: {
+      body?: unknown;
+      auth?: boolean;
+      maxResponseBytes?: number;
+      parseMfa?: boolean;
+    } = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (options.auth !== false && this.accessToken) {
+      headers.authorization = `Bearer ${this.accessToken}`;
+    }
+    let bodyStr: string | undefined;
+    if (options.body !== undefined) {
+      headers["content-type"] = "application/json";
+      bodyStr = JSON.stringify(options.body);
+    }
+    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body: bodyStr,
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status} for ${method} ${path}`;
+      let mfaRequired = false;
+      try {
+        const text = await resp.text();
+        if (text) {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (parsed.mfa_required === true || parsed.detail === "mfa_required") {
+            mfaRequired = true;
+          }
+          if (typeof parsed.detail === "string") {
+            detail = parsed.detail;
+          }
+        }
+      } catch {
+        // ignore body parse failure
+      }
+      if (options.parseMfa && resp.status === 401 && mfaRequired) {
+        throw new PortableMfaRequiredError(detail);
+      }
+      throw new PortableClientError(detail, resp.status);
+    }
+    if (resp.status === 204) return undefined as T;
+    const text = await resp.text();
+    const maxBytes = options.maxResponseBytes ?? MAX_HTTP_RESPONSE_BYTES;
+    if (utf8Encode(text).byteLength > maxBytes) {
+      throw new PortableClientError(`Response exceeded cap of ${maxBytes} bytes`);
+    }
+    return JSON.parse(text) as T;
+  }
+
+  private async requestBytes(
+    method: string,
+    path: string,
+    options: { body?: Uint8Array; contentType?: string; maxBytes?: number } = {},
+  ): Promise<Uint8Array> {
+    const headers: Record<string, string> = {};
+    if (this.accessToken) headers.authorization = `Bearer ${this.accessToken}`;
+    if (options.contentType) headers["content-type"] = options.contentType;
+    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body: options.body as BodyInit | undefined,
+    });
+    if (!resp.ok) {
+      throw new PortableClientError(`HTTP ${resp.status} for ${method} ${path}`, resp.status);
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    const maxBytes = options.maxBytes ?? MAX_ATTACHMENT_DOWNLOAD_BYTES;
+    if (buf.byteLength > maxBytes) {
+      throw new PortableClientError(`Binary response exceeded cap of ${maxBytes} bytes`);
+    }
+    return buf;
+  }
+
+  // ------------------------------------------------------------------
+  // Discovery & Health
+  // ------------------------------------------------------------------
+
+  async getInfo(verifyTofu = true): Promise<ServerInfo> {
+    const data = await this.requestJson<ServerInfo>("GET", "/api/v1/info", { auth: false });
+    if (data.pqc_suite_version !== PQC_SUITE_VERSION) {
+      throw new PortableClientError(`Unsupported server PQC suite: ${data.pqc_suite_version}`);
+    }
+    const rawPub = b64Decode(data.server_sig_public_key);
+    if (rawPub.byteLength !== HYBRID_SIG_PUB_LEN) {
+      throw new PortableClientError(`Invalid server_sig_public_key length: ${rawPub.byteLength}`);
+    }
+    const computed = hexEncode(await this.crypto.sha384(rawPub));
+    if (computed !== data.server_sig_fingerprint_sha384.toLowerCase()) {
+      throw new PortableClientError("Server identity fingerprint SHA-384 mismatch");
+    }
+    if (verifyTofu) {
+      await this.tofu.verifyServerInfo(data, this.baseUrl);
+    }
+    return data;
+  }
+
+  async healthz(): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>("GET", "/healthz", { auth: false });
+  }
+
+  // ------------------------------------------------------------------
+  // Human Auth, Onboarding & Session Management
+  // ------------------------------------------------------------------
+
+  async loginChallenge(username: string): Promise<{
+    auth_salt: string;
+    kdf_params_json: Record<string, unknown>;
+  }> {
+    return this.requestJson("POST", "/api/v1/auth/login-challenge", {
+      body: { username: username.trim().toLowerCase() },
+      auth: false,
+    });
+  }
+
+  private applySessionBundle(data: Record<string, any>): void {
+    if (typeof data.access_token === "string") this.accessToken = data.access_token;
+    if (typeof data.refresh_token === "string") this.refreshToken = data.refresh_token;
+    if (typeof data.device_id === "string") this.deviceId = data.device_id;
+    const user = data.user;
+    if (user && typeof user === "object" && typeof user.id === "string") {
+      this.userId = user.id;
+    }
+  }
+
+  async register(params: RegisterParams): Promise<Record<string, any>> {
+    if (!this.sigKeypair) this.sigKeypair = await this.crypto.sigKeygen();
+    if (!this.kemKeypair) this.kemKeypair = await this.crypto.kemKeygen();
+
+    const authSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
+    const recSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
+    const pwKeys = await this.crypto.derivePasswordKeys(utf8Encode(params.password), authSalt);
+    const recKeys = await this.crypto.deriveRecoveryKeys(utf8Encode(params.recoveryKey), recSalt);
+
+    const vaultPlain = utf8Encode(
+      JSON.stringify({
+        v: 1,
+        device_id: this.deviceId,
+        ik_sig_priv_b64: b64Encode(this.sigKeypair.privateKey),
+        dk_kem_priv_b64: b64Encode(this.kemKeypair.privateKey),
+      }),
+    );
+    const pwVault = await this.crypto.wrapVault(pwKeys.vaultKey, vaultPlain, VAULT_AAD_PASSWORD);
+    const recVault = await this.crypto.wrapVault(
+      recKeys.recoveryVaultKey,
+      vaultPlain,
+      VAULT_AAD_RECOVERY,
+    );
+    const labelCt = await this.crypto.encryptDeviceLabel(
+      pwKeys.vaultKey,
+      this.deviceId,
+      params.deviceLabel ?? "Campfire Pager",
+    );
+    const selfSig = await this.crypto.signDeviceSelfSig(
+      this.sigKeypair.privateKey,
+      this.deviceId,
+      this.sigKeypair.publicKey,
+      this.kemKeypair.publicKey,
+    );
+
+    const body: Record<string, unknown> = {
+      username: params.username.trim().toLowerCase(),
+      display_name: params.displayName.trim(),
+      auth_salt: b64Encode(authSalt),
+      auth_secret_b64: b64Encode(pwKeys.authSecret),
+      recovery_salt: b64Encode(recSalt),
+      recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+      device_id: this.deviceId,
+      device_label_ciphertext: b64Encode(labelCt),
+      ik_sig_pub: b64Encode(this.sigKeypair.publicKey),
+      dk_kem_pub: b64Encode(this.kemKeypair.publicKey),
+      device_self_sig: b64Encode(selfSig),
+      key_backup: {
+        kdf_params_json: {
+          alg: "argon2id",
+          memory_kib: ARGON2_MEMORY_KIB,
+          time_cost: ARGON2_TIME_COST,
+          parallelism: ARGON2_PARALLELISM,
+        },
+        password_wrapped_vault: b64Encode(pwVault),
+        recovery_wrapped_vault: b64Encode(recVault),
+      },
+    };
+    if (params.inviteCode) body.invite_code = params.inviteCode.trim();
+    if (params.serverPassword) body.server_password = params.serverPassword;
+
+    const data = await this.requestJson<Record<string, any>>("POST", "/api/v1/auth/register", {
+      body,
+      auth: false,
+    });
+    this.applySessionBundle(data);
+    return data;
+  }
+
+  async login(params: LoginParams): Promise<Record<string, any>> {
+    const challenge = await this.loginChallenge(params.username);
+    const authSalt = b64Decode(challenge.auth_salt);
+    const kdf = challenge.kdf_params_json ?? {};
+    const pwKeys = await this.crypto.derivePasswordKeys(utf8Encode(params.password), authSalt, {
+      memoryKib: Number(kdf.memory_kib ?? ARGON2_MEMORY_KIB),
+      timeCost: Number(kdf.time_cost ?? ARGON2_TIME_COST),
+      parallelism: Number(kdf.parallelism ?? ARGON2_PARALLELISM),
+    });
+
+    const body: Record<string, unknown> = {
+      username: params.username.trim().toLowerCase(),
+      auth_secret_b64: b64Encode(pwKeys.authSecret),
+      device_id: this.deviceId,
+    };
+    if (params.totpCode) body.totp_code = params.totpCode.trim();
+    if (params.backupCode) body.backup_code = params.backupCode.trim();
+
+    let pendingSig: PortableSigKeypair | undefined;
+    let pendingKem: PortableKemKeypair | undefined;
+    if (params.registerDeviceIfNew) {
+      pendingSig = this.sigKeypair ?? (await this.crypto.sigKeygen());
+      pendingKem = this.kemKeypair ?? (await this.crypto.kemKeygen());
+      const labelCt = await this.crypto.encryptDeviceLabel(
+        pwKeys.vaultKey,
+        this.deviceId,
+        params.deviceLabel ?? "Campfire Pager",
+      );
+      const selfSig = await this.crypto.signDeviceSelfSig(
+        pendingSig.privateKey,
+        this.deviceId,
+        pendingSig.publicKey,
+        pendingKem.publicKey,
+      );
+      body.device_label_ciphertext = b64Encode(labelCt);
+      body.ik_sig_pub = b64Encode(pendingSig.publicKey);
+      body.dk_kem_pub = b64Encode(pendingKem.publicKey);
+      body.device_self_sig = b64Encode(selfSig);
+    }
+
+    const data = await this.requestJson<Record<string, any>>("POST", "/api/v1/auth/login", {
+      body,
+      auth: false,
+      parseMfa: true,
+    });
+    this.applySessionBundle(data);
+
+    if (pendingSig && pendingKem) {
+      this.sigKeypair = pendingSig;
+      this.kemKeypair = pendingKem;
+    } else if (
+      !this.sigKeypair &&
+      data.key_backup &&
+      typeof data.key_backup.password_wrapped_vault === "string"
+    ) {
+      const blob = b64Decode(data.key_backup.password_wrapped_vault);
+      if (blob.byteLength > AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN) {
+        const vaultPlain = await this.crypto.unwrapVault(pwKeys.vaultKey, blob, VAULT_AAD_PASSWORD);
+        const vault = JSON.parse(utf8Decode(vaultPlain)) as Record<string, string>;
+        const sigPriv = b64Decode(vault.ik_sig_priv_b64);
+        const kemPriv = b64Decode(vault.dk_kem_priv_b64);
+        this.sigKeypair = {
+          publicKey: await this.crypto.sigPublicFromPrivate(sigPriv),
+          privateKey: sigPriv,
+        };
+        this.kemKeypair = {
+          publicKey: await this.crypto.kemPublicFromPrivate(kemPriv),
+          privateKey: kemPriv,
+        };
+      }
+    }
+    return data;
+  }
+
+  async claimAccount(params: ClaimAccountParams): Promise<Record<string, any>> {
+    if (!this.sigKeypair) this.sigKeypair = await this.crypto.sigKeygen();
+    if (!this.kemKeypair) this.kemKeypair = await this.crypto.kemKeygen();
+
+    const authSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
+    const recSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
+    const pwKeys = await this.crypto.derivePasswordKeys(utf8Encode(params.password), authSalt);
+    const recKeys = await this.crypto.deriveRecoveryKeys(utf8Encode(params.recoveryKey), recSalt);
+
+    const vaultPlain = utf8Encode(
+      JSON.stringify({
+        v: 1,
+        device_id: this.deviceId,
+        ik_sig_priv_b64: b64Encode(this.sigKeypair.privateKey),
+        dk_kem_priv_b64: b64Encode(this.kemKeypair.privateKey),
+      }),
+    );
+    const pwVault = await this.crypto.wrapVault(pwKeys.vaultKey, vaultPlain, VAULT_AAD_PASSWORD);
+    const recVault = await this.crypto.wrapVault(
+      recKeys.recoveryVaultKey,
+      vaultPlain,
+      VAULT_AAD_RECOVERY,
+    );
+    const labelCt = await this.crypto.encryptDeviceLabel(
+      pwKeys.vaultKey,
+      this.deviceId,
+      params.deviceLabel ?? "Campfire Pager",
+    );
+    const selfSig = await this.crypto.signDeviceSelfSig(
+      this.sigKeypair.privateKey,
+      this.deviceId,
+      this.sigKeypair.publicKey,
+      this.kemKeypair.publicKey,
+    );
+
+    const data = await this.requestJson<Record<string, any>>("POST", "/api/v1/auth/claim-account", {
+      body: {
+        claim_token: params.claimToken.trim(),
+        auth_salt: b64Encode(authSalt),
+        auth_secret_b64: b64Encode(pwKeys.authSecret),
+        recovery_salt: b64Encode(recSalt),
+        recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+        device_id: this.deviceId,
+        device_label_ciphertext: b64Encode(labelCt),
+        ik_sig_pub: b64Encode(this.sigKeypair.publicKey),
+        dk_kem_pub: b64Encode(this.kemKeypair.publicKey),
+        device_self_sig: b64Encode(selfSig),
+        key_backup: {
+          kdf_params_json: {
+            alg: "argon2id",
+            memory_kib: ARGON2_MEMORY_KIB,
+            time_cost: ARGON2_TIME_COST,
+            parallelism: ARGON2_PARALLELISM,
+          },
+          password_wrapped_vault: b64Encode(pwVault),
+          recovery_wrapped_vault: b64Encode(recVault),
+        },
+      },
+      auth: false,
+    });
+    this.applySessionBundle(data);
+    return data;
+  }
+
+  async refreshSession(): Promise<Record<string, any>> {
+    if (!this.refreshToken) {
+      throw new PortableClientError("No refreshToken available");
+    }
+    const data = await this.requestJson<Record<string, any>>("POST", "/api/v1/auth/refresh", {
+      body: { refresh_token: this.refreshToken },
+      auth: false,
+    });
+    this.applySessionBundle(data);
+    return data;
+  }
+
+  async logout(allDevices = false): Promise<void> {
+    await this.requestJson<void>("POST", "/api/v1/auth/logout", {
+      body: { all_devices: allDevices },
+    });
+    this.accessToken = undefined;
+    this.refreshToken = undefined;
+  }
+
+  async getMe(): Promise<Record<string, any>> {
+    const data = await this.requestJson<Record<string, any>>("GET", "/api/v1/users/me");
+    if (typeof data.id === "string") this.userId = data.id;
+    return data;
+  }
+
+  // ------------------------------------------------------------------
+  // Channels & Read States
+  // ------------------------------------------------------------------
+
+  async listChannels(): Promise<Channel[]> {
+    return this.requestJson<Channel[]>("GET", "/api/v1/channels");
+  }
+
+  private parseReadState(r: any): ReadState {
+    return {
+      channel_id: String(r.channel_id),
+      last_read_message_id:
+        r.last_read_message_id !== null && r.last_read_message_id !== undefined
+          ? String(r.last_read_message_id)
+          : null,
+      unread_count: Number(r.unread_count ?? 0),
+      muted: Boolean(r.muted ?? false),
+      updated_at: String(r.updated_at ?? ""),
+    };
+  }
+
+  async listReadStates(): Promise<ReadState[]> {
+    const rows = await this.requestJson<any[]>("GET", "/api/v1/read-states");
+    return rows.map((r) => this.parseReadState(r));
+  }
+
+  async markChannelRead(
+    channelId: string,
+    options: { lastReadMessageId?: string | null; muted?: boolean } = {},
+  ): Promise<ReadState> {
+    const body: Record<string, unknown> = {
+      last_read_message_id: options.lastReadMessageId ?? null,
+    };
+    if (options.muted !== undefined) body.muted = Boolean(options.muted);
+    return this.parseReadState(
+      await this.requestJson("POST", `/api/v1/channels/${encodeURIComponent(channelId)}/read`, {
+        body,
+      }),
+    );
+  }
+
+  async setChannelMute(channelId: string, muted: boolean): Promise<ReadState> {
+    return this.parseReadState(
+      await this.requestJson("PATCH", `/api/v1/channels/${encodeURIComponent(channelId)}/mute`, {
+        body: { muted: Boolean(muted) },
+      }),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Friends & Direct Messages
+  // ------------------------------------------------------------------
+
+  async listFriends(): Promise<FriendEntry[]> {
+    const rows = await this.requestJson<any[]>("GET", "/api/v1/friends");
+    return rows.map((r) => ({
+      id: String(r.id),
+      peer_user_id: r.peer_user_id ? String(r.peer_user_id) : null,
+      peer_handle: String(r.peer_handle),
+      peer_domain: String(r.peer_domain),
+      status: String(r.status),
+      display_name: r.display_name ?? null,
+      presence: r.presence ?? null,
+    }));
+  }
+
+  async sendFriendRequest(handle: string): Promise<Record<string, any>> {
+    return this.requestJson("POST", "/api/v1/friends/request", {
+      body: { handle: handle.trim().toLowerCase() },
+    });
+  }
+
+  async acceptFriendRequest(peerUserId: string): Promise<Record<string, any>> {
+    return this.requestJson("POST", `/api/v1/friends/${encodeURIComponent(peerUserId)}/accept`);
+  }
+
+  async removeFriend(peerUserId: string): Promise<void> {
+    await this.requestJson<void>("DELETE", `/api/v1/friends/${encodeURIComponent(peerUserId)}`);
+  }
+
+  async blockUser(peerUserId: string): Promise<Record<string, any>> {
+    return this.requestJson("POST", `/api/v1/friends/${encodeURIComponent(peerUserId)}/block`);
+  }
+
+  async unblockUser(peerUserId: string): Promise<void> {
+    await this.requestJson<void>(
+      "DELETE",
+      `/api/v1/friends/${encodeURIComponent(peerUserId)}/block`,
+    );
+  }
+
+  private parseDmThread(r: any): DmThread {
+    const peer = r.peer ?? {};
+    const participants: DmParticipant[] = Array.isArray(r.participants)
+      ? r.participants.map((p: any) => ({
+          id: String(p.id),
+          username: String(p.username ?? ""),
+          handle: String(p.handle ?? ""),
+          display_name: String(p.display_name ?? ""),
+          has_avatar: Boolean(p.has_avatar ?? false),
+          avatar_sha256: p.avatar_sha256 ?? null,
+          presence: p.presence ?? null,
+        }))
+      : [];
+    return {
+      dm_id: String(r.dm_id),
+      channel_id: String(r.channel_id),
+      peer_user_id: String(peer.id ?? ""),
+      peer_username: String(peer.username ?? ""),
+      peer_handle: String(peer.handle ?? ""),
+      peer_display_name: String(peer.display_name ?? ""),
+      current_key_epoch: Number(r.current_key_epoch ?? 1),
+      unread_count: Number(r.unread_count ?? 0),
+      muted: Boolean(r.muted ?? false),
+      last_message_at: r.last_message_at ?? null,
+      is_group: Boolean(r.is_group ?? false),
+      owner_id: r.owner_id ?? null,
+      name_ciphertext_b64: r.name_ciphertext_b64 ?? null,
+      name_nonce_b64: r.name_nonce_b64 ?? null,
+      participants,
+    };
+  }
+
+  async listDms(): Promise<DmThread[]> {
+    const rows = await this.requestJson<any[]>("GET", "/api/v1/dms");
+    return rows.map((r) => this.parseDmThread(r));
+  }
+
+  async createDm(options: { peerUserId?: string; peerHandle?: string }): Promise<DmThread> {
+    const body: Record<string, string> = {};
+    if (options.peerUserId) body.peer_user_id = options.peerUserId;
+    if (options.peerHandle) body.peer_handle = options.peerHandle.trim().toLowerCase();
+    return this.parseDmThread(await this.requestJson("POST", "/api/v1/dms", { body }));
+  }
+
+  async createGroupDm(
+    memberUserIds: string[],
+    options: { nameCiphertextB64?: string | null; nameNonceB64?: string | null } = {},
+  ): Promise<DmThread> {
+    const body: Record<string, unknown> = { member_user_ids: memberUserIds };
+    if (options.nameCiphertextB64 && options.nameNonceB64) {
+      body.name_ciphertext_b64 = options.nameCiphertextB64;
+      body.name_nonce_b64 = options.nameNonceB64;
+    }
+    return this.parseDmThread(await this.requestJson("POST", "/api/v1/dms/group", { body }));
+  }
+
+  async addGroupDmMember(dmId: string, userId: string): Promise<DmThread> {
+    return this.parseDmThread(
+      await this.requestJson("POST", `/api/v1/dms/${encodeURIComponent(dmId)}/members`, {
+        body: { user_id: userId },
+      }),
+    );
+  }
+
+  async removeGroupDmMember(dmId: string, userId: string): Promise<void> {
+    await this.requestJson<void>(
+      "DELETE",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/members/${encodeURIComponent(userId)}`,
+    );
+  }
+
+  async updateGroupDmName(
+    dmId: string,
+    nameCiphertextB64: string,
+    nameNonceB64: string,
+  ): Promise<DmThread> {
+    return this.parseDmThread(
+      await this.requestJson("PATCH", `/api/v1/dms/${encodeURIComponent(dmId)}`, {
+        body: { name_ciphertext_b64: nameCiphertextB64, name_nonce_b64: nameNonceB64 },
+      }),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // E2EE Keys, Envelopes & Messages
+  // ------------------------------------------------------------------
+
+  private async parseAndVerifyDeviceKeys(rows: any[], verifyTofu: boolean): Promise<DeviceKey[]> {
+    const out: DeviceKey[] = [];
+    for (const r of rows) {
+      const dk: DeviceKey = {
+        user_id: String(r.user_id),
+        username: String(r.username ?? ""),
+        device_id: String(r.device_id),
+        ik_sig_pub: b64Decode(String(r.ik_sig_pub)),
+        dk_kem_pub: b64Decode(String(r.dk_kem_pub)),
+        device_self_sig: b64Decode(String(r.device_self_sig)),
+        fingerprint_sha384: String(r.fingerprint_sha384),
+        is_bot: Boolean(r.is_bot ?? false),
+        is_remote: Boolean(r.is_remote ?? false),
+        home_domain: r.home_domain ?? null,
+      };
+      if (verifyTofu) {
+        await this.tofu.verifyDeviceKey(dk);
+      }
+      lruSet(this.deviceKeyCache, dk.device_id.toLowerCase(), dk, this.maxDeviceKeyCacheSize);
+      out.push(dk);
+    }
+    return out;
+  }
+
+  async getChannelKeys(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
+    const gen = this.cacheEvictionGen;
+    const rows = await this.requestJson<any[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/keys`,
+      { maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES },
+    );
+    if (gen !== this.cacheEvictionGen) return [];
+    return this.tofu.runInBatchAsync(() => this.parseAndVerifyDeviceKeys(rows, verifyTofu));
+  }
+
+  async getDmKeys(dmId: string, verifyTofu = true): Promise<DeviceKey[]> {
+    const gen = this.cacheEvictionGen;
+    const rows = await this.requestJson<any[]>(
+      "GET",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/keys`,
+      { maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES },
+    );
+    if (gen !== this.cacheEvictionGen) return [];
+    return this.tofu.runInBatchAsync(() => this.parseAndVerifyDeviceKeys(rows, verifyTofu));
+  }
+
+  async createEpoch(
+    channelId: string,
+    epoch: number,
+    rotationReason = "manual",
+  ): Promise<Record<string, any>> {
+    return this.requestJson("POST", `/api/v1/channels/${encodeURIComponent(channelId)}/epochs`, {
+      body: { epoch, sender_device_id: this.deviceId, rotation_reason: rotationReason },
+    });
+  }
+
+  async wrapAndUploadCek(
+    channelId: string,
+    epoch: number,
+    options: { cek?: Uint8Array; isDm?: boolean } = {},
+  ): Promise<Uint8Array> {
+    if (!this.sigKeypair) throw new PortableClientError("sigKeypair required to wrap CEK");
+    const cek = options.cek ?? (await this.crypto.randomBytes(32));
+    const keys = options.isDm
+      ? await this.getDmKeys(channelId, true)
+      : await this.getChannelKeys(channelId, true);
+    const envelopes: Array<Record<string, string>> = [];
+    for (const dk of keys) {
+      const env = await this.crypto.wrapCekEnvelope({
+        channelId,
+        epoch,
+        senderDeviceId: this.deviceId,
+        senderIkSigPriv: this.sigKeypair.privateKey,
+        recipientDeviceId: dk.device_id,
+        recipientDkKemPub: dk.dk_kem_pub,
+        cek,
+      });
+      envelopes.push({
+        recipient_device_id: dk.device_id,
+        kem_ciphertext: b64Encode(env.kemCiphertext),
+        wrapped_cek: b64Encode(env.wrappedCek),
+        sender_sig: b64Encode(env.senderSig),
+      });
+    }
+    for (let i = 0; i < envelopes.length; i += CEK_ENVELOPE_UPLOAD_BATCH_SIZE) {
+      const batch = envelopes.slice(i, i + CEK_ENVELOPE_UPLOAD_BATCH_SIZE);
+      await this.requestJson(
+        "POST",
+        `/api/v1/channels/${encodeURIComponent(channelId)}/envelopes`,
+        {
+          body: { epoch, sender_device_id: this.deviceId, envelopes: batch },
+        },
+      );
+    }
+    this.setChannelCek(channelId, epoch, cek);
+    return cek;
+  }
+
+  async fetchAndUnwrapEnvelopes(channelId: string, sinceEpoch = 1): Promise<number> {
+    if (!this.kemKeypair) throw new PortableClientError("kemKeypair required to unwrap CEKs");
+    const rows = await this.requestJson<any[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/envelopes/me?since_epoch=${sinceEpoch}`,
+    );
+    let unwrapped = 0;
+    for (const r of rows) {
+      const senderDev = String(r.sender_device_id).toLowerCase();
+      let dk = this.deviceKeyCache.get(senderDev);
+      if (!dk) {
+        const keys = await this.getChannelKeys(channelId, true);
+        dk = keys.find((k) => k.device_id.toLowerCase() === senderDev);
+      }
+      if (!dk) continue;
+      const cek = await this.crypto.unwrapCekEnvelope({
+        channelId,
+        epoch: Number(r.epoch),
+        senderDeviceId: dk.device_id,
+        senderIkSigPub: dk.ik_sig_pub,
+        recipientDeviceId: this.deviceId,
+        recipientDkKemPriv: this.kemKeypair.privateKey,
+        kemCiphertext: b64Decode(String(r.kem_ciphertext)),
+        wrappedCek: b64Decode(String(r.wrapped_cek)),
+        senderSig: b64Decode(String(r.sender_sig)),
+      });
+      this.setChannelCek(channelId, Number(r.epoch), cek);
+      unwrapped += 1;
+    }
+    return unwrapped;
+  }
+
+  async sendMessage(
+    channelId: string,
+    bodyOrEnvelope: string | MessageEnvelope,
+    options: { epoch?: number; replyToId?: string | null; messageId?: string } = {},
+  ): Promise<Record<string, any>> {
+    if (!this.sigKeypair || !this.userId) {
+      throw new PortableClientError("sigKeypair and userId required to send E2EE messages");
+    }
+    const latest = this.getLatestChannelCek(channelId);
+    const epoch = options.epoch ?? latest?.epoch;
+    if (!epoch) throw new PortableMissingKeyError(`No CEK cached for channel ${channelId}`);
+    const cek = this.getChannelCek(channelId, epoch);
+    if (!cek) throw new PortableMissingKeyError(`No CEK cached for ${channelId} epoch ${epoch}`);
+
+    const msgId = options.messageId ?? randomUuid();
+    const env: MessageEnvelope =
+      typeof bodyOrEnvelope === "string"
+        ? { v: 1, kind: "text", body: bodyOrEnvelope }
+        : bodyOrEnvelope;
+    const enc = await this.crypto.encryptMessage({
+      cek,
+      channelId,
+      objUuid: msgId,
+      authorId: this.userId,
+      epoch,
+      plaintext: encodeEnvelope(env),
+      replyToId: options.replyToId ?? null,
+    });
+    const sig = await this.crypto.signMessage(
+      this.sigKeypair.privateKey,
+      enc.aad,
+      enc.nonce,
+      enc.ciphertext,
+    );
+    return this.requestJson("POST", `/api/v1/channels/${encodeURIComponent(channelId)}/messages`, {
+      body: {
+        id: msgId,
+        sender_device_id: this.deviceId,
+        epoch,
+        reply_to_id: options.replyToId ?? null,
+        message_type: "default",
+        nonce: b64Encode(enc.nonce),
+        ciphertext: b64Encode(enc.ciphertext),
+        sender_sig: b64Encode(sig),
+      },
+    });
+  }
+
+  async editMessage(
+    channelId: string,
+    messageId: string,
+    bodyOrEnvelope: string | MessageEnvelope,
+    epoch: number,
+  ): Promise<Record<string, any>> {
+    if (!this.sigKeypair || !this.userId) {
+      throw new PortableClientError("sigKeypair and userId required to edit E2EE messages");
+    }
+    const cek = this.getChannelCek(channelId, epoch);
+    if (!cek) throw new PortableMissingKeyError(`No CEK cached for ${channelId} epoch ${epoch}`);
+    const env: MessageEnvelope =
+      typeof bodyOrEnvelope === "string"
+        ? { v: 1, kind: "text", body: bodyOrEnvelope }
+        : bodyOrEnvelope;
+    const enc = await this.crypto.encryptMessage({
+      cek,
+      channelId,
+      objUuid: messageId,
+      authorId: this.userId,
+      epoch,
+      plaintext: encodeEnvelope(env),
+    });
+    const sig = await this.crypto.signMessage(
+      this.sigKeypair.privateKey,
+      enc.aad,
+      enc.nonce,
+      enc.ciphertext,
+    );
+    return this.requestJson(
+      "PATCH",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        body: {
+          sender_device_id: this.deviceId,
+          nonce: b64Encode(enc.nonce),
+          ciphertext: b64Encode(enc.ciphertext),
+          sender_sig: b64Encode(sig),
+        },
+      },
+    );
+  }
+
+  async deleteMessage(channelId: string, messageId: string): Promise<void> {
+    await this.requestJson<void>(
+      "DELETE",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+    );
+  }
+
+  async decryptMessagePayload(payload: Record<string, any>): Promise<DecryptedMessage> {
+    const channelId = String(payload.channel_id);
+    const msgId = String(payload.id);
+    const authorId = String(payload.author_id);
+    const senderDeviceId = String(payload.sender_device_id);
+    const epoch = Number(payload.epoch);
+    const replyToId = payload.reply_to_id ? String(payload.reply_to_id) : null;
+    const cek = this.getChannelCek(channelId, epoch);
+    if (!cek) {
+      throw new PortableMissingKeyError(`No CEK cached for ${channelId} epoch ${epoch}`);
+    }
+
+    let dk = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+    if (!dk) {
+      const keys = await this.getChannelKeys(channelId, true);
+      dk = keys.find((k) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
+    }
+    if (!dk) {
+      throw new PortableClientError(`Unknown sender device ${senderDeviceId}`);
+    }
+
+    const nonce = b64Decode(String(payload.nonce));
+    const ciphertext = b64Decode(String(payload.ciphertext));
+    const senderSig = b64Decode(String(payload.sender_sig));
+    const aadPrefix = utf8Encode(
+      `campfire-msg-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}|${replyToId ?? ""}`,
+    );
+    const sigOk = await this.crypto.verifyMessageSignature(
+      dk.ik_sig_pub,
+      aadPrefix,
+      nonce,
+      ciphertext,
+      senderSig,
+    );
+    if (!sigOk) {
+      throw new PortableClientError(`Invalid Hybrid PQ message signature for ${msgId}`);
+    }
+
+    const plaintext = await this.crypto.decryptMessage({
+      cek,
+      channelId,
+      objUuid: msgId,
+      authorId,
+      epoch,
+      nonce,
+      ciphertext,
+      replyToId,
+    });
+    return {
+      id: msgId,
+      channel_id: channelId,
+      author_id: authorId,
+      sender_device_id: senderDeviceId,
+      epoch,
+      reply_to_id: replyToId,
+      envelope: parseMessageEnvelope(plaintext),
+      signature_valid: true,
+      created_at: payload.created_at ?? null,
+      attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+    };
+  }
+
+  async listMessages(channelId: string, limit = 50): Promise<DecryptedMessage[]> {
+    const rows = await this.requestJson<any[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/messages?limit=${limit}`,
+    );
+    const out: DecryptedMessage[] = [];
+    for (const r of rows) {
+      if (r.deleted_at) continue;
+      out.push(await this.decryptMessagePayload(r));
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------
+  // Attachments, DM Calling & P2P Signaling
+  // ------------------------------------------------------------------
+
+  async uploadAttachment(
+    channelId: string,
+    ciphertext: Uint8Array,
+    attachmentId?: string,
+  ): Promise<Record<string, any>> {
+    const aid = attachmentId ?? randomUuid();
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(channelId)}/attachments/${encodeURIComponent(aid)}`,
+      {
+        method: "POST",
+        headers: {
+          ...(this.accessToken ? { authorization: `Bearer ${this.accessToken}` } : {}),
+          "content-type": "application/octet-stream",
+        },
+        body: ciphertext as BodyInit,
+      },
+    );
+    if (!res.ok) throw new PortableClientError(`HTTP ${res.status} uploading attachment`, res.status);
+    return (await res.json()) as Record<string, any>;
+  }
+
+  async downloadAttachment(attachmentId: string): Promise<Uint8Array> {
+    return this.requestBytes("GET", `/api/v1/attachments/${encodeURIComponent(attachmentId)}`, {
+      maxBytes: MAX_ATTACHMENT_DOWNLOAD_BYTES,
+    });
+  }
+
+  async downloadAttachmentPreview(attachmentId: string): Promise<Uint8Array> {
+    return this.requestBytes(
+      "GET",
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`,
+      { maxBytes: MAX_ATTACHMENT_PREVIEW_BYTES },
+    );
+  }
+
+  async getDmCall(dmId: string): Promise<DmCallState | null> {
+    return this.requestJson<DmCallState | null>(
+      "GET",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call`,
+    );
+  }
+
+  async ringDmCall(dmId: string, callType: DmCallType = "audio"): Promise<DmCallState> {
+    return this.requestJson<DmCallState>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call/ring`,
+      { body: { call_type: callType } },
+    );
+  }
+
+  async acceptDmCall(dmId: string, callId: string): Promise<DmCallAcceptResult> {
+    return this.requestJson<DmCallAcceptResult>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call/accept`,
+      { body: { call_id: callId } },
+    );
+  }
+
+  async declineDmCall(dmId: string, callId: string): Promise<DmCallActionResult> {
+    return this.requestJson<DmCallActionResult>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call/decline`,
+      { body: { call_id: callId } },
+    );
+  }
+
+  async endDmCall(dmId: string, callId?: string): Promise<DmCallActionResult> {
+    return this.requestJson<DmCallActionResult>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(dmId)}/call/end`,
+      { body: callId ? { call_id: callId } : {} },
+    );
+  }
+
+  async joinDmCall(
+    dmId: string,
+    options: { federatedJoin?: FederatedCallJoinInfo | null } = {},
+  ): Promise<DmCallJoinResult> {
+    const fj = options.federatedJoin;
+    let joinResp: Record<string, any>;
+    let isFederated = false;
+    let hostDomain: string | null = null;
+    if (fj && !isOriginMatch(this.baseUrl, fj.host_api_base_url)) {
+      isFederated = true;
+      hostDomain = fj.host_domain;
+      // Strict cross-origin token isolation: exchange passport without home bearer token.
+      const exch = await this.fetchImpl(`${fj.host_api_base_url}/api/v1/federation/guest/exchange`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ passport: fj.passport }),
+      });
+      if (!exch.ok) throw new PortableClientError(`Guest exchange failed: HTTP ${exch.status}`);
+      const exchData = (await exch.json()) as { access_token: string };
+      const j = await this.fetchImpl(
+        `${fj.host_api_base_url}/api/v1/channels/${encodeURIComponent(fj.dm_id)}/join`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${exchData.access_token}` },
+        },
+      );
+      if (!j.ok) throw new PortableClientError(`Federated DM join failed: HTTP ${j.status}`);
+      joinResp = (await j.json()) as Record<string, any>;
+    } else {
+      joinResp = await this.requestJson<Record<string, any>>(
+        "POST",
+        `/api/v1/channels/${encodeURIComponent(dmId)}/join`,
+      );
+    }
+    const epoch = Number(joinResp.current_key_epoch ?? 1);
+    const cek = this.getChannelCek(dmId, epoch);
+    const mek = cek ? await this.crypto.deriveMek(cek, dmId, epoch) : null;
+    return {
+      livekit_url: String(joinResp.livekit_url),
+      token: String(joinResp.token),
+      room_name: String(joinResp.room_name),
+      expires_in_seconds: Number(joinResp.expires_in_seconds ?? 600),
+      reservation_expires_in_seconds: Number(joinResp.reservation_expires_in_seconds ?? 30),
+      current_key_epoch: epoch,
+      mek,
+      is_federated: isFederated,
+      host_domain: hostDomain,
+      room_snapshot: (joinResp.room_snapshot ?? {}) as Record<string, unknown>,
+    };
+  }
+
+  async getIceServers(): Promise<IceServerConfig[]> {
+    const data = await this.requestJson<{ ice_servers: IceServerConfig[] }>(
+      "GET",
+      "/api/v1/p2p/ice-servers",
+    );
+    return data.ice_servers ?? [];
+  }
+
+  async sendP2pSignalEncrypted(params: {
+    dmId: string;
+    transferId: string;
+    targetUserId: string;
+    targetDeviceId?: string | null;
+    signalType: string;
+    epoch: number;
+    payload: Record<string, unknown>;
+  }): Promise<Record<string, any>> {
+    if (!this.sigKeypair || !this.userId) {
+      throw new PortableClientError("sigKeypair and userId required for P2P signaling");
+    }
+    const cek = this.getChannelCek(params.dmId, params.epoch);
+    if (!cek) {
+      throw new PortableMissingKeyError(`No CEK cached for DM ${params.dmId} epoch ${params.epoch}`);
+    }
+    const enc = await this.crypto.encryptP2pSignal({
+      cek,
+      dmId: params.dmId,
+      transferId: params.transferId,
+      senderUserId: this.userId,
+      epoch: params.epoch,
+      plaintext: utf8Encode(JSON.stringify(params.payload)),
+      senderIkSigPriv: this.sigKeypair.privateKey,
+    });
+    return this.requestJson("POST", `/api/v1/dms/${encodeURIComponent(params.dmId)}/p2p-signal`, {
+      body: {
+        transfer_id: params.transferId,
+        target_user_id: params.targetUserId,
+        target_device_id: params.targetDeviceId ?? null,
+        signal_type: params.signalType,
+        epoch: params.epoch,
+        sender_device_id: this.deviceId,
+        nonce: b64Encode(enc.nonce),
+        ciphertext: b64Encode(enc.ciphertext),
+        sender_sig: b64Encode(enc.senderSig),
+      },
+    });
+  }
+
+  async decryptP2pSignalEvent(eventPayload: Record<string, any>): Promise<Uint8Array> {
+    const dmId = String(eventPayload.dm_id);
+    const transferId = String(eventPayload.transfer_id);
+    const senderUserId = String(eventPayload.sender_user_id);
+    const senderDeviceId = String(eventPayload.sender_device_id);
+    const epoch = Number(eventPayload.epoch);
+    const cek = this.getChannelCek(dmId, epoch);
+    if (!cek) throw new PortableMissingKeyError(`No CEK cached for DM ${dmId} epoch ${epoch}`);
+    let dk = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
+    if (!dk) {
+      const keys = await this.getDmKeys(dmId, true);
+      dk = keys.find((k) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
+    }
+    if (!dk) throw new PortableClientError(`Unknown sender device ${senderDeviceId}`);
+    return this.crypto.decryptP2pSignal({
+      cek,
+      dmId,
+      transferId,
+      senderUserId,
+      epoch,
+      nonce: b64Decode(String(eventPayload.nonce)),
+      ciphertext: b64Decode(String(eventPayload.ciphertext)),
+      senderSig: b64Decode(String(eventPayload.sender_sig)),
+      senderIkSigPub: dk.ik_sig_pub,
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Realtime WebSocket (First-Frame Auth + Outbound Control Frames)
+  // ------------------------------------------------------------------
+
+  connectWs(
+    onEvent: (event: Record<string, any>) => void | Promise<void>,
+    options: { wsUrl?: string; onClose?: () => void } = {},
+  ): WsLike {
+    if (!this.accessToken) {
+      throw new PortableClientError("No accessToken configured for WebSocket auth");
+    }
+    const target = validatePortableWsUrl(options.wsUrl ?? httpToWsUrl(this.baseUrl));
+    const ws: WsLike = this.wsFactory
+      ? this.wsFactory(target)
+      : (new WebSocket(target) as unknown as WsLike);
+    this.activeWs = ws;
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify({ type: "auth", token: this.accessToken }));
+    });
+    ws.addEventListener("message", (ev: any) => {
+      if (typeof ev.data !== "string") return;
+      if (utf8Encode(ev.data).byteLength > MAX_WS_FRAME_BYTES) {
+        ws.close(1009, "Message too big");
+        return;
+      }
+      try {
+        const frame = JSON.parse(ev.data) as Record<string, any>;
+        if (frame.type === "auth_ok") {
+          if (typeof frame.user_id === "string") this.userId = frame.user_id;
+          if (typeof frame.device_id === "string") this.deviceId = frame.device_id;
+        }
+        this.handleWsCacheEvent(frame);
+        void onEvent(frame);
+      } catch {
+        // ignore malformed frame
+      }
+    });
+    ws.addEventListener("close", () => {
+      if (this.activeWs === ws) this.activeWs = null;
+      options.onClose?.();
+    });
+    return ws;
+  }
+
+  private requireOpenWs(ws?: WsLike): WsLike {
+    const target = ws ?? this.activeWs;
+    if (!target || target.readyState !== WS_STATE_OPEN) {
+      throw new PortableClientError("No open WebSocket connection");
+    }
+    return target;
+  }
+
+  setPresence(status: PresenceStatus, ws?: WsLike): void {
+    if (!VALID_PRESENCE_STATES.has(status)) {
+      throw new Error(
+        `Invalid presence status '${String(status)}'; expected one of ${[...VALID_PRESENCE_STATES].sort().join(", ")}`,
+      );
+    }
+    this.requireOpenWs(ws).send(JSON.stringify({ type: "presence", status }));
+  }
+
+  reauthWs(accessToken?: string, ws?: WsLike): void {
+    const token = accessToken !== undefined ? accessToken : this.accessToken;
+    if (typeof token !== "string" || !token.trim()) {
+      throw new PortableClientError("No accessToken available for WebSocket re-authentication");
+    }
+    this.requireOpenWs(ws).send(JSON.stringify({ type: "reauth", token }));
+  }
+
+  sendWsPing(ws?: WsLike): void {
+    this.requireOpenWs(ws).send(JSON.stringify({ type: "ping" }));
+  }
+}
