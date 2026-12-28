@@ -2825,25 +2825,6 @@ export class CampfirePortableClient {
     this.treekemStates.delete(channelId.trim().toLowerCase());
   }
 
-  async getChannelTreekemState(channelId: string): Promise<Record<string, any>> {
-    const raw = await this.requestJson<Record<string, any>>(
-      "GET",
-      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/keys/tree`,
-    );
-    return raw && typeof raw === "object" ? { ...raw } : {};
-  }
-
-  async listChannelTreekemCommits(
-    channelId: string,
-    sinceEpoch = 1,
-  ): Promise<Record<string, any>> {
-    const raw = await this.requestJson<Record<string, any>>(
-      "GET",
-      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/keys/tree/commits?since_epoch=${encodeURIComponent(String(sinceEpoch))}`,
-    );
-    return raw && typeof raw === "object" ? { ...raw } : {};
-  }
-
   async applyTreekemCommitEvent(
     channelId: string,
     sinceEpoch?: number,

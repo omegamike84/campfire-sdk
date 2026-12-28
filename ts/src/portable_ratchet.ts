@@ -98,7 +98,9 @@ async function aeadDecrypt(key: Uint8Array, nonce: Uint8Array, ct: Uint8Array, a
 }
 
 async function x25519Keygen(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }> {
-  const kp = await globalThis.crypto.subtle.generateKey("X25519", true, ["deriveBits"]);
+  const kp = (await globalThis.crypto.subtle.generateKey("X25519", true, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
   const pub = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", kp.publicKey));
   const pkcs8 = new Uint8Array(await globalThis.crypto.subtle.exportKey("pkcs8", kp.privateKey));
   const priv = clone(pkcs8.subarray(pkcs8.byteLength - X25519_LEN));
@@ -122,7 +124,10 @@ export async function stepPortableSpqrDhRatchet(
   rootKey: Uint8Array,
   dhShared: Uint8Array,
 ): Promise<{ nextRootKey: Uint8Array; newChainKey: Uint8Array }> {
-  const okm = await hkdf384(dhShared, rootKey, PORTABLE_SPQR_DH_RATCHET_INFO, 64);
+  if (isAllZero(dhShared)) throw new Error("Rejected all-zero X25519 shared secret");
+  const ikm = concatBytes(rootKey, dhShared);
+  const okm = await hkdf384(ikm, new Uint8Array(0), PORTABLE_SPQR_DH_RATCHET_INFO, 64);
+  zeroBytes(ikm);
   const out = { nextRootKey: clone(okm.subarray(0, 32)), newChainKey: clone(okm.subarray(32, 64)) };
   zeroBytes(okm);
   return out;
@@ -132,7 +137,9 @@ export async function stepPortableSpqrPqRatchet(
   rootKey: Uint8Array,
   kemShared: Uint8Array,
 ): Promise<{ nextRootKey: Uint8Array; newChainKey: Uint8Array }> {
-  const okm = await hkdf384(kemShared, rootKey, PORTABLE_SPQR_PQ_RATCHET_INFO, 64);
+  const ikm = concatBytes(rootKey, kemShared);
+  const okm = await hkdf384(ikm, new Uint8Array(0), PORTABLE_SPQR_PQ_RATCHET_INFO, 64);
+  zeroBytes(ikm);
   const out = { nextRootKey: clone(okm.subarray(0, 32)), newChainKey: clone(okm.subarray(32, 64)) };
   zeroBytes(okm);
   return out;

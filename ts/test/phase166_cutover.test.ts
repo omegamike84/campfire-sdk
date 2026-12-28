@@ -309,4 +309,34 @@ test("CampfirePortableClient TreeKEM commit sync & SPQR ratchet enforcement", as
   const sent = await portable.sendMessage(chId, "ok", { deniable: true });
   assert.equal(sent.sender_sig, null);
   assert.ok(sent.ratchet_header);
+
+  // Lock PortableSpqrDoubleRatchet HKDF steps byte-for-byte against pqc_ratchet_v1_vectors.json
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, resolve } = await import("node:path");
+  const { stepPortableSpqrDhRatchet, stepPortableSpqrPqRatchet, stepPortableSpqrChain } =
+    await import("../src/portable_ratchet.ts");
+  const { hexDecode, hexEncode } = await import("../src/bytes.ts");
+  const vecPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "../../vectors/pqc_ratchet_v1_vectors.json",
+  );
+  const vec = JSON.parse(readFileSync(vecPath, "utf8"));
+  const dhStep = await stepPortableSpqrDhRatchet(
+    hexDecode(vec.spqr_dh_ratchet_step.root_key_hex),
+    hexDecode(vec.spqr_dh_ratchet_step.x25519_dh_hex),
+  );
+  assert.equal(hexEncode(dhStep.nextRootKey), vec.spqr_dh_ratchet_step.expected_next_root_key_hex);
+  assert.equal(hexEncode(dhStep.newChainKey), vec.spqr_dh_ratchet_step.expected_new_chain_key_hex);
+
+  const pqStep = await stepPortableSpqrPqRatchet(
+    hexDecode(vec.spqr_pq_ratchet_step.root_key_hex),
+    hexDecode(vec.spqr_pq_ratchet_step.kem_ss_hex),
+  );
+  assert.equal(hexEncode(pqStep.nextRootKey), vec.spqr_pq_ratchet_step.expected_next_root_key_hex);
+  assert.equal(hexEncode(pqStep.newChainKey), vec.spqr_pq_ratchet_step.expected_new_chain_key_hex);
+
+  const cStep = await stepPortableSpqrChain(hexDecode(vec.spqr_chain_step.chain_key_hex));
+  assert.equal(hexEncode(cStep.nextChainKey), vec.spqr_chain_step.expected_next_chain_key_hex);
+  assert.equal(hexEncode(cStep.messageKey), vec.spqr_chain_step.expected_message_key_hex);
 });
