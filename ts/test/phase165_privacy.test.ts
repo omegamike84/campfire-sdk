@@ -167,6 +167,13 @@ test("CampfireClient deniable send, fail-closed decrypt, retention & ack", async
   const userId = "01950000-0000-7000-8000-00000000u001";
   const deviceId = "01950000-0000-7000-8000-00000000dev1";
   const sigKp = crypto.sigKeygen();
+  const kemKp = crypto.kemKeygen();
+  const selfSig = crypto.signDeviceSelfSig(
+    sigKp.privateKey,
+    deviceId,
+    sigKp.publicKey,
+    kemKp.publicKey,
+  );
 
   const fetchMock: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -176,6 +183,21 @@ test("CampfireClient deniable send, fail-closed decrypt, retention & ack", async
         status: 201,
         headers: { "content-type": "application/json" },
       });
+    }
+    if (url.pathname.endsWith("/keys")) {
+      return new Response(
+        JSON.stringify([
+          {
+            device_id: deviceId,
+            user_id: userId,
+            ik_sig_pub: crypto.b64Encode(sigKp.publicKey),
+            dk_kem_pub: crypto.b64Encode(kemKp.publicKey),
+            device_self_sig: crypto.b64Encode(selfSig),
+            fingerprint_sha384: crypto.sigFingerprintSha384(sigKp.publicKey).toString("hex"),
+          },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     if (url.pathname.endsWith("/retention")) {
       return new Response(

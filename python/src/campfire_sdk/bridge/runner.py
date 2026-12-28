@@ -377,9 +377,20 @@ class BridgeRunner:
                 ):
                     continue
                 try:
+                    raw_pad_v = meta.get("pad_v", 0)
+                    if isinstance(raw_pad_v, bool) or not isinstance(raw_pad_v, int) or raw_pad_v not in (0, 1):
+                        logger.warning(
+                            "Unsupported pad_v %r on attachment %s; skipping", raw_pad_v, att_id
+                        )
+                        continue
+                    max_download_bytes = (
+                        crypto.select_attachment_pad_bucket(self.config.max_attachment_bytes)
+                        + crypto.AES256GCM_TAG_LEN
+                        + 64
+                    )
                     enc_blob = await self.client.download_attachment(
                         att_id,
-                        max_bytes=self.config.max_attachment_bytes + 64,
+                        max_bytes=max_download_bytes,
                     )
                     plaintext = crypto.decrypt_attachment_blob(
                         ciphertext=enc_blob,
@@ -390,6 +401,8 @@ class BridgeRunner:
                         expected_sha384=meta.get("sha384")
                         if isinstance(meta.get("sha384"), str)
                         else None,
+                        pad_v=raw_pad_v,
+                        max_plaintext_bytes=self.config.max_attachment_bytes,
                     )
                     ext_attachments.append(
                         ExternalAttachment(

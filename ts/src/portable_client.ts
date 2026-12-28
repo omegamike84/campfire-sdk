@@ -1232,17 +1232,111 @@ export class CampfirePortableClient {
         dk = keys.find((k) => k.device_id.toLowerCase() === senderDev);
       }
       if (!dk) continue;
-      const cek = await this.crypto.unwrapCekEnvelope({
-        channelId,
-        epoch: Number(r.epoch),
-        senderDeviceId: dk.device_id,
-        senderIkSigPub: dk.ik_sig_pub,
-        recipientDeviceId: this.deviceId,
-        recipientDkKemPriv: this.kemKeypair.privateKey,
-        kemCiphertext: b64Decode(String(r.kem_ciphertext)),
-        wrappedCek: b64Decode(String(r.wrapped_cek)),
-        senderSig: b64Decode(String(r.sender_sig)),
-      });
+      let cek: Uint8Array;
+      const rawMerkleRoot = r.merkle_root;
+      if (rawMerkleRoot !== null && rawMerkleRoot !== undefined) {
+        const rawProof = r.merkle_proof;
+        const rawLeafCount = r.merkle_leaf_count;
+        if (
+          typeof rawMerkleRoot !== "string" ||
+          !Array.isArray(rawProof) ||
+          typeof rawLeafCount !== "number" ||
+          !Number.isInteger(rawLeafCount) ||
+          rawLeafCount < 1
+        ) {
+          throw new PortableClientError("Malformed Merkle-batch CEK envelope metadata");
+        }
+        const rootBytes = b64Decode(rawMerkleRoot);
+        if (rootBytes.byteLength !== 48) {
+          throw new PortableClientError("Invalid Merkle-batch root length");
+        }
+        const maxDepth = rawLeafCount <= 1 ? 0 : Math.ceil(Math.log2(rawLeafCount));
+        if (rawProof.length > 32 || rawProof.length > maxDepth) {
+          throw new PortableClientError("Merkle-batch proof exceeds maximum depth");
+        }
+        const chNorm = channelId.trim().toLowerCase();
+        const senderNorm = dk.device_id.trim().toLowerCase();
+        const recNorm = this.deviceId.trim().toLowerCase();
+        const epochNum = Number(r.epoch);
+        const leafBytes = new Uint8Array(4);
+        new DataView(leafBytes.buffer).setUint32(0, rawLeafCount, false);
+        const rootSigPayload = concatBytes(
+          utf8Encode(`${chNorm}|${epochNum}|${senderNorm}|`),
+          rootBytes,
+          utf8Encode("|"),
+          leafBytes,
+        );
+        const sigBytes = b64Decode(String(r.sender_sig));
+        const rootOk = await this.crypto.hybridVerify(
+          dk.ik_sig_pub,
+          utf8Encode("campfire-cek-merkle-batch-v1|"),
+          rootSigPayload,
+          sigBytes,
+        );
+        if (!rootOk) {
+          throw new PortableClientError("Merkle-batch CEK root signature verification failed");
+        }
+        const kemCt = b64Decode(String(r.kem_ciphertext));
+        const wrappedCek = b64Decode(String(r.wrapped_cek));
+        const envSigPayload = concatBytes(
+          utf8Encode(`${chNorm}|${epochNum}|${senderNorm}|${recNorm}|`),
+          kemCt,
+          utf8Encode("|"),
+          wrappedCek,
+        );
+        let cur = await this.crypto.sha384(
+          concatBytes(utf8Encode("campfire-cek-merkle-leaf-v1|"), envSigPayload),
+        );
+        for (const step of rawProof) {
+          if (!step || typeof step !== "object" || Array.isArray(step)) {
+            throw new PortableClientError("Invalid Merkle proof step");
+          }
+          const rec = step as Record<string, unknown>;
+          const keys = Object.keys(rec);
+          if (keys.length !== 2 || typeof rec.hash !== "string" || !/^[0-9a-f]{96}$/.test(rec.hash)) {
+            throw new PortableClientError("Invalid Merkle proof step hash");
+          }
+          if (rec.side !== "L" && rec.side !== "R") {
+            throw new PortableClientError("Invalid Merkle proof step side");
+          }
+          const sib = new Uint8Array(48);
+          for (let i = 0; i < 48; i += 1) {
+            sib[i] = parseInt(rec.hash.slice(i * 2, i * 2 + 2), 16);
+          }
+          cur = await this.crypto.sha384(
+            concatBytes(
+              utf8Encode("campfire-cek-merkle-node-v1|"),
+              rec.side === "L" ? sib : cur,
+              rec.side === "L" ? cur : sib,
+            ),
+          );
+        }
+        let diff = 0;
+        for (let i = 0; i < 48; i += 1) diff |= cur[i] ^ rootBytes[i];
+        if (diff !== 0) {
+          throw new PortableClientError("Merkle-batch CEK inclusion proof verification failed");
+        }
+        const sharedSecret = await this.crypto.kemDecapsulate(this.kemKeypair.privateKey, kemCt);
+        const aad = utf8Encode(`campfire-cek-env-v1|${chNorm}|${epochNum}|${senderNorm}|${recNorm}`);
+        cek = await this.crypto.aeadDecrypt(
+          sharedSecret,
+          wrappedCek.subarray(0, AES256GCM_NONCE_LEN),
+          wrappedCek.subarray(AES256GCM_NONCE_LEN),
+          aad,
+        );
+      } else {
+        cek = await this.crypto.unwrapCekEnvelope({
+          channelId,
+          epoch: Number(r.epoch),
+          senderDeviceId: dk.device_id,
+          senderIkSigPub: dk.ik_sig_pub,
+          recipientDeviceId: this.deviceId,
+          recipientDkKemPriv: this.kemKeypair.privateKey,
+          kemCiphertext: b64Decode(String(r.kem_ciphertext)),
+          wrappedCek: b64Decode(String(r.wrapped_cek)),
+          senderSig: b64Decode(String(r.sender_sig)),
+        });
+      }
       this.setChannelCek(channelId, Number(r.epoch), cek);
       unwrapped += 1;
     }
@@ -1498,6 +1592,14 @@ export class CampfirePortableClient {
     const channelIsArchived = options.channelIsArchived ?? false;
     const channelId = String(payload.channel_id);
     const msgId = String(payload.id);
+    if (
+      (payload.chain_index !== null && payload.chain_index !== undefined) ||
+      (payload.ratchet_header !== null && payload.ratchet_header !== undefined)
+    ) {
+      throw new PortableClientError(
+        `unsupported_ratchet_envelope: message ${msgId} uses Phase 14.5 ratchet headers`,
+      );
+    }
     const authorId = String(payload.author_id);
     const senderDeviceId = String(payload.sender_device_id);
     const epoch = Number(payload.epoch);
@@ -1539,13 +1641,23 @@ export class CampfirePortableClient {
     const msgType = String(payload.message_type ?? "default");
     const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
 
-    let dk = hasSig ? this.deviceKeyCache.get(senderDeviceId.toLowerCase()) : undefined;
-    if (hasSig && !dk) {
+    let dk = hasSig || deniableAccepted ? this.deviceKeyCache.get(senderDeviceId.toLowerCase()) : undefined;
+    if ((hasSig || deniableAccepted) && !dk) {
       const keys = await this.getChannelKeys(channelId, true);
       dk = keys.find((k) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
     }
-    if (hasSig && !dk && requireValidSignature) {
+    if ((hasSig || deniableAccepted) && !dk && requireValidSignature) {
       throw new PortableClientError(`Unknown sender device ${senderDeviceId}`);
+    }
+    if (
+      deniableAccepted &&
+      requireValidSignature &&
+      dk?.user_id &&
+      dk.user_id.toLowerCase() !== authorId.toLowerCase()
+    ) {
+      throw new PortableClientError(
+        `Deniable 1:1 DM ${msgId} sender device ${senderDeviceId} does not belong to author`,
+      );
     }
 
     let sigOk = false;

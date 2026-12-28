@@ -2134,18 +2134,87 @@ export class CampfireClient {
             this.tofu.verifyAndPin(`device:${senderDeviceId.toLowerCase()}`, fp);
           }
         }
-        const cek = crypto.unwrapCekEnvelope({
-          channelId: envelopeChannelId,
-          epoch: Number(r.epoch),
-          senderDeviceId,
-          recipientDeviceId: String(r.recipient_device_id),
-          recipientDkKemPriv: this.kemKeypair!.privateKey,
-          senderIkSigPub: senderPub,
-          kemCiphertext: crypto.b64Decode(String(r.kem_ciphertext)),
-          wrappedCek: crypto.b64Decode(String(r.wrapped_cek)),
-          senderSig: crypto.b64Decode(String(r.sender_sig)),
-          recipientDkKemPub: this.kemKeypair!.publicKey,
-        });
+        const rawMerkleRoot = r.merkle_root;
+        let cek: Buffer;
+        if (rawMerkleRoot !== null && rawMerkleRoot !== undefined) {
+          const rawProof = r.merkle_proof;
+          const rawLeafCount = r.merkle_leaf_count;
+          if (
+            !Number.isInteger(rawLeafCount) ||
+            rawLeafCount < 1 ||
+            !Array.isArray(rawProof) ||
+            typeof rawMerkleRoot !== "string"
+          ) {
+            throw new crypto.DecryptionError("Malformed Merkle-batch CEK envelope metadata");
+          }
+          const {
+            CEK_MERKLE_BATCH_SIG_DOMAIN,
+            buildMerkleRootSigPayload,
+            verifyMerkleEnvelopeProof,
+          } = await import("./scale_pq.ts");
+          const senderSigBytes = crypto.b64Decode(String(r.sender_sig));
+          const rootSigPayload = buildMerkleRootSigPayload(
+            envelopeChannelId,
+            Number(r.epoch),
+            senderDeviceId,
+            rawMerkleRoot,
+            rawLeafCount,
+          );
+          if (
+            !crypto.sigVerify(
+              senderPub,
+              rootSigPayload,
+              senderSigBytes,
+              CEK_MERKLE_BATCH_SIG_DOMAIN,
+            )
+          ) {
+            throw new crypto.DecryptionError("Merkle-batch CEK root signature verification failed");
+          }
+          const kemCt = crypto.b64Decode(String(r.kem_ciphertext));
+          const wrappedCek = crypto.b64Decode(String(r.wrapped_cek));
+          const envSigPayload = crypto.buildCekEnvelopeSigPayload(
+            envelopeChannelId,
+            Number(r.epoch),
+            senderDeviceId,
+            String(r.recipient_device_id),
+            kemCt,
+            wrappedCek,
+          );
+          if (
+            !verifyMerkleEnvelopeProof(envSigPayload, rawProof, rawMerkleRoot, {
+              leafCount: rawLeafCount,
+            })
+          ) {
+            throw new crypto.DecryptionError(
+              "Merkle-batch CEK inclusion proof verification failed",
+            );
+          }
+          const sharedSecret = crypto.kemDecapsulate(
+            this.kemKeypair!.privateKey,
+            kemCt,
+            this.kemKeypair!.publicKey,
+          );
+          const aad = crypto.buildCekEnvelopeAad(
+            envelopeChannelId,
+            Number(r.epoch),
+            senderDeviceId,
+            String(r.recipient_device_id),
+          );
+          cek = crypto.aeadDecrypt(sharedSecret, wrappedCek.subarray(0, 12), wrappedCek.subarray(12), aad);
+        } else {
+          cek = crypto.unwrapCekEnvelope({
+            channelId: envelopeChannelId,
+            epoch: Number(r.epoch),
+            senderDeviceId,
+            recipientDeviceId: String(r.recipient_device_id),
+            recipientDkKemPriv: this.kemKeypair!.privateKey,
+            senderIkSigPub: senderPub,
+            kemCiphertext: crypto.b64Decode(String(r.kem_ciphertext)),
+            wrappedCek: crypto.b64Decode(String(r.wrapped_cek)),
+            senderSig: crypto.b64Decode(String(r.sender_sig)),
+            recipientDkKemPub: this.kemKeypair!.publicKey,
+          });
+        }
         this.setChannelCek(envelopeChannelId, Number(r.epoch), cek);
       }
     });
@@ -2930,6 +2999,16 @@ export class CampfireClient {
       throw new MissingChannelKeyError(`No CEK available for ${channelId} epoch ${epoch}`);
     }
     const msgId = String(row.id);
+    if (row.chain_index !== null && row.chain_index !== undefined) {
+      throw new crypto.CampfireCryptoError(
+        `unsupported_ratchet_envelope: message ${msgId} uses Phase 14.5 ratchet headers`,
+      );
+    }
+    if (row.ratchet_header !== null && row.ratchet_header !== undefined) {
+      throw new crypto.CampfireCryptoError(
+        `unsupported_ratchet_envelope: message ${msgId} uses Phase 14.5 ratchet headers`,
+      );
+    }
     const authorId = String(row.author_id);
     const senderDeviceId = String(row.sender_device_id);
     const replyToId = row.reply_to_id ? String(row.reply_to_id) : null;
@@ -2964,10 +3043,20 @@ export class CampfireClient {
     }
     const msgType = String(row.message_type ?? "default");
     const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
-    let senderKey = hasSig ? this.getCachedDeviceKey(senderDeviceId) : undefined;
-    if (hasSig && !senderKey) {
+    let senderKey = hasSig || deniableAccepted ? this.getCachedDeviceKey(senderDeviceId) : undefined;
+    if ((hasSig || deniableAccepted) && !senderKey) {
       await this.fetchChannelKeysRateLimited(channelId, true);
       senderKey = this.getCachedDeviceKey(senderDeviceId);
+    }
+    if (
+      deniableAccepted &&
+      requireValidSignature &&
+      (!senderKey ||
+        (senderKey.user_id && senderKey.user_id.toLowerCase() !== authorId.toLowerCase()))
+    ) {
+      throw new crypto.CampfireCryptoError(
+        `Deniable 1:1 DM ${msgId} sender device ${senderDeviceId} is missing or does not belong to author`,
+      );
     }
     let sigValid = false;
     let plaintext: Buffer;

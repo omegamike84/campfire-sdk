@@ -1668,12 +1668,11 @@ def unpad_attachment_payload(
             f"Non-minimal cf_pad_v1 attachment bucket: got {len(raw)}, "
             f"expected {expected_bucket} for payload_len {payload_len}"
         )
-    pad_or = 0
-    for b in raw[CF_PAD_HEADER_LEN + payload_len :]:
-        pad_or |= b
-    if pad_or != 0:
+    pad_start = CF_PAD_HEADER_LEN + payload_len
+    pad_len = len(raw) - pad_start
+    if pad_len > 0 and not hmac.compare_digest(memoryview(raw)[pad_start:], bytes(pad_len)):
         raise DecryptionError("Non-zero padding byte detected in cf_pad_v1 attachment")
-    return raw[CF_PAD_HEADER_LEN : CF_PAD_HEADER_LEN + payload_len]
+    return raw[CF_PAD_HEADER_LEN:pad_start]
 
 
 def encrypt_message(

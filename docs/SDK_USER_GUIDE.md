@@ -1148,6 +1148,42 @@ Call `client.getInfo(false)` during onboarding so you can inspect `server_sig_fi
 
 Python (`CampfireClient`) provides 1:1 snake_case equivalents for every method listed above.
 
+### Fault-Tolerant Message History, Reconnect Catch-Up & Cursor Pagination
+
+Use `listMessagesPage` / `list_messages_page` instead of assuming every historical row on a channel can be decrypted by a newly added device. By default (`skipUndecryptable: true`, `autoFetchEnvelopes: true`), one undecryptable older message (for example, from an earlier key epoch created before this device joined) never aborts the entire page:
+
+- **TypeScript (`@campfire/sdk` and `@campfire/sdk/browser`):**
+  ```ts
+  const page = await client.listMessagesPage(channelId, {
+    limit: 50, // clamped to 1..100
+    beforeId: prevPage?.next_before_id ?? undefined,
+    beforeCreatedAt: prevPage?.next_before_created_at ?? undefined,
+    skipUndecryptable: true,   // default; TOFU mismatches STILL throw hard
+    autoFetchEnvelopes: true,  // fetches /envelopes/me at most once per page
+  });
+  // page.messages (DESC newest-first), page.has_more, page.next_before_id,
+  // page.next_before_created_at, page.skipped (UndecryptableMessageEntry[]),
+  // page.missing_epochs (sorted unique epoch numbers)
+  ```
+- **Python (`campfire_sdk`):**
+  ```python
+  page = await client.list_messages_page(
+      channel_id,
+      limit=50,
+      before_id=prev_page.next_before_id if prev_page else None,
+      before_created_at=prev_page.next_before_created_at if prev_page else None,
+      skip_undecryptable=True,
+      auto_fetch_envelopes=True,
+  )
+  ```
+
+`listMessages` / `list_messages` delegate to `listMessagesPage` / `list_messages_page` and return `page.messages` for backward compatibility.
+
+**Security & zero-knowledge behavior:**
+- `TofuKeyMismatchError` / `PortableTofuMismatchError` is **never** swallowed, even when `skipUndecryptable` is `true`.
+- Messages sent while a client was disconnected (same epoch, or any epoch whose CEK was wrapped for this device) catch up automatically when the client re-syncs on WS `auth_ok` reconnect, conversation open, or `cek_envelope_available`.
+- Messages from older epochs created *before* a device was linked remain unreadable on that device until an existing logged-in device shares those historical epoch CEKs — surface a single collapsed notice using `page.skipped` and `page.missing_epochs` rather than dropping newer messages.
+
 ---
 
 ## 19. Troubleshooting
@@ -1164,3 +1200,4 @@ Python (`CampfireClient`) provides 1:1 snake_case equivalents for every method l
 | `TofuKeyMismatchError` | Server or peer identity key changed after first pin. | Stop the bot. Confirm the key change with the server admin out of band before updating the TOFU pin file. |
 | `CampfireCryptoError` on incoming message | `sender_sig` is missing, malformed, or fails `Ed25519 + ML-DSA-65` verification. | Confirm the sender registered a valid Hybrid PQ device key with `device_self_sig`. |
 | Node.js `ERR_CRYPTO_INVALID_ARG_VALUE` | Node.js is older than 24 or lacks OpenSSL PQ support. | Upgrade to Node.js 24+ and re-run `npm test` in `ts/`. |
+| History shows only new messages after linking a device | Older rows belong to earlier key epochs this device does not hold (zero-knowledge E2EE), or a caller aborted on the first undecryptable row. | Use `listMessagesPage` / `list_messages_page` to keep decryptable messages visible, display `page.skipped` / `page.missing_epochs`, and share historical epoch CEKs from an existing device if needed. |

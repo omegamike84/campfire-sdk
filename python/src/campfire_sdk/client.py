@@ -1838,20 +1838,91 @@ class CampfireClient:
                         self.tofu.verify_and_pin(f"device:{env.sender_device_id.lower()}", fp)
                 kem_priv = self.kem_keypair.private_key
                 kem_pub = self.kem_keypair.public_key
-                cek = await asyncio.to_thread(
-                    lambda env=env, kem_priv=kem_priv, kem_pub=kem_pub: crypto.unwrap_cek_envelope(
-                        channel_id=env.channel_id,
-                        epoch=env.epoch,
-                        sender_device_id=env.sender_device_id,
-                        recipient_device_id=env.recipient_device_id,
-                        recipient_dk_kem_priv=kem_priv,
-                        sender_ik_sig_pub=env.sender_ik_sig_pub,
-                        kem_ciphertext=env.kem_ciphertext,
-                        wrapped_cek=env.wrapped_cek,
-                        sender_sig=env.sender_sig,
-                        recipient_dk_kem_pub=kem_pub,
+                raw_merkle_root = r.get("merkle_root")
+                if raw_merkle_root is not None:
+                    raw_proof = r.get("merkle_proof")
+                    raw_leaf_count = r.get("merkle_leaf_count")
+                    from campfire_sdk import scale_pq
+
+                    def _unwrap_merkle(
+                        env: CekEnvelope = env,
+                        kem_priv: bytes = kem_priv,
+                        kem_pub: bytes = kem_pub,
+                        raw_merkle_root: Any = raw_merkle_root,
+                        raw_proof: Any = raw_proof,
+                        raw_leaf_count: Any = raw_leaf_count,
+                    ) -> bytes:
+                        if (
+                            not isinstance(raw_leaf_count, int)
+                            or isinstance(raw_leaf_count, bool)
+                            or raw_leaf_count < 1
+                            or not isinstance(raw_proof, list)
+                        ):
+                            raise crypto.DecryptionError(
+                                "Malformed Merkle-batch CEK envelope metadata"
+                            )
+                        root_sig_payload = scale_pq.build_merkle_root_sig_payload(
+                            env.channel_id,
+                            env.epoch,
+                            env.sender_device_id,
+                            raw_merkle_root,
+                            raw_leaf_count,
+                        )
+                        if not crypto.sig_verify(
+                            env.sender_ik_sig_pub,
+                            root_sig_payload,
+                            env.sender_sig,
+                            domain_prefix=scale_pq.CEK_MERKLE_BATCH_SIG_DOMAIN,
+                        ):
+                            raise crypto.DecryptionError(
+                                "Merkle-batch CEK root signature verification failed"
+                            )
+                        env_sig_payload = crypto.build_cek_envelope_sig_payload(
+                            env.channel_id,
+                            env.epoch,
+                            env.sender_device_id,
+                            env.recipient_device_id,
+                            env.kem_ciphertext,
+                            env.wrapped_cek,
+                        )
+                        if not scale_pq.verify_merkle_envelope_proof(
+                            env_sig_payload,
+                            raw_proof,
+                            raw_merkle_root,
+                            leaf_count=raw_leaf_count,
+                        ):
+                            raise crypto.DecryptionError(
+                                "Merkle-batch CEK inclusion proof verification failed"
+                            )
+                        shared_secret = crypto.kem_decapsulate(
+                            kem_priv, env.kem_ciphertext, recipient_dk_kem_pub=kem_pub
+                        )
+                        aad = crypto.build_cek_envelope_aad(
+                            env.channel_id,
+                            env.epoch,
+                            env.sender_device_id,
+                            env.recipient_device_id,
+                        )
+                        return crypto.aead_decrypt(
+                            shared_secret, env.wrapped_cek[:12], env.wrapped_cek[12:], aad
+                        )
+
+                    cek = await asyncio.to_thread(_unwrap_merkle)
+                else:
+                    cek = await asyncio.to_thread(
+                        lambda env=env, kem_priv=kem_priv, kem_pub=kem_pub: crypto.unwrap_cek_envelope(
+                            channel_id=env.channel_id,
+                            epoch=env.epoch,
+                            sender_device_id=env.sender_device_id,
+                            recipient_device_id=env.recipient_device_id,
+                            recipient_dk_kem_priv=kem_priv,
+                            sender_ik_sig_pub=env.sender_ik_sig_pub,
+                            kem_ciphertext=env.kem_ciphertext,
+                            wrapped_cek=env.wrapped_cek,
+                            sender_sig=env.sender_sig,
+                            recipient_dk_kem_pub=kem_pub,
+                        )
                     )
-                )
                 self.set_channel_cek(env.channel_id, env.epoch, cek)
                 unwrapped_map[env.epoch] = cek
         return unwrapped_map
@@ -2445,6 +2516,10 @@ class CampfireClient:
                 f"No CEK available for channel {channel_id} epoch {epoch}"
             )
         msg_id = str(row["id"])
+        if row.get("chain_index") is not None or row.get("ratchet_header") is not None:
+            raise crypto.CampfireCryptoError(
+                f"unsupported_ratchet_envelope: message {msg_id} uses Phase 14.5 ratchet headers"
+            )
         author_id = str(row["author_id"])
         sender_device_id = str(row["sender_device_id"])
         reply_to_id = row.get("reply_to_id")
@@ -2478,6 +2553,22 @@ class CampfireClient:
             if sender_key is None:
                 await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
                 sender_key = self._get_cached_device_key(sender_device_id)
+        elif deniable_accepted:
+            sender_key = self._get_cached_device_key(sender_device_id)
+            if sender_key is None:
+                await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
+                sender_key = self._get_cached_device_key(sender_device_id)
+            if require_valid_signature and (
+                sender_key is None
+                or (
+                    getattr(sender_key, "user_id", None)
+                    and str(sender_key.user_id).lower() != author_id.lower()
+                )
+            ):
+                raise crypto.CampfireCryptoError(
+                    f"Deniable 1:1 DM {msg_id} sender device {sender_device_id} "
+                    "is missing or does not belong to author"
+                )
 
         if row.get("edited_at"):
             edit_aad = crypto.build_message_edit_aad(channel_id, msg_id, author_id, epoch)
