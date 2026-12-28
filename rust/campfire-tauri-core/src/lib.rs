@@ -1,0 +1,24 @@
+//! Shared Tauri v2 pure-Rust core for Campfire desktop clients (`campfire-pager`, `campfire-desktop`).
+//!
+//! Apache-2.0 — see `../../LICENSE`.
+
+pub mod audio;
+pub mod autostart;
+pub mod hotkeys;
+pub mod net;
+pub mod pqc;
+pub mod proxy;
+pub mod store;
+
+/// Guard Tauri commands that must only be invoked from the primary application window.
+pub fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Command restricted to main window".into());
+    }
+    Ok(())
+}
+
+/// Install the `aws-lc-rs` rustls crypto provider with post-quantum hybrid TLS 1.3 preference.
+pub fn install_pq_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}

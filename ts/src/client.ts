@@ -146,80 +146,81 @@ import {
   type VerifiedServerCard,
   type WellKnownServerInfo,
 } from "./models.ts";
-import type { CampfireCryptoProvider } from "./provider.ts";
+import {
+  CampfireClientError,
+  MfaRequiredError,
+  MissingChannelKeyError,
+  PortableClientError,
+  PortableMfaRequiredError,
+  PortableMissingKeyError,
+  PortableTofuMismatchError,
+  PortableTofuPinStore,
+  TofuKeyMismatchError,
+  type CampfireCryptoProvider,
+  type PinStorage,
+} from "./provider.ts";
+import {
+  CampfirePortableClient,
+  CEK_ENVELOPE_UPLOAD_BATCH_SIZE,
+  DEFAULT_MAX_CEK_CACHE_SIZE,
+  DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
+  DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+  MAX_ATTACHMENT_DOWNLOAD_BYTES,
+  MAX_ATTACHMENT_PREVIEW_BYTES,
+  MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+  MAX_CUSTOM_ROOM_BLOB_BYTES,
+  MAX_HTTP_RESPONSE_BYTES,
+  MAX_JUKEBOX_BLOB_BYTES,
+  MAX_SERVER_ICON_BYTES,
+  MAX_TRACE_BLOB_BYTES,
+  MAX_WS_FRAME_BYTES,
+  UPLOAD_MAX_RETRIES,
+  type CacheEvictionStats,
+} from "./portable_client.ts";
+import {
+  GLOBAL_CEK_ROTATION_REASONS,
+  MAX_RETRY_AFTER_SECONDS,
+  RETRY_BACKOFF_BASE_SECONDS,
+  lruGet,
+  lruSet,
+  normalizeHostname,
+  normOptStr,
+  parseRetryAfterMs,
+  validateNexusRelayUrl,
+  validatePositiveInt,
+  validateWellKnownInfo,
+} from "./portable_transport.ts";
+
+export {
+  CampfireClientError,
+  MfaRequiredError,
+  MissingChannelKeyError,
+  PortableClientError,
+  PortableMfaRequiredError,
+  PortableMissingKeyError,
+  PortableTofuMismatchError,
+  TofuKeyMismatchError,
+  CEK_ENVELOPE_UPLOAD_BATCH_SIZE,
+  DEFAULT_MAX_CEK_CACHE_SIZE,
+  DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
+  DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+  MAX_ATTACHMENT_DOWNLOAD_BYTES,
+  MAX_ATTACHMENT_PREVIEW_BYTES,
+  MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+  MAX_CUSTOM_ROOM_BLOB_BYTES,
+  MAX_HTTP_RESPONSE_BYTES,
+  MAX_JUKEBOX_BLOB_BYTES,
+  MAX_RETRY_AFTER_SECONDS,
+  MAX_SERVER_ICON_BYTES,
+  MAX_TRACE_BLOB_BYTES,
+  MAX_WS_FRAME_BYTES,
+  RETRY_BACKOFF_BASE_SECONDS,
+  UPLOAD_MAX_RETRIES,
+  type CacheEvictionStats,
+};
 
 const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 const LEGACY_SERVER_PIN_KEY = "server:identity";
-
-export const CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200;
-export const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB (2_097_152 bytes)
-export const MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB for large PQ key dirs
-export const MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024; // 60 MiB cap for encrypted attachments
-export const MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024; // 4 MiB cap for encrypted previews
-export const MAX_TRACE_BLOB_BYTES = 8 * 1024 * 1024; // 8 MiB cap for encrypted Hearth Trace blobs
-export const MAX_WS_FRAME_BYTES = 256 * 1024; // 256 KiB (262_144 bytes)
-export const MAX_RETRY_AFTER_SECONDS = 30;
-export const RETRY_BACKOFF_BASE_SECONDS = 0.5;
-export const UPLOAD_MAX_RETRIES = 4;
-export const DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE = 4096;
-export const DEFAULT_MAX_CEK_CACHE_SIZE = 2048;
-export const DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE = 2048;
-
-const GLOBAL_CEK_ROTATION_REASONS = new Set([
-  "device_revoked",
-  "ban",
-  "member_deleted",
-  "identity_reset",
-]);
-
-function validatePositiveInt(name: string, value: number): number {
-  if (!Number.isInteger(value) || value < 1) {
-    throw new RangeError(`${name} must be a positive integer >= 1, got ${String(value)}`);
-  }
-  return value;
-}
-
-function normOptStr(value: unknown): string {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
-}
-
-function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
-  if (!map.has(key)) return undefined;
-  const value = map.get(key)!;
-  map.delete(key);
-  map.set(key, value);
-  return value;
-}
-
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  while (map.size > maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
-export interface CacheEvictionStats {
-  devicesEvicted: number;
-  ceksEvicted: number;
-  cooldownsCleared: number;
-}
-
-function parseRetryAfterMs(headerValue: string | null, attempt: number): number {
-  if (headerValue !== null) {
-    const raw = headerValue.trim();
-    if (raw.length > 0) {
-      const parsed = Number(raw);
-      if (Number.isFinite(parsed) && parsed >= 0) {
-        return Math.min(MAX_RETRY_AFTER_SECONDS, parsed) * 1000;
-      }
-    }
-  }
-  return Math.min(MAX_RETRY_AFTER_SECONDS, RETRY_BACKOFF_BASE_SECONDS * 2 ** attempt) * 1000;
-}
 
 function normalizeServerPinKey(baseUrl?: string): string {
   if (!baseUrl) return LEGACY_SERVER_PIN_KEY;
@@ -282,149 +283,6 @@ async function readResponseTextCapped(
   maxBytes = MAX_HTTP_RESPONSE_BYTES,
 ): Promise<string> {
   return (await readResponseBytesCapped(resp, maxBytes)).toString("utf8");
-}
-
-function normalizeHostname(host: string): string {
-  return host.trim().toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
-}
-
-function validateNexusRelayUrl(relayUrl: string): string {
-  const cleaned = relayUrl.trim().replace(/\/+$/, "");
-  if (!cleaned) {
-    throw new CampfireClientError("Nexus relayUrl must not be empty");
-  }
-  for (let i = 0; i < cleaned.length; i++) {
-    const code = cleaned.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f || /\s/.test(cleaned[i]!)) {
-      throw new CampfireClientError("Nexus relayUrl must not contain whitespace or control chars");
-    }
-  }
-  if (cleaned.includes("#")) {
-    throw new CampfireClientError("Nexus relayUrl must not contain fragments");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(cleaned);
-  } catch {
-    throw new CampfireClientError(`Invalid Nexus relayUrl: ${relayUrl}`);
-  }
-  const authority = cleaned.split("/")[2] ?? "";
-  if (parsed.username || parsed.password || authority.includes("@")) {
-    throw new CampfireClientError("Nexus relayUrl must not contain userinfo credentials");
-  }
-  const host = normalizeHostname(parsed.hostname);
-  if (!host) {
-    throw new CampfireClientError(`Nexus relayUrl missing hostname: ${relayUrl}`);
-  }
-  if (parsed.protocol === "http:") {
-    if (!LOOPBACK_HOSTS.has(host)) {
-      throw new CampfireClientError(
-        `Insecure Nexus relayUrl scheme http: for host ${host}; https:// is required outside localhost/loopback`,
-      );
-    }
-  } else if (parsed.protocol !== "https:") {
-    throw new CampfireClientError(
-      `Unsupported Nexus relayUrl scheme ${parsed.protocol}; https:// is required`,
-    );
-  }
-  return cleaned;
-}
-
-function validateWellKnownInfo(
-  data: WellKnownServerInfo,
-  queriedUrl: string,
-  requireFederationEnabled = false,
-): WellKnownServerInfo {
-  const rawDomain = String(data.domain);
-  const domainNorm = normalizeHostname(rawDomain);
-  const apiBaseUrl = String(data.api_base_url).trim();
-  const federationEnabled = Boolean(data.federation_enabled);
-
-  let parsedApi: URL;
-  try {
-    parsedApi = new URL(apiBaseUrl);
-  } catch {
-    throw new CampfireClientError(`Invalid well-known api_base_url: ${JSON.stringify(apiBaseUrl)}`);
-  }
-
-  const apiScheme = parsedApi.protocol.toLowerCase();
-  const apiHost = normalizeHostname(parsedApi.hostname);
-  if (!apiHost) {
-    throw new CampfireClientError(
-      `Invalid well-known api_base_url (missing hostname): ${JSON.stringify(apiBaseUrl)}`,
-    );
-  }
-  if (apiScheme === "http:") {
-    if (!LOOPBACK_HOSTS.has(apiHost)) {
-      throw new CampfireClientError(
-        `Insecure well-known api_base_url scheme '${apiScheme}' for host '${apiHost}'; https:// is required outside localhost/loopback`,
-      );
-    }
-  } else if (apiScheme !== "https:") {
-    throw new CampfireClientError(
-      `Unsupported well-known api_base_url scheme '${apiScheme}'; https:// is required`,
-    );
-  }
-
-  let targetHost = "";
-  try {
-    targetHost = normalizeHostname(new URL(queriedUrl).hostname);
-  } catch {
-    targetHost = "";
-  }
-  if (targetHost && apiHost !== targetHost) {
-    throw new CampfireClientError(
-      `Well-known api_base_url host '${apiHost}' does not match queried domain '${targetHost}'`,
-    );
-  }
-  if (domainNorm && targetHost && domainNorm !== targetHost) {
-    throw new CampfireClientError(
-      `Well-known domain '${rawDomain}' does not match queried domain '${targetHost}'`,
-    );
-  }
-  if (requireFederationEnabled && !federationEnabled) {
-    throw new CampfireClientError(`Federation is disabled on '${targetHost || domainNorm}'`);
-  }
-
-  return {
-    domain: rawDomain,
-    api_base_url: apiBaseUrl,
-    api_version: String(data.api_version),
-    pqc_suite_version: String(data.pqc_suite_version),
-    server_sig_fingerprint_sha384: String(data.server_sig_fingerprint_sha384),
-    federation_enabled: federationEnabled,
-  };
-}
-
-export class CampfireClientError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CampfireClientError";
-  }
-}
-
-export class TofuKeyMismatchError extends CampfireClientError {
-  constructor(message: string) {
-    super(message);
-    this.name = "TofuKeyMismatchError";
-  }
-}
-
-export class MissingChannelKeyError extends CampfireClientError {
-  constructor(message: string) {
-    super(message);
-    this.name = "MissingChannelKeyError";
-  }
-}
-
-export class MfaRequiredError extends CampfireClientError {
-  readonly mfaRequired = true;
-  readonly status = 401;
-
-  constructor(message = "Multi-factor authentication code required") {
-    super(message);
-    this.name = "MfaRequiredError";
-  }
 }
 
 /** Create a `CampfireCryptoProvider` backed by Node 24+ native OpenSSL (`./crypto.ts`). */
@@ -633,6 +491,7 @@ export class TofuPinStore {
   private readonly pins: Record<string, string> = {};
   private batchDepth = 0;
   private dirty = false;
+  private version = 0;
 
   constructor(path?: string | null) {
     this.path = path ?? null;
@@ -657,6 +516,7 @@ export class TofuPinStore {
     for (const [k, v] of Object.entries(loaded)) {
       this.pins[k] = String(v);
     }
+    this.version += 1;
   }
 
   async saveAsync(): Promise<void> {
@@ -706,6 +566,7 @@ export class TofuPinStore {
     const existing = this.pins[keyId];
     if (!existing) {
       this.pins[keyId] = normalized;
+      this.version += 1;
       this.dirty = true;
       if (this.batchDepth === 0) {
         this.save();
@@ -770,6 +631,7 @@ export class TofuPinStore {
       }
       delete this.pins[LEGACY_SERVER_PIN_KEY];
       this.pins[pinKey] = computed;
+      this.version += 1;
       this.dirty = true;
       if (this.batchDepth === 0) {
         this.save();
@@ -783,6 +645,7 @@ export class TofuPinStore {
     const existed = keyId in this.pins;
     if (existed) {
       delete this.pins[keyId];
+      this.version += 1;
       this.dirty = true;
       if (this.batchDepth === 0) {
         this.save();
@@ -793,10 +656,37 @@ export class TofuPinStore {
 
   repinKey(keyId: string, fingerprintSha384: string): void {
     this.pins[keyId] = fingerprintSha384.trim().toLowerCase();
+    this.version += 1;
     this.dirty = true;
     if (this.batchDepth === 0) {
       this.save();
     }
+  }
+
+  /** Monotonically increasing counter bumped on every pin mutation. */
+  getVersion(): number {
+    return this.version;
+  }
+
+  /** Expose a `PinStorage` adapter backed directly by this store's pin map. */
+  toPortablePinStorage(): PinStorage {
+    return {
+      load: () => ({ ...this.pins }),
+      save: (nextPins) => {
+        for (const k of Object.keys(this.pins)) {
+          if (!(k in nextPins)) delete this.pins[k];
+        }
+        for (const [k, v] of Object.entries(nextPins)) {
+          this.pins[k] = String(v);
+        }
+        this.version += 1;
+        this.dirty = true;
+        if (this.batchDepth === 0) {
+          this.save();
+        }
+      },
+      version: () => this.version,
+    };
   }
 
   private save(): void {
@@ -922,72 +812,44 @@ export interface CampfireClientOptions {
   maxChannelFetchTsCacheSize?: number;
 }
 
-export class CampfireClient {
-  readonly baseUrl: string;
-  readonly tofu: TofuPinStore;
-  private readonly botToken: string | undefined;
-  private accessToken: string | undefined;
-  private refreshToken: string | undefined;
-  private readonly fetchImpl: typeof fetch;
-  private readonly maxDeviceKeyCacheSize: number;
-  private readonly maxCekCacheSize: number;
-  private readonly maxChannelFetchTsCacheSize: number;
-  private readonly cekCache = new Map<string, Buffer>();
-  private readonly deviceKeyCache = new Map<string, DeviceKey>();
-  private readonly dmRatchets = new Map<string, any>();
-  private readonly treekemStates = new Map<string, any>();
-  private pinnedCommunityRoot: {
-    community_id: string;
-    quorum_threshold: number;
-    stewards: Record<string, Buffer>;
-    monotonic_seq: number;
-  } | null = null;
-  private readonly channelKeyRefreshCooldownMs: number;
-  private readonly channelKeyFetchTs = new Map<string, number>();
-  private readonly channelKeyFetchInflight = new Map<string, Promise<DeviceKey[]>>();
-  private cacheEvictionGen = 0;
-  private activeWs: WebSocket | null = null;
-
-  deviceId: string;
-  userId: string | undefined;
-  sigKeypair: crypto.HybridSigKeypair | undefined;
-  kemKeypair: crypto.HybridKemKeypair | undefined;
+export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer> {
+  declare readonly tofu: TofuPinStore;
+  declare sigKeypair: crypto.HybridSigKeypair | undefined;
+  declare kemKeypair: crypto.HybridKemKeypair | undefined;
+  declare protected activeWs: WebSocket | null;
 
   constructor(baseUrl: string, options: CampfireClientOptions = {}) {
-    this.maxDeviceKeyCacheSize = validatePositiveInt(
-      "maxDeviceKeyCacheSize",
-      options.maxDeviceKeyCacheSize ?? DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
-    );
-    this.maxCekCacheSize = validatePositiveInt(
-      "maxCekCacheSize",
-      options.maxCekCacheSize ?? DEFAULT_MAX_CEK_CACHE_SIZE,
-    );
-    this.maxChannelFetchTsCacheSize = validatePositiveInt(
-      "maxChannelFetchTsCacheSize",
-      options.maxChannelFetchTsCacheSize ?? DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
-    );
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.botToken = options.botToken;
-    this.accessToken = options.accessToken ?? options.botToken;
-    this.refreshToken = options.refreshToken;
-    this.deviceId = options.deviceId ?? randomUUID();
-    this.userId = options.userId;
-    this.sigKeypair = options.sigKeypair;
-    this.kemKeypair = options.kemKeypair;
-    this.tofu = options.tofuStore ?? new TofuPinStore();
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.channelKeyRefreshCooldownMs = options.channelKeyRefreshCooldownMs ?? 15_000;
+    const cryptoProvider = createNodeCryptoProvider();
+    const nodeTofu = options.tofuStore ?? new TofuPinStore();
+    const portableTofu = new PortableTofuPinStore(cryptoProvider, nodeTofu.toPortablePinStorage());
+    super(baseUrl, {
+      cryptoProvider,
+      tofuStore: portableTofu,
+      botToken: options.botToken,
+      accessToken: options.accessToken,
+      refreshToken: options.refreshToken,
+      deviceId: options.deviceId ?? randomUUID(),
+      userId: options.userId,
+      sigKeypair: options.sigKeypair,
+      kemKeypair: options.kemKeypair,
+      fetchImpl: options.fetchImpl ?? globalThis.fetch,
+      channelKeyRefreshCooldownMs: options.channelKeyRefreshCooldownMs,
+      maxDeviceKeyCacheSize: options.maxDeviceKeyCacheSize,
+      maxCekCacheSize: options.maxCekCacheSize,
+      maxChannelFetchTsCacheSize: options.maxChannelFetchTsCacheSize,
+    });
+    (this as { tofu: TofuPinStore }).tofu = nodeTofu;
   }
 
   get isBotToken(): boolean {
     return Boolean(this.botToken?.startsWith("cfb_"));
   }
 
-  private cacheDeviceKey(dk: DeviceKey): void {
+  protected override cacheDeviceKey(dk: DeviceKey): void {
     lruSet(this.deviceKeyCache, dk.device_id.toLowerCase(), dk, this.maxDeviceKeyCacheSize);
   }
 
-  private getCachedDeviceKey(deviceId: string): DeviceKey | undefined {
+  protected override getCachedDeviceKey(deviceId: string): DeviceKey | undefined {
     return lruGet(this.deviceKeyCache, deviceId.toLowerCase());
   }
 
@@ -1266,7 +1128,7 @@ export class CampfireClient {
     return { devicesEvicted, ceksEvicted, cooldownsCleared };
   }
 
-  private async requestRaw(
+  protected override async requestRaw(
     method: string,
     path: string,
     options: {

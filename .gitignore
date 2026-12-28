@@ -12,6 +12,9 @@ build/
 # Node / TypeScript
 node_modules/
 
+# Rust
+rust/*/target/
+
 # Secrets & local keys
 bot_keys*.json
 *.key

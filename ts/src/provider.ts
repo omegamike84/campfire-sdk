@@ -5,7 +5,7 @@
  * Apache-2.0 License.
  */
 
-import { constantTimeEqual, hexEncode, utf8Encode } from "./bytes.ts";
+import { b64Decode, constantTimeEqual, hexEncode, utf8Encode } from "./bytes.ts";
 import type { DeviceKey, ServerInfo } from "./models.ts";
 
 export const PQC_SUITE_VERSION = "mlkem768-mldsa65-aes256gcm-v1";
@@ -198,6 +198,16 @@ export interface CampfireCryptoProvider {
     signature: Uint8Array,
   ): Promise<boolean>;
 
+  batchVerifyMessageSignatures?(
+    items: Array<{
+      ikSigPub: Uint8Array;
+      aad: Uint8Array;
+      nonce: Uint8Array;
+      ciphertext: Uint8Array;
+      signature: Uint8Array;
+    }>,
+  ): Promise<boolean[]>;
+
   deriveMek(cek: Uint8Array, channelId: string, epoch: number): Promise<Uint8Array>;
 
   encryptAttachmentBlob(params: {
@@ -268,18 +278,19 @@ export interface CampfireCryptoProvider {
   }): Promise<{ plaintext: Uint8Array; isFinal: boolean }>;
 }
 
-export class PortableClientError extends Error {
+export class CampfireClientError extends Error {
   status?: number;
 
   constructor(message: string, status?: number) {
     super(message);
-    this.name = "PortableClientError";
+    this.name = "CampfireClientError";
     if (status !== undefined) this.status = status;
   }
 }
 
-export class PortableMfaRequiredError extends PortableClientError {
+export class MfaRequiredError extends CampfireClientError {
   readonly mfaRequired = true;
+  override readonly status = 401;
 
   constructor(message = "Multi-factor authentication code required") {
     super(message, 401);
@@ -287,23 +298,35 @@ export class PortableMfaRequiredError extends PortableClientError {
   }
 }
 
-export class PortableTofuMismatchError extends PortableClientError {
+export class TofuKeyMismatchError extends CampfireClientError {
   constructor(message: string) {
     super(message);
     this.name = "TofuKeyMismatchError";
   }
 }
 
-export class PortableMissingKeyError extends PortableClientError {
+export class MissingChannelKeyError extends CampfireClientError {
   constructor(message: string) {
     super(message);
     this.name = "MissingChannelKeyError";
   }
 }
 
+/** Exact aliases so `instanceof` passes for both canonical and portable error names. */
+export const PortableClientError = CampfireClientError;
+export type PortableClientError = CampfireClientError;
+export const PortableMfaRequiredError = MfaRequiredError;
+export type PortableMfaRequiredError = MfaRequiredError;
+export const PortableTofuMismatchError = TofuKeyMismatchError;
+export type PortableTofuMismatchError = TofuKeyMismatchError;
+export const PortableMissingKeyError = MissingChannelKeyError;
+export type PortableMissingKeyError = MissingChannelKeyError;
+
 export interface PinStorage {
   load(): Promise<Record<string, string>> | Record<string, string>;
   save(pins: Record<string, string>): Promise<void> | void;
+  /** Optional monotonically increasing version counter to detect external mutations. */
+  version?(): number;
 }
 
 export class MemoryPinStorage implements PinStorage {
@@ -330,6 +353,7 @@ export class PortableTofuPinStore {
   private readonly crypto: CampfireCryptoProvider;
   private pins: Record<string, string> = {};
   private loaded = false;
+  private loadedVersion: number | undefined = undefined;
   private batchDepth = 0;
   private dirty = false;
 
@@ -338,11 +362,40 @@ export class PortableTofuPinStore {
     this.storage = storage ?? new MemoryPinStorage();
   }
 
+  /** Mark cached pins stale so the next operation reloads from backing `PinStorage`. */
+  markDirty(): void {
+    this.loaded = false;
+    this.loadedVersion = undefined;
+  }
+
+  /** Replace cached pins directly from a trusted live pin map. */
+  syncFrom(pins: Record<string, string>): void {
+    this.pins = { ...pins };
+    this.loaded = true;
+    this.loadedVersion = this.storage.version?.();
+  }
+
+  private async persistPins(): Promise<void> {
+    const res = this.storage.save({ ...this.pins });
+    if (res && typeof (res as Promise<void>).then === "function") {
+      await res;
+    } else {
+      this.loadedVersion = this.storage.version?.();
+    }
+  }
+
   async ensureLoaded(): Promise<void> {
-    if (this.loaded) return;
+    const currentVersion = this.storage.version?.();
+    if (this.loaded && (currentVersion === undefined || currentVersion === this.loadedVersion)) {
+      return;
+    }
+    if (this.batchDepth > 0 && this.dirty) {
+      return;
+    }
     const loaded = await this.storage.load();
     this.pins = { ...(loaded ?? {}) };
     this.loaded = true;
+    this.loadedVersion = currentVersion;
   }
 
   async runInBatchAsync<T>(fn: () => Promise<T>): Promise<T> {
@@ -354,7 +407,7 @@ export class PortableTofuPinStore {
       this.batchDepth -= 1;
       if (this.batchDepth === 0 && this.dirty) {
         this.dirty = false;
-        await this.storage.save({ ...this.pins });
+        await this.persistPins();
       }
     }
   }
@@ -372,7 +425,7 @@ export class PortableTofuPinStore {
       if (this.batchDepth > 0) {
         this.dirty = true;
       } else {
-        await this.storage.save({ ...this.pins });
+        await this.persistPins();
       }
     }
     return existed;
@@ -384,7 +437,7 @@ export class PortableTofuPinStore {
     if (this.batchDepth > 0) {
       this.dirty = true;
     } else {
-      await this.storage.save({ ...this.pins });
+      await this.persistPins();
     }
   }
 
@@ -404,7 +457,7 @@ export class PortableTofuPinStore {
     if (this.batchDepth > 0) {
       this.dirty = true;
     } else {
-      await this.storage.save({ ...this.pins });
+      await this.persistPins();
     }
   }
 
@@ -446,21 +499,47 @@ export class PortableTofuPinStore {
 
   async verifyServerInfo(info: ServerInfo, baseUrl?: string | null): Promise<void> {
     await this.ensureLoaded();
-    const fp = info.server_sig_fingerprint_sha384.trim().toLowerCase();
-    const keyId = normalizeServerPinKey(baseUrl);
-    if (keyId !== LEGACY_SERVER_PIN_KEY && !(keyId in this.pins)) {
-      const legacy = this.pins[LEGACY_SERVER_PIN_KEY];
-      if (legacy !== undefined && constantTimeEqual(utf8Encode(legacy), utf8Encode(fp))) {
-        this.pins[keyId] = fp;
-        if (this.batchDepth > 0) {
-          this.dirty = true;
-        } else {
-          await this.storage.save({ ...this.pins });
-        }
-        return;
-      }
+    if (info.pqc_suite_version !== PQC_SUITE_VERSION) {
+      throw new CampfireClientError(`Unsupported pqc_suite_version: ${info.pqc_suite_version}`);
     }
-    await this.verifyAndPin(keyId, fp);
+    let rawPub: Uint8Array;
+    try {
+      rawPub = b64Decode(info.server_sig_public_key);
+    } catch {
+      throw new TofuKeyMismatchError("Invalid base64 encoding for server_sig_public_key");
+    }
+    if (rawPub.byteLength !== HYBRID_SIG_PUB_LEN) {
+      throw new TofuKeyMismatchError(
+        `Invalid server_sig_public_key length: expected ${HYBRID_SIG_PUB_LEN}, got ${rawPub.byteLength}`,
+      );
+    }
+    const computedFp = hexEncode(await this.crypto.sigFingerprintSha384(rawPub));
+    const claimedFp = info.server_sig_fingerprint_sha384.trim().toLowerCase();
+    if (!constantTimeEqual(utf8Encode(computedFp), utf8Encode(claimedFp))) {
+      throw new TofuKeyMismatchError("Server SHA-384 fingerprint mismatch");
+    }
+    const keyId = normalizeServerPinKey(baseUrl);
+    if (
+      keyId !== LEGACY_SERVER_PIN_KEY &&
+      !(keyId in this.pins) &&
+      LEGACY_SERVER_PIN_KEY in this.pins
+    ) {
+      const legacy = this.pins[LEGACY_SERVER_PIN_KEY]!;
+      if (!constantTimeEqual(utf8Encode(legacy.trim().toLowerCase()), utf8Encode(computedFp))) {
+        throw new TofuKeyMismatchError(
+          `TOFU fingerprint mismatch for ${LEGACY_SERVER_PIN_KEY}: pinned=${legacy.slice(0, 12)}... got=${computedFp.slice(0, 12)}...`,
+        );
+      }
+      delete this.pins[LEGACY_SERVER_PIN_KEY];
+      this.pins[keyId] = computedFp;
+      if (this.batchDepth > 0) {
+        this.dirty = true;
+      } else {
+        await this.persistPins();
+      }
+      return;
+    }
+    await this.verifyAndPin(keyId, computedFp);
   }
 }
 

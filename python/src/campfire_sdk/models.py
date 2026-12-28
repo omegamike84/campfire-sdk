@@ -991,7 +991,10 @@ def build_toy_event_envelope(toy_event: ToyEvent) -> MessageEnvelope:
 
 
 def parse_message_envelope(plaintext: bytes, *, unpad: bool = True) -> MessageEnvelope:
-    """Parse a decrypted message JSON envelope with ``cf_pad_v1`` unpadding and plain-``body`` fallback."""
+    """Parse a decrypted message JSON envelope with ``cf_pad_v1`` unpadding.
+
+    Falls back to plain-``body`` when the payload is not a JSON object.
+    """
     if unpad:
         from campfire_sdk.crypto import unpad_message_payload
 
@@ -3779,3 +3782,37 @@ def parse_phase15_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
             raw_seq = payload["monotonic_seq"]
             out["monotonic_seq"] = raw_seq if _is_strict_int(raw_seq) else int(str(raw_seq))
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class JoinChannelResult:
+    """Response for ``POST /api/v1/channels/{channel_id}/join`` with optional SFrame MEK."""
+
+    livekit_url: str
+    token: str
+    room_name: str
+    expires_in_seconds: int
+    reservation_expires_in_seconds: int
+    current_key_epoch: int
+    room_snapshot: dict[str, Any]
+    mek: bytes | None = None
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        mek: bytes | None = None,
+    ) -> JoinChannelResult:
+        raw_snapshot = data.get("room_snapshot")
+        snapshot = dict(raw_snapshot) if isinstance(raw_snapshot, Mapping) else {}
+        return cls(
+            livekit_url=str(data["livekit_url"]),
+            token=str(data["token"]),
+            room_name=str(data["room_name"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            reservation_expires_in_seconds=int(data["reservation_expires_in_seconds"]),
+            current_key_epoch=int(data["current_key_epoch"]),
+            room_snapshot=snapshot,
+            mek=mek,
+        )

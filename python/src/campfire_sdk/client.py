@@ -24,6 +24,7 @@ import httpx
 import websockets
 
 from campfire_sdk import crypto
+from campfire_sdk._phase17_wave1 import _Phase17Wave1Mixin
 from campfire_sdk.models import (
     MAX_TABLE_SLICES_PER_BATCH,
     VALID_ACTIVITY_VISIBILITIES,
@@ -586,7 +587,7 @@ def _http_to_ws_url(base_url: str) -> str:
     return f"{scheme}://{parsed.netloc}/api/v1/ws"
 
 
-class CampfireClient:
+class CampfireClient(_Phase17Wave1Mixin):
     """Async zero-knowledge REST + first-frame-auth WebSocket client for Campfire."""
 
     def __init__(

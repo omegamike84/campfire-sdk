@@ -29,34 +29,67 @@ import {
 import {
   buildTextEnvelope,
   encodeEnvelope,
+  parseBardState,
   parseBoothKeyEnvelope,
   parseBoothState,
   parseChannelTracesResponse,
+  parseContactCard,
+  parseCoWatchState,
   parseHearthSpark,
   parseHearthStatus,
   parseHearthTrace,
   parseBridgeBadge,
+  parseMediaSyncSnapshot,
   parseMessageEnvelope,
   parseNotificationPreferences,
+  parsePartyState,
+  parsePartyWhisperEnvelope,
+  parsePortalBinding,
   parsePushSubscription,
+  parseTablePrivateSlice,
+  parseTableSession,
+  parseTableSliceEnvelopeItem,
+  parseTableStateEnvelope,
+  parseUploadTableSlicesResponse,
+  parseVisitKeyEnvelope,
   resolveArchivedOrigin,
   resolveBridgedAuthor,
   validateBridgedAuthor,
+  validatePortalId,
+  MAX_TABLE_SLICES_PER_BATCH,
+  VALID_BARD_SOURCE_KINDS,
+  VALID_BARD_TRANSPORT_ACTIONS,
+  VALID_COWATCH_HANDOFF_ACTIONS,
+  VALID_COWATCH_TRANSPORT_ACTIONS,
+  VALID_FEDERATION_ACCESS_VALUES,
   VALID_POSTURES,
   VALID_PRESENCE_STATES,
   VALID_PUSH_TRANSPORTS,
+  VALID_REACHABILITY_TIERS,
+  VALID_TABLE_ENVELOPE_KINDS,
+  VALID_TABLE_SEAT_ACTIONS,
   VALID_TRACE_KINDS,
   type AvatarResult,
+  type BardSourceKind,
+  type BardState,
+  type BardTransportAction,
   type BoothKeyEnvelope,
   type BoothState,
   type BridgeBadge,
   type BridgedAuthor,
   type Channel,
   type ChannelTracesResponse,
+  type CommandSpec,
+  type ContactCard,
+  type CoWatchHandoffAction,
+  type CoWatchState,
+  type CoWatchTransportAction,
   type CreateChannelOptions,
   type CustomEmoji,
   type DecryptedMessage,
   type DeviceKey,
+  type DirectoryCardEntry,
+  type DirectoryResponse,
   type DmCallAcceptResult,
   type DmCallActionResult,
   type DmCallJoinResult,
@@ -65,7 +98,13 @@ import {
   type DmParticipant,
   type DmThread,
   type FederatedCallJoinInfo,
+  type FederationAccess,
+  type FederationPeer,
   type FriendEntry,
+  type GuestChannelEnterResponse,
+  type GuestChannelLeaveResponse,
+  type GuestExchangeResponse,
+  type GuestPassportResponse,
   type HearthSpark,
   type HearthStatus,
   type HearthTrace,
@@ -74,22 +113,81 @@ import {
   type ImportMessageItem,
   type ListMessagesOptions,
   type LitChannel,
+  type MediaSyncSnapshot,
   type MessageEnvelope,
   type MessageHistoryPage,
+  type NexusDirectoryResponse,
+  type NexusEdge,
   type NotificationPreferences,
+  type PartyState,
+  type PartyWhisperEnvelope,
+  type PortalBinding,
   type PresencePosture,
   type PresenceStatus,
   type PushSubscription,
   type PushTransport,
+  type ReachabilityTier,
   type ReadState,
+  type ServerCard,
   type ServerInfo,
+  type TableEnvelopeKind,
+  type TablePrivateSlice,
+  type TableSeatAction,
+  type TableSession,
+  type TableSliceEnvelopeItem,
+  type TableStateEnvelope,
   type TraceKind,
   type UndecryptableMessageEntry,
   type UndecryptableMessageReason,
   type UpdateChannelOptions,
+  type UploadTableSlicesResponse,
   type UserDirectoryEntry,
   type UserDirectoryPage,
+  type VerifiedServerCard,
+  type VisitKeyEnvelope,
+  type WellKnownServerInfo,
 } from "./models.ts";
+import * as accountApi from "./portable_account.ts";
+import * as socialApi from "./portable_social.ts";
+import * as adminApi from "./portable_admin.ts";
+import {
+  CEK_ENVELOPE_UPLOAD_BATCH_SIZE,
+  DEFAULT_CHANNEL_KEY_REFRESH_COOLDOWN_MS,
+  DEFAULT_MAX_CEK_CACHE_SIZE,
+  DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
+  DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+  DISCOVERY_MAX_HOP_DISTANCE,
+  GLOBAL_CEK_ROTATION_REASONS,
+  MAX_ATTACHMENT_DOWNLOAD_BYTES,
+  MAX_ATTACHMENT_PREVIEW_BYTES,
+  MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+  MAX_CUSTOM_ROOM_BLOB_BYTES,
+  MAX_HTTP_RESPONSE_BYTES,
+  MAX_JUKEBOX_BLOB_BYTES,
+  MAX_SERVER_ICON_BYTES,
+  MAX_TRACE_BLOB_BYTES,
+  MAX_WS_FRAME_BYTES,
+  PASSPORT_MAX_TTL_SECONDS,
+  UPLOAD_MAX_RETRIES,
+  lruGet,
+  lruSet,
+  normalizeHostname,
+  normOptStr,
+  parseCardUtcIsoPortable,
+  parseRetryAfterMs,
+  readResponseBytesCapped,
+  readResponseTextCapped,
+  validateNexusRelayUrl,
+  validatePositiveInt,
+  validateWellKnownInfo,
+  verifyServerCardEnvelopePortable,
+  type CacheEvictionStats,
+  type PortableDomainContext,
+  type PortableRequestBytesOptions,
+  type PortableRequestJsonOptions,
+  type PortableRequestRawOptions,
+  type VerifyServerCardPortableOptions,
+} from "./portable_transport.ts";
 import {
   AES256GCM_NONCE_LEN,
   AES256GCM_TAG_LEN,
@@ -97,13 +195,17 @@ import {
   ARGON2_PARALLELISM,
   ARGON2_SALT_LEN,
   ARGON2_TIME_COST,
+  CampfireClientError,
   HYBRID_SIG_PUB_LEN,
+  MfaRequiredError,
+  MissingChannelKeyError,
   PortableClientError,
   PortableMfaRequiredError,
   PortableMissingKeyError,
   PortableTofuMismatchError,
   PortableTofuPinStore,
   PQC_SUITE_VERSION,
+  TofuKeyMismatchError,
   VAULT_AAD_PASSWORD,
   VAULT_AAD_RECOVERY,
   WS_STATE_OPEN,
@@ -115,14 +217,33 @@ import {
   type WsLike,
 } from "./provider.ts";
 
+export {
+  CampfireClientError,
+  MfaRequiredError,
+  MissingChannelKeyError,
+  PortableClientError,
+  PortableMfaRequiredError,
+  PortableMissingKeyError,
+  PortableTofuMismatchError,
+  TofuKeyMismatchError,
+  MAX_ATTACHMENT_DOWNLOAD_BYTES,
+  MAX_ATTACHMENT_PREVIEW_BYTES,
+  MAX_CHANNEL_KEYS_RESPONSE_BYTES,
+  MAX_CUSTOM_ROOM_BLOB_BYTES,
+  MAX_HTTP_RESPONSE_BYTES,
+  MAX_JUKEBOX_BLOB_BYTES,
+  MAX_SERVER_ICON_BYTES,
+  MAX_TRACE_BLOB_BYTES,
+  MAX_WS_FRAME_BYTES,
+  CEK_ENVELOPE_UPLOAD_BATCH_SIZE,
+  DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+  DEFAULT_MAX_CEK_CACHE_SIZE,
+  DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
+  UPLOAD_MAX_RETRIES,
+  type CacheEvictionStats,
+};
+
 const FORBIDDEN_WS_QUERY_PARAMS = new Set(["token", "access_token", "jwt", "auth"]);
-const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_CHANNEL_KEYS_RESPONSE_BYTES = 16 * 1024 * 1024;
-const MAX_ATTACHMENT_DOWNLOAD_BYTES = 60 * 1024 * 1024;
-const MAX_ATTACHMENT_PREVIEW_BYTES = 4 * 1024 * 1024;
-const MAX_TRACE_BLOB_BYTES = 8 * 1024 * 1024;
-const MAX_WS_FRAME_BYTES = 256 * 1024;
-const CEK_ENVELOPE_UPLOAD_BATCH_SIZE = 200;
 
 export function validatePortableWsUrl(wsUrl: string): string {
   const parsed = new URL(wsUrl);
@@ -146,45 +267,23 @@ function httpToWsUrl(baseUrl: string): string {
   return `${proto}//${parsed.host}${basePath}/api/v1/ws`;
 }
 
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  while (map.size > maxSize) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-}
-
-function validatePositiveInt(name: string, value: number): number {
-  if (!Number.isInteger(value) || value < 1) {
-    throw new RangeError(`${name} must be a positive integer >= 1, got ${value}`);
-  }
-  return value;
-}
-
-function isOriginMatch(baseUrl: string, candidateUrl: string): boolean {
-  try {
-    return new URL(baseUrl).origin === new URL(candidateUrl).origin;
-  } catch {
-    return false;
-  }
-}
-
 export interface PortableClientOptions {
   cryptoProvider: CampfireCryptoProvider;
   fetchImpl?: typeof fetch;
   wsFactory?: WsFactory;
   pinStorage?: PinStorage;
   tofuStore?: PortableTofuPinStore;
+  botToken?: string;
   accessToken?: string;
   refreshToken?: string;
   deviceId?: string;
   userId?: string;
   sigKeypair?: PortableSigKeypair;
   kemKeypair?: PortableKemKeypair;
+  channelKeyRefreshCooldownMs?: number;
   maxDeviceKeyCacheSize?: number;
   maxCekCacheSize?: number;
+  maxChannelFetchTsCacheSize?: number;
 }
 
 export interface RegisterParams {
@@ -248,23 +347,46 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-export class CampfirePortableClient {
+function clampMaxRetries(value: number | undefined): number {
+  if (value === undefined) return UPLOAD_MAX_RETRIES;
+  if (!Number.isFinite(value)) return value === Infinity ? UPLOAD_MAX_RETRIES : 0;
+  return Math.max(0, Math.min(UPLOAD_MAX_RETRIES, Math.trunc(value)));
+}
+
+function isOriginMatch(baseUrl: string, candidateUrl: string): boolean {
+  try {
+    return new URL(baseUrl).origin === new URL(candidateUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+export class CampfirePortableClient<
+  TTofu = PortableTofuPinStore,
+  TCek extends Uint8Array = Uint8Array,
+> {
   readonly baseUrl: string;
   readonly crypto: CampfireCryptoProvider;
-  readonly tofu: PortableTofuPinStore;
-  private readonly fetchImpl: typeof fetch;
-  private readonly wsFactory: WsFactory | undefined;
-  private readonly maxDeviceKeyCacheSize: number;
-  private readonly maxCekCacheSize: number;
-  private readonly cekCache = new Map<string, Uint8Array>();
-  private readonly deviceKeyCache = new Map<string, DeviceKey>();
-  private readonly dmRatchets = new Map<string, any>();
-  private readonly treekemStates = new Map<string, PortableTreeKemState>();
-  private pinnedCommunityRoot: PortablePinnedCommunityRoot | null = null;
-  private accessToken: string | undefined;
-  private refreshToken: string | undefined;
-  private activeWs: WsLike | null = null;
-  private cacheEvictionGen = 0;
+  readonly tofu: TTofu;
+  protected readonly _portableTofu: PortableTofuPinStore;
+  protected readonly fetchImpl: typeof fetch;
+  protected readonly wsFactory: WsFactory | undefined;
+  protected readonly botToken: string | undefined;
+  protected readonly maxDeviceKeyCacheSize: number;
+  protected readonly maxCekCacheSize: number;
+  protected readonly maxChannelFetchTsCacheSize: number;
+  protected readonly channelKeyRefreshCooldownMs: number;
+  protected readonly cekCache = new Map<string, TCek>();
+  protected readonly deviceKeyCache = new Map<string, DeviceKey>();
+  protected readonly channelKeyFetchTs = new Map<string, number>();
+  protected readonly channelKeyFetchInflight = new Map<string, Promise<DeviceKey[]>>();
+  protected readonly dmRatchets = new Map<string, any>();
+  protected readonly treekemStates = new Map<string, PortableTreeKemState>();
+  protected pinnedCommunityRoot: any = null;
+  protected accessToken: string | undefined;
+  protected refreshToken: string | undefined;
+  protected activeWs: WsLike | null = null;
+  protected cacheEvictionGen = 0;
 
   baseUrlMutable(): string {
     return this.baseUrl;
@@ -280,22 +402,58 @@ export class CampfirePortableClient {
   kemKeypair: PortableKemKeypair | undefined;
 
   constructor(baseUrl: string, options: PortableClientOptions) {
+    this.maxDeviceKeyCacheSize = validatePositiveInt(
+      "maxDeviceKeyCacheSize",
+      options.maxDeviceKeyCacheSize ?? DEFAULT_MAX_DEVICE_KEY_CACHE_SIZE,
+    );
+    this.maxCekCacheSize = validatePositiveInt(
+      "maxCekCacheSize",
+      options.maxCekCacheSize ?? DEFAULT_MAX_CEK_CACHE_SIZE,
+    );
+    this.maxChannelFetchTsCacheSize = validatePositiveInt(
+      "maxChannelFetchTsCacheSize",
+      options.maxChannelFetchTsCacheSize ?? DEFAULT_MAX_CHANNEL_FETCH_TS_CACHE_SIZE,
+    );
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.crypto = options.cryptoProvider;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.wsFactory = options.wsFactory;
-    this.tofu = options.tofuStore ?? new PortableTofuPinStore(options.cryptoProvider, options.pinStorage);
-    this.accessToken = options.accessToken;
+    this._portableTofu =
+      options.tofuStore ?? new PortableTofuPinStore(options.cryptoProvider, options.pinStorage);
+    this.tofu = this._portableTofu as unknown as TTofu;
+    this.botToken = options.botToken;
+    this.accessToken = options.accessToken ?? options.botToken;
     this.refreshToken = options.refreshToken;
     this.deviceId = options.deviceId ?? randomUuid();
     this.userId = options.userId;
     this.sigKeypair = options.sigKeypair;
     this.kemKeypair = options.kemKeypair;
-    this.maxDeviceKeyCacheSize = validatePositiveInt(
-      "maxDeviceKeyCacheSize",
-      options.maxDeviceKeyCacheSize ?? 4096,
-    );
-    this.maxCekCacheSize = validatePositiveInt("maxCekCacheSize", options.maxCekCacheSize ?? 2048);
+    this.channelKeyRefreshCooldownMs =
+      options.channelKeyRefreshCooldownMs ?? DEFAULT_CHANNEL_KEY_REFRESH_COOLDOWN_MS;
+  }
+
+  get isBotToken(): boolean {
+    return Boolean(this.botToken?.startsWith("cfb_"));
+  }
+
+  protected _domainCtx(): PortableDomainContext {
+    return {
+      baseUrl: this.baseUrl,
+      crypto: this.crypto,
+      fetchImpl: this.fetchImpl,
+      requestJson: (m, p, o) => this.requestJson(m, p, o),
+      requestRaw: (m, p, o) => this.requestRaw(m, p, o),
+      requestBytes: (m, p, o) => this.requestBytes(m, p, o),
+      getChannelCek: (cid, ep) => this.getChannelCek(cid, ep),
+    };
+  }
+
+  protected cacheDeviceKey(dk: DeviceKey): void {
+    lruSet(this.deviceKeyCache, dk.device_id.toLowerCase(), dk, this.maxDeviceKeyCacheSize);
+  }
+
+  protected getCachedDeviceKey(deviceId: string): DeviceKey | undefined {
+    return lruGet(this.deviceKeyCache, deviceId.toLowerCase());
   }
 
   getAccessToken(): string | undefined {
@@ -319,20 +477,14 @@ export class CampfirePortableClient {
     validatePositiveInt("epoch", epoch);
     const copy = new Uint8Array(cek.byteLength);
     copy.set(cek);
-    lruSet(this.cekCache, this.cekKey(channelId, epoch), copy, this.maxCekCacheSize);
+    lruSet(this.cekCache, this.cekKey(channelId, epoch), copy as unknown as TCek, this.maxCekCacheSize);
   }
 
-  getChannelCek(channelId: string, epoch: number): Uint8Array | undefined {
-    const key = this.cekKey(channelId, epoch);
-    const val = this.cekCache.get(key);
-    if (val) {
-      this.cekCache.delete(key);
-      this.cekCache.set(key, val);
-    }
-    return val;
+  getChannelCek(channelId: string, epoch: number): TCek | undefined {
+    return lruGet(this.cekCache, this.cekKey(channelId, epoch));
   }
 
-  getLatestChannelCek(channelId: string): { epoch: number; cek: Uint8Array } | undefined {
+  getLatestChannelCek(channelId: string): { epoch: number; cek: TCek } | undefined {
     const prefix = `${channelId.toLowerCase()}:`;
     let bestEpoch = -1;
     let bestKey: string | undefined;
@@ -349,6 +501,85 @@ export class CampfirePortableClient {
     this.cekCache.delete(bestKey);
     this.cekCache.set(bestKey, cek);
     return { epoch: bestEpoch, cek };
+  }
+
+  /** Evict a single cached device key (never modifies TOFU pins). */
+  evictDeviceKey(deviceId: string): boolean {
+    const key = deviceId.trim().toLowerCase();
+    if (!key) return false;
+    this.cacheEvictionGen += 1;
+    return this.deviceKeyCache.delete(key);
+  }
+
+  /** Evict all cached device keys for `userId`, optionally keeping one device. */
+  evictUserDeviceKeys(userId: string, keepDeviceId?: string | null): number {
+    const uid = userId.trim().toLowerCase();
+    if (!uid) return 0;
+    this.cacheEvictionGen += 1;
+    const keep = keepDeviceId ? keepDeviceId.trim().toLowerCase() : "";
+    const toRemove: string[] = [];
+    for (const [key, dk] of this.deviceKeyCache.entries()) {
+      if (dk.user_id.trim().toLowerCase() === uid && (!keep || key !== keep)) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) {
+      this.deviceKeyCache.delete(key);
+    }
+    return toRemove.length;
+  }
+
+  /** Evict all cached device keys whose `home_domain` matches `domain`. */
+  evictPeerDomainDeviceKeys(domain: string): number {
+    const target = domain.trim().toLowerCase();
+    if (!target) return 0;
+    this.cacheEvictionGen += 1;
+    const toRemove: string[] = [];
+    for (const [key, dk] of this.deviceKeyCache.entries()) {
+      if (dk.home_domain !== null && dk.home_domain !== undefined) {
+        if (dk.home_domain.trim().toLowerCase() === target) {
+          toRemove.push(key);
+        }
+      }
+    }
+    for (const key of toRemove) {
+      this.deviceKeyCache.delete(key);
+    }
+    return toRemove.length;
+  }
+
+  /** Evict all cached CEK epochs for `channelId`. */
+  evictChannelCeks(channelId: string): number {
+    const cid = channelId.trim().toLowerCase();
+    if (!cid) return 0;
+    const prefix = `${cid}:`;
+    const toRemove: string[] = [];
+    for (const key of this.cekCache.keys()) {
+      if (key.startsWith(prefix)) toRemove.push(key);
+    }
+    for (const key of toRemove) {
+      this.cekCache.delete(key);
+    }
+    return toRemove.length;
+  }
+
+  /** Evict every cached CEK across all channels. */
+  evictAllCeks(): number {
+    const count = this.cekCache.size;
+    this.cekCache.clear();
+    return count;
+  }
+
+  /** Clear rate-limit cooldown for one channel or all channels. */
+  clearChannelKeyFetchCooldown(channelId?: string | null): number {
+    if (channelId === undefined || channelId === null) {
+      const count = this.channelKeyFetchTs.size;
+      this.channelKeyFetchTs.clear();
+      return count;
+    }
+    const cid = channelId.trim().toLowerCase();
+    if (!cid) return 0;
+    return this.channelKeyFetchTs.delete(cid) ? 1 : 0;
   }
 
   exportKeyring(): Record<string, string> {
@@ -371,106 +602,306 @@ export class CampfirePortableClient {
     }
   }
 
-  handleWsCacheEvent(event: Record<string, any>): void {
-    const eventType = String(event.type ?? "");
-    const payload = (event.payload ?? {}) as Record<string, any>;
-    if (eventType === "channel_deleted" || eventType === "dm_removed") {
-      const cid = String(payload.channel_id ?? payload.dm_id ?? "").toLowerCase();
-      if (cid) {
-        this.cacheEvictionGen += 1;
-        const prefix = `${cid}:`;
-        for (const k of [...this.cekCache.keys()]) {
-          if (k.startsWith(prefix)) this.cekCache.delete(k);
+  /** Idempotently evict stale keys/CEKs/cooldowns in response to server WS events. */
+  handleWsCacheEvent(event: Record<string, any>): CacheEvictionStats {
+    let devicesEvicted = 0;
+    let ceksEvicted = 0;
+    let cooldownsCleared = 0;
+    if (!event || typeof event !== "object") {
+      return { devicesEvicted, ceksEvicted, cooldownsCleared };
+    }
+    const eventType = event.type;
+    const payload = event.payload;
+    if (typeof eventType !== "string" || !payload || typeof payload !== "object") {
+      return { devicesEvicted, ceksEvicted, cooldownsCleared };
+    }
+
+    const selfDev = normOptStr(this.deviceId);
+    const selfUser = normOptStr(this.userId);
+    const startGen = this.cacheEvictionGen;
+    let bumpGen = false;
+
+    if (eventType === "cek_rotation_required") {
+      bumpGen = true;
+      const channelId = normOptStr(payload.channel_id);
+      const reason = normOptStr(payload.reason);
+      const exclUser = normOptStr(payload.excluded_user_id);
+      const exclDev = normOptStr(payload.excluded_device_id);
+
+      if (exclDev) {
+        if (this.evictDeviceKey(exclDev)) devicesEvicted += 1;
+      } else if (exclUser) {
+        devicesEvicted += this.evictUserDeviceKeys(exclUser);
+      }
+
+      const isSelfDevice = Boolean(exclDev && selfDev && exclDev === selfDev);
+      const isSelfUser = Boolean(exclUser && selfUser && exclUser === selfUser);
+      if (isSelfDevice || (isSelfUser && !exclDev)) {
+        if (GLOBAL_CEK_ROTATION_REASONS.has(reason)) {
+          ceksEvicted += this.evictAllCeks();
+        } else if (reason === "bot_removed") {
+          if (isSelfDevice || !channelId) {
+            ceksEvicted += this.evictAllCeks();
+          } else {
+            ceksEvicted += this.evictChannelCeks(channelId);
+          }
+        } else if (channelId) {
+          ceksEvicted += this.evictChannelCeks(channelId);
         }
       }
-    } else if (eventType === "member_kicked" || eventType === "user_banned") {
-      const uid = String(payload.user_id ?? "").toLowerCase();
-      if (uid) {
-        this.cacheEvictionGen += 1;
-        for (const [did, dk] of [...this.deviceKeyCache.entries()]) {
-          if (dk.user_id.toLowerCase() === uid) this.deviceKeyCache.delete(did);
+
+      if (GLOBAL_CEK_ROTATION_REASONS.has(reason)) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      } else if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      } else if (reason === "bot_removed") {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      }
+    } else if (eventType === "device_revoked") {
+      bumpGen = true;
+      const devId = normOptStr(payload.device_id ?? payload.excluded_device_id);
+      if (devId) {
+        if (this.evictDeviceKey(devId)) devicesEvicted += 1;
+      }
+      if (devId && selfDev && devId === selfDev) {
+        ceksEvicted += this.evictAllCeks();
+      }
+      cooldownsCleared += this.clearChannelKeyFetchCooldown();
+    } else if (eventType === "member_deleted" || eventType === "identity_reset" || eventType === "user_banned") {
+      bumpGen = true;
+      const userId = normOptStr(payload.user_id ?? payload.target_user_id);
+      if (userId) {
+        devicesEvicted += this.evictUserDeviceKeys(userId);
+      }
+      if (userId && selfUser && userId === selfUser) {
+        ceksEvicted += this.evictAllCeks();
+      }
+      cooldownsCleared += this.clearChannelKeyFetchCooldown();
+    } else if (eventType === "channel_deleted" || eventType === "dm_removed") {
+      const channelId = normOptStr(payload.channel_id ?? payload.dm_id);
+      if (channelId) {
+        ceksEvicted += this.evictChannelCeks(channelId);
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      }
+    } else if (eventType === "member_kicked") {
+      const channelId = normOptStr(payload.channel_id);
+      const targetUserId = normOptStr(payload.target_user_id ?? payload.user_id);
+      const banned = Boolean(payload.banned);
+      if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      }
+      if (banned) {
+        bumpGen = true;
+        if (targetUserId) {
+          devicesEvicted += this.evictUserDeviceKeys(targetUserId);
+        }
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      }
+      if (targetUserId && selfUser && targetUserId === selfUser) {
+        if (banned) {
+          ceksEvicted += this.evictAllCeks();
+        } else if (channelId) {
+          ceksEvicted += this.evictChannelCeks(channelId);
         }
       }
+    } else if (eventType === "member_updated") {
+      const userId = normOptStr(payload.user_id);
+      const channelId = normOptStr(payload.channel_id);
+      const action = normOptStr(payload.action);
+      const status = normOptStr(payload.status);
+      const isBanned = Boolean(payload.is_banned);
+      const isSelf = Boolean(userId && selfUser && userId === selfUser);
+      if (
+        isBanned ||
+        action === "ban" ||
+        status === "banned" ||
+        status === "deleted" ||
+        status === "disabled" ||
+        status === "suspended"
+      ) {
+        bumpGen = true;
+        if (userId) {
+          devicesEvicted += this.evictUserDeviceKeys(userId);
+        }
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+        if (isSelf) {
+          ceksEvicted += this.evictAllCeks();
+        }
+      } else if (action === "removed" && channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+        if (isSelf) {
+          ceksEvicted += this.evictChannelCeks(channelId);
+        }
+      }
+    } else if (eventType === "member_identity_changed") {
+      bumpGen = true;
+      const userId = normOptStr(payload.user_id);
+      const newDeviceId = normOptStr(payload.device_id);
+      let keepDev: string | null = null;
+      if (userId && selfUser && userId === selfUser && newDeviceId && newDeviceId === selfDev) {
+        keepDev = selfDev;
+      }
+      if (userId) {
+        devicesEvicted += this.evictUserDeviceKeys(userId, keepDev);
+      }
+      cooldownsCleared += this.clearChannelKeyFetchCooldown();
+    } else if (eventType === "guest_left") {
+      const channelId = normOptStr(payload.channel_id);
+      const userId = normOptStr(payload.user_id);
+      if (userId) {
+        bumpGen = true;
+        devicesEvicted += this.evictUserDeviceKeys(userId);
+      }
+      if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      }
+      if (userId && selfUser && userId === selfUser && channelId) {
+        ceksEvicted += this.evictChannelCeks(channelId);
+      }
+    } else if (eventType === "peer_suspended") {
+      bumpGen = true;
+      const channelId = normOptStr(payload.channel_id);
+      const peerDomain = normOptStr(payload.peer_domain);
+      if (peerDomain) {
+        devicesEvicted += this.evictPeerDomainDeviceKeys(peerDomain);
+      }
+      if (channelId) {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
+      } else {
+        cooldownsCleared += this.clearChannelKeyFetchCooldown();
+      }
+    }
+
+    if ((devicesEvicted > 0 || bumpGen) && this.cacheEvictionGen === startGen) {
+      this.cacheEvictionGen += 1;
+    }
+
+    return { devicesEvicted, ceksEvicted, cooldownsCleared };
+  }
+
+  protected async requestRaw(
+    method: string,
+    path: string,
+    options: PortableRequestRawOptions = {},
+  ): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (options.auth !== false && this.accessToken) {
+      headers.authorization = `Bearer ${this.accessToken}`;
+    }
+    if (options.extraHeaders) {
+      for (const [k, v] of Object.entries(options.extraHeaders)) {
+        if (k.toLowerCase() === "authorization" && options.auth === false) continue;
+        headers[k] = v;
+      }
+    }
+    const maxRetries = clampMaxRetries(options.maxRetries);
+    let attempt = 0;
+    while (true) {
+      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: options.rawBody as BodyInit | undefined,
+      });
+      if (options.retryOn429 && resp.status === 429 && attempt < maxRetries) {
+        const delayMs = parseRetryAfterMs(resp.headers?.get("retry-after") ?? null, attempt);
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        attempt += 1;
+        continue;
+      }
+      if (!resp.ok) {
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
+        throw new CampfireClientError(`HTTP ${resp.status} for ${method} ${path}`, resp.status);
+      }
+      return resp;
     }
   }
 
-  private async requestJson<T>(
+  protected async requestJson<T>(
     method: string,
     path: string,
-    options: {
-      body?: unknown;
-      auth?: boolean;
-      maxResponseBytes?: number;
-      parseMfa?: boolean;
-    } = {},
+    options: PortableRequestJsonOptions = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
     if (options.auth !== false && this.accessToken) {
       headers.authorization = `Bearer ${this.accessToken}`;
+    }
+    if (options.extraHeaders) {
+      for (const [k, v] of Object.entries(options.extraHeaders)) {
+        if (k.toLowerCase() === "authorization" && options.auth === false) continue;
+        headers[k] = v;
+      }
     }
     let bodyStr: string | undefined;
     if (options.body !== undefined) {
       headers["content-type"] = "application/json";
       bodyStr = JSON.stringify(options.body);
     }
-    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: bodyStr,
-    });
-    if (!resp.ok) {
-      let detail = `HTTP ${resp.status} for ${method} ${path}`;
-      let mfaRequired = false;
-      try {
-        const text = await resp.text();
-        if (text) {
-          const parsed = JSON.parse(text) as Record<string, unknown>;
-          if (parsed.mfa_required === true || parsed.detail === "mfa_required") {
-            mfaRequired = true;
-          }
-          if (typeof parsed.detail === "string") {
-            detail = parsed.detail;
-          }
-        }
-      } catch {
-        // ignore body parse failure
-      }
-      if (options.parseMfa && resp.status === 401 && mfaRequired) {
-        throw new PortableMfaRequiredError(detail);
-      }
-      throw new PortableClientError(detail, resp.status);
-    }
-    if (resp.status === 204) return undefined as T;
-    const text = await resp.text();
+    const maxRetries = clampMaxRetries(options.maxRetries);
     const maxBytes = options.maxResponseBytes ?? MAX_HTTP_RESPONSE_BYTES;
-    if (utf8Encode(text).byteLength > maxBytes) {
-      throw new PortableClientError(`Response exceeded cap of ${maxBytes} bytes`);
+    let attempt = 0;
+    while (true) {
+      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: bodyStr,
+      });
+      if (options.retryOn429 && resp.status === 429 && attempt < maxRetries) {
+        const delayMs = parseRetryAfterMs(resp.headers?.get("retry-after") ?? null, attempt);
+        if (resp.body) {
+          await resp.body.cancel().catch(() => {});
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        attempt += 1;
+        continue;
+      }
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status} for ${method} ${path}`;
+        let mfaRequired = false;
+        try {
+          const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+          if (text) {
+            const parsed = JSON.parse(text) as Record<string, unknown>;
+            if (parsed.mfa_required === true || parsed.detail === "mfa_required") {
+              mfaRequired = true;
+            }
+            if (typeof parsed.detail === "string") {
+              detail = parsed.detail;
+            }
+          }
+        } catch {
+          // ignore body parse/cap failure on error response
+        }
+        if (options.parseMfa && resp.status === 401 && mfaRequired) {
+          throw new MfaRequiredError(detail);
+        }
+        throw new CampfireClientError(detail, resp.status);
+      }
+      if (resp.status === 204) return undefined as T;
+      const text = await readResponseTextCapped(resp, maxBytes);
+      return JSON.parse(text) as T;
     }
-    return JSON.parse(text) as T;
   }
 
-  private async requestBytes(
+  protected async requestBytes(
     method: string,
     path: string,
-    options: { body?: Uint8Array; contentType?: string; maxBytes?: number } = {},
+    options: PortableRequestBytesOptions = {},
   ): Promise<Uint8Array> {
-    const headers: Record<string, string> = {};
-    if (this.accessToken) headers.authorization = `Bearer ${this.accessToken}`;
-    if (options.contentType) headers["content-type"] = options.contentType;
-    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: options.body as BodyInit | undefined,
+    const extraHeaders: Record<string, string> = { ...(options.extraHeaders ?? {}) };
+    if (options.contentType) extraHeaders["content-type"] = options.contentType;
+    const resp = await this.requestRaw(method, path, {
+      rawBody: options.body,
+      extraHeaders,
+      auth: options.auth,
+      retryOn429: options.retryOn429,
+      maxRetries: options.maxRetries,
     });
-    if (!resp.ok) {
-      throw new PortableClientError(`HTTP ${resp.status} for ${method} ${path}`, resp.status);
-    }
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    const maxBytes = options.maxBytes ?? MAX_ATTACHMENT_DOWNLOAD_BYTES;
-    if (buf.byteLength > maxBytes) {
-      throw new PortableClientError(`Binary response exceeded cap of ${maxBytes} bytes`);
-    }
-    return buf;
+    return readResponseBytesCapped(resp, options.maxBytes ?? MAX_ATTACHMENT_DOWNLOAD_BYTES);
   }
 
   // ------------------------------------------------------------------
@@ -491,7 +922,7 @@ export class CampfirePortableClient {
       throw new PortableClientError("Server identity fingerprint SHA-384 mismatch");
     }
     if (verifyTofu) {
-      await this.tofu.verifyServerInfo(data, this.baseUrl);
+      await this._portableTofu.verifyServerInfo(data, this.baseUrl);
     }
     return data;
   }
@@ -1154,23 +1585,46 @@ export class CampfirePortableClient {
         home_domain: r.home_domain ?? null,
       };
       if (verifyTofu) {
-        await this.tofu.verifyDeviceKey(dk);
+        await this._portableTofu.verifyDeviceKey(dk);
       }
-      lruSet(this.deviceKeyCache, dk.device_id.toLowerCase(), dk, this.maxDeviceKeyCacheSize);
+      this.cacheDeviceKey(dk);
       out.push(dk);
     }
     return out;
   }
 
-  async getChannelKeys(channelId: string, verifyTofu = true): Promise<DeviceKey[]> {
+  async getChannelKeys(
+    channelId: string,
+    verifyTofu = true,
+    options: { forceRefresh?: boolean } = {},
+  ): Promise<DeviceKey[]> {
+    const cid = channelId.trim().toLowerCase();
+    const force = options.forceRefresh ?? false;
+    const inflightKey = `${cid}:${verifyTofu ? 1 : 0}`;
+    if (!force) {
+      const existing = this.channelKeyFetchInflight.get(inflightKey);
+      if (existing) return existing;
+    }
     const gen = this.cacheEvictionGen;
-    const rows = await this.requestJson<any[]>(
-      "GET",
-      `/api/v1/channels/${encodeURIComponent(channelId)}/keys`,
-      { maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES },
-    );
-    if (gen !== this.cacheEvictionGen) return [];
-    return this.tofu.runInBatchAsync(() => this.parseAndVerifyDeviceKeys(rows, verifyTofu));
+    let task!: Promise<DeviceKey[]>;
+    task = (async () => {
+      try {
+        const rows = await this.requestJson<any[]>(
+          "GET",
+          `/api/v1/channels/${encodeURIComponent(channelId)}/keys`,
+          { maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES },
+        );
+        if (gen !== this.cacheEvictionGen) return [];
+        lruSet(this.channelKeyFetchTs, cid, Date.now(), this.maxChannelFetchTsCacheSize);
+        return this._portableTofu.runInBatchAsync(() => this.parseAndVerifyDeviceKeys(rows, verifyTofu));
+      } finally {
+        if (this.channelKeyFetchInflight.get(inflightKey) === task) {
+          this.channelKeyFetchInflight.delete(inflightKey);
+        }
+      }
+    })();
+    this.channelKeyFetchInflight.set(inflightKey, task);
+    return task;
   }
 
   async getDmKeys(dmId: string, verifyTofu = true): Promise<DeviceKey[]> {
@@ -1181,7 +1635,7 @@ export class CampfirePortableClient {
       { maxResponseBytes: MAX_CHANNEL_KEYS_RESPONSE_BYTES },
     );
     if (gen !== this.cacheEvictionGen) return [];
-    return this.tofu.runInBatchAsync(() => this.parseAndVerifyDeviceKeys(rows, verifyTofu));
+    return this._portableTofu.runInBatchAsync(() => this.parseAndVerifyDeviceKeys(rows, verifyTofu));
   }
 
   async createEpoch(
@@ -1229,6 +1683,7 @@ export class CampfirePortableClient {
         `/api/v1/channels/${encodeURIComponent(channelId)}/envelopes`,
         {
           body: { epoch, sender_device_id: this.deviceId, envelopes: batch },
+          retryOn429: true,
         },
       );
     }
@@ -1594,6 +2049,7 @@ export class CampfirePortableClient {
             sender_device_id: this.deviceId,
             messages: chunk,
           },
+          retryOn429: true,
         },
       );
       lastResp = res;
@@ -1686,6 +2142,7 @@ export class CampfirePortableClient {
       activeBridges?: readonly BridgeBadge[];
       knownCampfireHandles?: Iterable<string>;
       localHomeDomain?: string | null;
+      preVerifiedSig?: boolean;
     } = {},
   ): Promise<DecryptedMessage> {
     const requireValidSignature = options.requireValidSignature ?? true;
@@ -1822,13 +2279,17 @@ export class CampfirePortableClient {
         `campfire-msg-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}|${replyToId ?? ""}`,
       );
       if (dk && senderSig.length > 0) {
-        sigOk = await this.crypto.verifyMessageSignature(
-          dk.ik_sig_pub,
-          aadPrefix,
-          nonce,
-          ciphertext,
-          senderSig,
-        );
+        if (options.preVerifiedSig !== undefined) {
+          sigOk = options.preVerifiedSig;
+        } else {
+          sigOk = await this.crypto.verifyMessageSignature(
+            dk.ik_sig_pub,
+            aadPrefix,
+            nonce,
+            ciphertext,
+            senderSig,
+          );
+        }
       }
       if (requireValidSignature && !sigOk && !deniableAccepted) {
         throw new PortableClientError(`Invalid Hybrid PQ message signature for ${msgId}`);
@@ -1910,8 +2371,117 @@ export class CampfirePortableClient {
     const missingEpochs = new Set<number>();
     let attemptedEnvelopeFetch = false;
 
-    for (const r of rows) {
-      if (r.deleted_at) continue;
+    const liveRows = rows.filter((r) => !r.deleted_at);
+    // Fetch envelopes once upfront if any row is missing a cached CEK.
+    if (autoFetchEnvelopes) {
+      for (const r of liveRows) {
+        const epoch = Number(r.epoch);
+        if (!this.getChannelCek(channelId, epoch)) {
+          attemptedEnvelopeFetch = true;
+          try {
+            await this.fetchAndUnwrapEnvelopes(channelId, 1);
+          } catch (err) {
+            if (err instanceof PortableTofuMismatchError) throw err;
+            if (err instanceof PortableClientError && err.status === 401) throw err;
+          }
+          break;
+        }
+      }
+    }
+
+    // Optional batch signature verification fast path for standard (non-ratchet, non-edited) messages.
+    const preVerifiedByIdx = new Map<number, boolean>();
+    if (typeof this.crypto.batchVerifyMessageSignatures === "function" && liveRows.length > 0) {
+      let needKeys = false;
+      for (const r of liveRows) {
+        const hasRatchet =
+          (r.chain_index !== null && r.chain_index !== undefined) ||
+          (r.ratchet_header !== null && r.ratchet_header !== undefined);
+        if (hasRatchet || r.edited_at) continue;
+        if (typeof r.sender_sig === "string" && r.sender_sig.length > 0) {
+          const senderDev = String(r.sender_device_id ?? "").toLowerCase();
+          if (senderDev && !this.deviceKeyCache.has(senderDev)) {
+            needKeys = true;
+            break;
+          }
+        }
+      }
+      if (needKeys) {
+        try {
+          await this.getChannelKeys(channelId, true);
+        } catch (err) {
+          if (err instanceof PortableTofuMismatchError) throw err;
+          if (err instanceof PortableClientError && err.status === 401) throw err;
+        }
+      }
+
+      const batchItems: Array<{
+        ikSigPub: Uint8Array;
+        aad: Uint8Array;
+        nonce: Uint8Array;
+        ciphertext: Uint8Array;
+        signature: Uint8Array;
+      }> = [];
+      const batchRowIndices: number[] = [];
+      for (let idx = 0; idx < liveRows.length; idx++) {
+        const r = liveRows[idx]!;
+        const hasRatchet =
+          (r.chain_index !== null && r.chain_index !== undefined) ||
+          (r.ratchet_header !== null && r.ratchet_header !== undefined);
+        if (hasRatchet || r.edited_at) continue;
+        if (typeof r.sender_sig !== "string" || !r.sender_sig.length) continue;
+        const epoch = Number(r.epoch);
+        if (!this.getChannelCek(channelId, epoch)) continue;
+        const senderDev = String(r.sender_device_id ?? "").toLowerCase();
+        const dk = this.deviceKeyCache.get(senderDev);
+        if (!dk) continue;
+        try {
+          const rowChannelId = String(r.channel_id ?? channelId).toLowerCase();
+          const msgId = String(r.id).toLowerCase();
+          const authorId = String(r.author_id).toLowerCase();
+          const replyToId = r.reply_to_id ? String(r.reply_to_id).toLowerCase() : null;
+          if (
+            !rowChannelId ||
+            !msgId ||
+            !authorId ||
+            rowChannelId.includes("|") ||
+            msgId.includes("|") ||
+            authorId.includes("|") ||
+            (replyToId !== null && replyToId.includes("|"))
+          ) {
+            continue;
+          }
+          const nonce = b64Decode(String(r.nonce));
+          const ciphertext = b64Decode(String(r.ciphertext));
+          const signature = b64Decode(r.sender_sig);
+          const aad = utf8Encode(
+            `campfire-msg-aad-v1|${rowChannelId}|${msgId}|${authorId}|${epoch}|${replyToId ?? ""}`,
+          );
+          batchItems.push({ ikSigPub: dk.ik_sig_pub, aad, nonce, ciphertext, signature });
+          batchRowIndices.push(idx);
+        } catch {
+          // Malformed base64 falls through to decryptMessagePayload for strict error handling.
+        }
+      }
+      if (batchItems.length > 0) {
+        try {
+          const results = await this.crypto.batchVerifyMessageSignatures(batchItems);
+          for (let i = 0; i < batchRowIndices.length; i++) {
+            preVerifiedByIdx.set(batchRowIndices[i]!, Boolean(results[i]));
+          }
+        } catch (err) {
+          // Fall back cleanly to per-message verifyMessageSignature so skipUndecryptable still works.
+          preVerifiedByIdx.clear();
+          console.warn(
+            "batchVerifyMessageSignatures failed; falling back to per-message verification:",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    }
+
+    for (let idx = 0; idx < liveRows.length; idx++) {
+      const r = liveRows[idx]!;
       const epoch = Number(r.epoch);
       if (!this.getChannelCek(channelId, epoch) && autoFetchEnvelopes && !attemptedEnvelopeFetch) {
         attemptedEnvelopeFetch = true;
@@ -1931,6 +2501,7 @@ export class CampfirePortableClient {
             activeBridges: options.activeBridges,
             knownCampfireHandles: options.knownCampfireHandles,
             localHomeDomain: options.localHomeDomain,
+            preVerifiedSig: preVerifiedByIdx.get(idx),
           }),
         );
       } catch (err) {
@@ -2051,21 +2622,37 @@ export class CampfirePortableClient {
     attachmentId?: string,
   ): Promise<Record<string, any>> {
     const aid = attachmentId?.trim() || randomUuid();
-    const headers: Record<string, string> = {
-      ...(this.accessToken ? { authorization: `Bearer ${this.accessToken}` } : {}),
-      "content-type": "application/octet-stream",
-      "x-attachment-id": aid,
-    };
-    const res = await this.fetchImpl(
-      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(channelId)}/attachments`,
+    const resp = await this.requestRaw(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/attachments`,
       {
-        method: "POST",
-        headers,
-        body: ciphertext as BodyInit,
+        rawBody: ciphertext,
+        extraHeaders: {
+          "content-type": "application/octet-stream",
+          "x-attachment-id": aid,
+        },
+        retryOn429: true,
       },
     );
-    if (!res.ok) throw new PortableClientError(`HTTP ${res.status} uploading attachment`, res.status);
-    return (await res.json()) as Record<string, any>;
+    const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+    return JSON.parse(text) as Record<string, any>;
+  }
+
+  async uploadAttachmentPreview(
+    attachmentId: string,
+    encryptedPreview: Uint8Array,
+  ): Promise<Record<string, any>> {
+    const resp = await this.requestRaw(
+      "POST",
+      `/api/v1/attachments/${encodeURIComponent(attachmentId)}/preview`,
+      {
+        rawBody: encryptedPreview,
+        extraHeaders: { "content-type": "application/octet-stream" },
+        retryOn429: true,
+      },
+    );
+    const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+    return JSON.parse(text) as Record<string, any>;
   }
 
   async downloadAttachment(attachmentId: string): Promise<Uint8Array> {
@@ -2516,22 +3103,12 @@ export class CampfirePortableClient {
   ): Promise<Record<string, any>> {
     const cid = encodeURIComponent(channelId);
     const tid = encodeURIComponent(traceId);
-    const headers: Record<string, string> = {
-      ...(this.accessToken ? { authorization: `Bearer ${this.accessToken}` } : {}),
-      "content-type": "application/octet-stream",
-    };
-    const res = await this.fetchImpl(
-      `${this.baseUrl}/api/v1/channels/${cid}/traces/${tid}/blob`,
-      {
-        method: "PUT",
-        headers,
-        body: blobCiphertext as BodyInit,
-      },
-    );
-    if (!res.ok) {
-      throw new PortableClientError(`HTTP ${res.status} uploading trace blob`, res.status);
-    }
-    const text = await res.text();
+    const resp = await this.requestRaw("PUT", `/api/v1/channels/${cid}/traces/${tid}/blob`, {
+      rawBody: blobCiphertext,
+      extraHeaders: { "content-type": "application/octet-stream" },
+      retryOn429: true,
+    });
+    const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
     if (!text.trim()) return {};
     return JSON.parse(text) as Record<string, any>;
   }
@@ -2721,6 +3298,7 @@ export class CampfirePortableClient {
           sender_device_id: senderDeviceId,
           envelopes: serialized,
         },
+        retryOn429: true,
       },
     );
     return raw ?? {};
@@ -2905,7 +3483,7 @@ export class CampfirePortableClient {
     );
     this.pinnedCommunityRoot.monotonic_seq = verified.monotonic_seq;
     this.setBaseUrlAfterVerifiedMigration(verified.new_api_base_url);
-    await this.tofu.repinKey(
+    await this._portableTofu.repinKey(
       `server:${verified.new_api_base_url.replace(/\/+$/, "").toLowerCase()}`,
       verified.new_server_sig_fp,
     );
@@ -3100,6 +3678,7 @@ export class CampfirePortableClient {
           leaf_count: leafCount,
           envelopes: wireEnvelopes,
         },
+        retryOn429: true,
       },
     );
     return raw && typeof raw === "object" ? { ...raw } : {};
@@ -3317,5 +3896,1482 @@ export class CampfirePortableClient {
       `/api/v1/channels/${encodeURIComponent(normCid)}/keys/tree/commits?${qs.toString()}`,
     );
     return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  // ------------------------------------------------------------------
+  // Ported Base Client Capabilities (Devices, Prekeys, Retention, Bots, Streams)
+  // ------------------------------------------------------------------
+
+  async registerDevice(payload: {
+    device_id: string;
+    device_label_ciphertext: string;
+    ik_sig_pub: string;
+    dk_kem_pub: string;
+    device_self_sig: string;
+  }): Promise<Record<string, any>> {
+    return this.requestJson<Record<string, any>>("POST", "/api/v1/keys/devices", {
+      body: { ...payload },
+    });
+  }
+
+  async listMyDevices(): Promise<accountApi.MyDeviceEntry[]> {
+    return this.requestJson<accountApi.MyDeviceEntry[]>("GET", "/api/v1/keys/devices/me");
+  }
+
+  async uploadPrekeys(payload: Record<string, any>): Promise<Record<string, any>> {
+    if (!payload || typeof payload !== "object") {
+      throw new Error("payload must be an object");
+    }
+    for (const req of [
+      "device_id",
+      "signed_prekey_id",
+      "spk_x25519_pub_b64",
+      "spk_mlkem_pub_b64",
+      "spk_sig_b64",
+    ]) {
+      if (!(req in payload)) {
+        throw new Error(`Missing required prekey field: ${req}`);
+      }
+    }
+    const raw = await this.requestJson<Record<string, any>>("POST", "/api/v1/keys/prekeys", {
+      body: { ...payload },
+    });
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getPrekeyCount(): Promise<Record<string, any>> {
+    const raw = await this.requestJson<Record<string, any>>("GET", "/api/v1/keys/prekeys/me/count");
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getMyPrekeyCount(): Promise<Record<string, any>> {
+    return this.getPrekeyCount();
+  }
+
+  async fetchPrekeys(userId: string): Promise<Record<string, any>> {
+    const normUid = userId.trim().toLowerCase();
+    if (!normUid) throw new Error("userId must be non-empty");
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/keys/prekeys/${encodeURIComponent(normUid)}`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async claimUserPrekeys(userId: string): Promise<Record<string, any>> {
+    return this.fetchPrekeys(userId);
+  }
+
+  async setChannelRetention(
+    channelId: string,
+    disappearingTtlSeconds: number | null,
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (
+      disappearingTtlSeconds !== null &&
+      (typeof disappearingTtlSeconds !== "number" ||
+        !Number.isInteger(disappearingTtlSeconds) ||
+        disappearingTtlSeconds < 300 ||
+        disappearingTtlSeconds > 2_592_000)
+    ) {
+      throw new RangeError(
+        `disappearingTtlSeconds must be null or an integer in [300, 2592000], got ${String(disappearingTtlSeconds)}`,
+      );
+    }
+    const body = { disappearing_ttl_seconds: disappearingTtlSeconds };
+    const raw = await this.requestJson<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/retention`,
+      { body },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : body;
+  }
+
+  async putBotCommands(
+    commands: CommandSpec[],
+    channelId?: string | null,
+  ): Promise<Record<string, any>> {
+    const body: Record<string, unknown> = {
+      commands: commands.map((c) => ({
+        name: c.name,
+        description: c.description,
+        args_schema: { options: c.options ?? [] },
+      })),
+    };
+    if (channelId !== undefined && channelId !== null) body.channel_id = channelId;
+    return this.requestJson<Record<string, any>>("PUT", "/api/v1/bots/me/commands", { body });
+  }
+
+  async registerBotCommands(commands: CommandSpec[]): Promise<Record<string, any>> {
+    return this.putBotCommands(commands);
+  }
+
+  async startStream(
+    channelId: string,
+    options: {
+      streamType?: string;
+      preset?: string;
+      hasAudio?: boolean;
+      surfaceId?: string;
+    } = {},
+  ): Promise<Record<string, any>> {
+    const body: Record<string, unknown> = {
+      stream_type: options.streamType ?? "screen",
+      preset: options.preset ?? "720p30",
+      has_audio: options.hasAudio ?? false,
+    };
+    if (options.surfaceId !== undefined) body.surface_id = options.surfaceId;
+    return this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/streams/start`,
+      { body },
+    );
+  }
+
+  async stopStream(channelId: string): Promise<Record<string, any>> {
+    return this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/streams/stop`,
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Federation, Discovery & Nexus (9 routes)
+  // ------------------------------------------------------------------
+
+  async discoverWellKnown(
+    baseUrl?: string,
+    options: { requireFederationEnabled?: boolean } = {},
+  ): Promise<WellKnownServerInfo> {
+    const requireFederationEnabled = options.requireFederationEnabled ?? false;
+    if (baseUrl && baseUrl.trim()) {
+      const queriedBase = baseUrl.trim().replace(/\/+$/, "");
+      const target = `${queriedBase}/.well-known/campfire-server`;
+      const resp = await this.fetchImpl(target, { method: "GET" });
+      if (!resp.ok) {
+        if (resp.body) await resp.body.cancel().catch(() => {});
+        throw new CampfireClientError(
+          `HTTP ${resp.status} for GET /.well-known/campfire-server`,
+          resp.status,
+        );
+      }
+      const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+      return validateWellKnownInfo(
+        JSON.parse(text) as WellKnownServerInfo,
+        queriedBase,
+        requireFederationEnabled,
+      );
+    }
+    const data = await this.requestJson<WellKnownServerInfo>("GET", "/.well-known/campfire-server", {
+      auth: false,
+    });
+    return validateWellKnownInfo(data, this.baseUrl, requireFederationEnabled);
+  }
+
+  async listFederationPeers(): Promise<FederationPeer[]> {
+    return this.requestJson<FederationPeer[]>("GET", "/api/v1/federation/peers");
+  }
+
+  async mintGuestPassport(
+    targetDomain: string,
+    options: { channelId?: string; ttlSeconds?: number } = {},
+  ): Promise<GuestPassportResponse> {
+    const ttlSeconds = options.ttlSeconds ?? PASSPORT_MAX_TTL_SECONDS;
+    if (ttlSeconds < 1 || ttlSeconds > PASSPORT_MAX_TTL_SECONDS) {
+      throw new Error(`ttlSeconds must be between 1 and ${PASSPORT_MAX_TTL_SECONDS}`);
+    }
+    const body: Record<string, unknown> = {
+      target_domain: targetDomain.trim().toLowerCase(),
+      ttl_seconds: ttlSeconds,
+    };
+    if (options.channelId !== undefined) body.channel_id = options.channelId;
+    return this.requestJson<GuestPassportResponse>("POST", "/api/v1/federation/passports", { body });
+  }
+
+  async exchangeGuestPassport(
+    passport: string,
+    options: { applyToken?: boolean } = {},
+  ): Promise<GuestExchangeResponse> {
+    const raw = await this.requestJson<GuestExchangeResponse>(
+      "POST",
+      "/api/v1/federation/guest/exchange",
+      { body: { passport: passport.trim() }, auth: false },
+    );
+    const res: GuestExchangeResponse = {
+      ...raw,
+      allow_stream_broadcast: Boolean(raw.allow_stream_broadcast ?? false),
+    };
+    if (options.applyToken !== false) {
+      this.accessToken = res.access_token;
+      this.refreshToken = undefined;
+      this.deviceId = res.device_id;
+      this.userId = res.user.id;
+    }
+    return res;
+  }
+
+  async guestEnterChannel(channelId: string): Promise<GuestChannelEnterResponse> {
+    return this.requestJson<GuestChannelEnterResponse>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/guest/enter`,
+    );
+  }
+
+  async guestLeaveChannel(channelId: string): Promise<GuestChannelLeaveResponse> {
+    return this.requestJson<GuestChannelLeaveResponse>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId)}/guest/leave`,
+    );
+  }
+
+  async getServerCard(options: VerifyServerCardPortableOptions = {}): Promise<VerifiedServerCard> {
+    const raw = await this.requestJson<Record<string, unknown>>("GET", "/api/v1/federation/card", {
+      auth: false,
+    });
+    let defaultDomain: string | undefined;
+    try {
+      const h = normalizeHostname(new URL(this.baseUrl).hostname);
+      if (h) defaultDomain = h;
+    } catch {
+      defaultDomain = undefined;
+    }
+    return verifyServerCardEnvelopePortable(this.crypto, raw, {
+      ...options,
+      expectedDomain: options.expectedDomain ?? defaultDomain,
+    });
+  }
+
+  async getFederationDirectory(
+    options: {
+      verify?: boolean;
+      allowLoopbackHttp?: boolean;
+      allowlistHosts?: string[];
+      now?: Date | number;
+    } = {},
+  ): Promise<DirectoryResponse> {
+    const verify = options.verify ?? true;
+    const raw = await this.requestJson<Record<string, unknown>>(
+      "GET",
+      "/api/v1/federation/directory",
+    );
+    let baseDomain: string | undefined;
+    try {
+      const h = normalizeHostname(new URL(this.baseUrl).hostname);
+      if (h) baseDomain = h;
+    } catch {
+      baseDomain = undefined;
+    }
+    let localCard: VerifiedServerCard | null = null;
+    if (raw.local_card && typeof raw.local_card === "object" && !Array.isArray(raw.local_card)) {
+      const lc = raw.local_card as Record<string, unknown>;
+      if (verify) {
+        localCard = await verifyServerCardEnvelopePortable(this.crypto, lc, {
+          expectedDomain: baseDomain,
+          allowLoopbackHttp: options.allowLoopbackHttp,
+          allowlistHosts: options.allowlistHosts,
+          now: options.now,
+        });
+      } else {
+        const cardObj = lc.card as ServerCard;
+        localCard = {
+          domain: String(cardObj.domain),
+          card: cardObj,
+          signature: String(lc.signature),
+          fingerprint_sha384: String(cardObj.server_sig_fingerprint_sha384),
+          issued_at: parseCardUtcIsoPortable(cardObj.issued_at, "issued_at"),
+          expires_at: parseCardUtcIsoPortable(cardObj.expires_at, "expires_at"),
+          raw_card: { ...(cardObj as unknown as Record<string, unknown>) },
+          signature_verified: false,
+        };
+      }
+    }
+    const entries: DirectoryCardEntry[] = [];
+    const rawCards = Array.isArray(raw.cards) ? raw.cards : [];
+    for (const item of rawCards) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      const hop = entry.hop_distance;
+      if (typeof hop !== "number" || !Number.isInteger(hop) || hop < 1 || hop > DISCOVERY_MAX_HOP_DISTANCE) {
+        continue;
+      }
+      if (verify) {
+        try {
+          const verified = await verifyServerCardEnvelopePortable(this.crypto, entry, {
+            allowLoopbackHttp: options.allowLoopbackHttp,
+            allowlistHosts: options.allowlistHosts,
+            now: options.now,
+          });
+          entries.push({ hop_distance: hop, card: verified.card, signature: verified.signature, verified });
+        } catch {
+          continue;
+        }
+      } else if (
+        entry.card &&
+        typeof entry.card === "object" &&
+        !Array.isArray(entry.card) &&
+        typeof entry.signature === "string"
+      ) {
+        entries.push({
+          hop_distance: hop,
+          card: entry.card as ServerCard,
+          signature: entry.signature,
+          verified: null,
+        });
+      }
+    }
+    return { local_card: localCard, cards: entries };
+  }
+
+  async fetchNexusDirectory(
+    relayUrl: string,
+    options: {
+      q?: string;
+      tag?: string;
+      theme?: string;
+      minOpenSeats?: number;
+      limit?: number;
+      offset?: number;
+      verifyCards?: boolean;
+      allowLoopbackHttp?: boolean;
+      allowlistHosts?: string[];
+      now?: Date | number;
+      fetchImpl?: typeof fetch;
+    } = {},
+  ): Promise<NexusDirectoryResponse> {
+    const normRelay = validateNexusRelayUrl(relayUrl);
+    const params = new URLSearchParams();
+    params.set("limit", String(options.limit ?? 50));
+    params.set("offset", String(options.offset ?? 0));
+    if (options.q) params.set("q", options.q);
+    if (options.tag) params.set("tag", options.tag);
+    if (options.theme) params.set("theme", options.theme);
+    if (options.minOpenSeats !== undefined) params.set("min_open_seats", String(options.minOpenSeats));
+    const targetUrl = `${normRelay}/api/v1/nexus/directory?${params.toString()}`;
+    const fetcher = options.fetchImpl ?? this.fetchImpl;
+    // Never send home Bearer token or cookies to a Nexus relay.
+    const resp = await fetcher(targetUrl, {
+      method: "GET",
+      headers: {},
+      credentials: "omit",
+      redirect: "manual",
+    });
+    if (!resp.ok) {
+      if (resp.body) await resp.body.cancel().catch(() => {});
+      throw new CampfireClientError(
+        `HTTP ${resp.status} for GET /api/v1/nexus/directory`,
+        resp.status,
+      );
+    }
+    const text = await readResponseTextCapped(resp, MAX_HTTP_RESPONSE_BYTES);
+    const data = JSON.parse(text) as Record<string, unknown>;
+    const verifyCards = options.verifyCards ?? true;
+    const cards: VerifiedServerCard[] = [];
+    const rawCards = Array.isArray(data.cards) ? data.cards : [];
+    for (const item of rawCards) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (verifyCards) {
+        try {
+          cards.push(
+            await verifyServerCardEnvelopePortable(this.crypto, item, {
+              allowLoopbackHttp: options.allowLoopbackHttp,
+              allowlistHosts: options.allowlistHosts,
+              now: options.now,
+            }),
+          );
+        } catch {
+          continue;
+        }
+      } else {
+        const env = item as Record<string, unknown>;
+        if (
+          env.card &&
+          typeof env.card === "object" &&
+          !Array.isArray(env.card) &&
+          typeof env.signature === "string"
+        ) {
+          const cardObj = env.card as ServerCard;
+          cards.push({
+            domain: String(cardObj.domain),
+            card: cardObj,
+            signature: env.signature,
+            fingerprint_sha384: String(cardObj.server_sig_fingerprint_sha384),
+            issued_at: parseCardUtcIsoPortable(cardObj.issued_at, "issued_at"),
+            expires_at: parseCardUtcIsoPortable(cardObj.expires_at, "expires_at"),
+            raw_card: { ...(cardObj as unknown as Record<string, unknown>) },
+            signature_verified: false,
+          });
+        }
+      }
+    }
+    const edges: NexusEdge[] = [];
+    const rawEdges = Array.isArray(data.edges) ? data.edges : [];
+    for (const e of rawEdges) {
+      if (e && typeof e === "object" && !Array.isArray(e)) {
+        const edge = e as Record<string, unknown>;
+        if (typeof edge.source === "string" && typeof edge.target === "string") {
+          edges.push({ source: edge.source, target: edge.target });
+        }
+      }
+    }
+    const rawGeneratedAt = data.generated_at;
+    if (typeof rawGeneratedAt !== "string" || !rawGeneratedAt.trim()) {
+      throw new CampfireClientError(
+        "Nexus directory response missing ISO-8601 UTC generated_at string",
+      );
+    }
+    const generatedAt = rawGeneratedAt.trim();
+    parseCardUtcIsoPortable(generatedAt, "generated_at");
+    return {
+      cards,
+      edges,
+      total: typeof data.total === "number" ? data.total : cards.length,
+      generated_at: generatedAt,
+    };
+  }
+
+  // ------------------------------------------------------------------
+  // Media Sync (Bard & Co-Watch) & Tabletop OS (12 routes)
+  // ------------------------------------------------------------------
+
+  async getMediaSync(channelId: string): Promise<MediaSyncSnapshot> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/media-sync`,
+    );
+    return parseMediaSyncSnapshot(raw ?? {}, normCid);
+  }
+
+  async bardEnqueue(
+    channelId: string,
+    sourceKind: BardSourceKind,
+    options: { jukeboxTrackId?: string | null; titleCiphertext?: string | null; durationMs?: number } = {},
+  ): Promise<BardState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!VALID_BARD_SOURCE_KINDS.has(sourceKind)) {
+      throw new Error(`Invalid sourceKind '${String(sourceKind)}'`);
+    }
+    const durationMs = options.durationMs ?? 0;
+    if (!Number.isInteger(durationMs) || durationMs < 0) {
+      throw new RangeError(`durationMs must be a non-negative integer, got ${String(durationMs)}`);
+    }
+    const body: Record<string, unknown> = { source_kind: sourceKind, duration_ms: durationMs };
+    if (options.jukeboxTrackId !== undefined && options.jukeboxTrackId !== null) {
+      body.jukebox_track_id = options.jukeboxTrackId;
+    }
+    if (options.titleCiphertext !== undefined && options.titleCiphertext !== null) {
+      body.title_ciphertext = options.titleCiphertext;
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/bard/queue`,
+      { body },
+    );
+    const data = raw ?? {};
+    return parseBardState(data.bard && typeof data.bard === "object" ? data.bard : data);
+  }
+
+  async bardRemove(channelId: string, itemId: string): Promise<BardState> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanItemId = itemId.trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanItemId) throw new Error("itemId must be non-empty");
+    const raw = await this.requestJson<Record<string, any>>(
+      "DELETE",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/bard/queue/${encodeURIComponent(cleanItemId)}`,
+    );
+    const data = raw ?? {};
+    return parseBardState(data.bard && typeof data.bard === "object" ? data.bard : data);
+  }
+
+  async bardTransport(
+    channelId: string,
+    action: BardTransportAction,
+    options: { positionMs?: number | null; queueIndex?: number | null } = {},
+  ): Promise<BardState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!VALID_BARD_TRANSPORT_ACTIONS.has(action)) {
+      throw new Error(`Invalid Bard transport action '${String(action)}'`);
+    }
+    const body: Record<string, unknown> = { action };
+    if (options.positionMs !== undefined && options.positionMs !== null) {
+      if (!Number.isInteger(options.positionMs) || options.positionMs < 0) {
+        throw new RangeError(`positionMs must be a non-negative integer`);
+      }
+      body.position_ms = options.positionMs;
+    }
+    if (options.queueIndex !== undefined && options.queueIndex !== null) {
+      if (!Number.isInteger(options.queueIndex) || options.queueIndex < 0) {
+        throw new RangeError(`queueIndex must be a non-negative integer`);
+      }
+      body.queue_index = options.queueIndex;
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/bard/transport`,
+      { body },
+    );
+    const data = raw ?? {};
+    return parseBardState(data.bard && typeof data.bard === "object" ? data.bard : data);
+  }
+
+  async cowatchTransport(
+    channelId: string,
+    action: CoWatchTransportAction,
+    options: {
+      surfaceId?: string;
+      positionMs?: number | null;
+      playbackRate?: number | null;
+      requestedBitrateKbps?: number | null;
+    } = {},
+  ): Promise<CoWatchState> {
+    const normCid = channelId.trim().toLowerCase();
+    const surfaceId = (options.surfaceId ?? "Screen_main").trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!surfaceId) throw new Error("surfaceId must be non-empty");
+    if (!VALID_COWATCH_TRANSPORT_ACTIONS.has(action)) {
+      throw new Error(`Invalid Co-Watch transport action '${String(action)}'`);
+    }
+    const body: Record<string, unknown> = { action, surface_id: surfaceId };
+    if (options.positionMs !== undefined && options.positionMs !== null) {
+      body.position_ms = options.positionMs;
+    }
+    if (options.playbackRate !== undefined && options.playbackRate !== null) {
+      body.playback_rate = options.playbackRate;
+    }
+    if (options.requestedBitrateKbps !== undefined && options.requestedBitrateKbps !== null) {
+      validatePositiveInt("requestedBitrateKbps", options.requestedBitrateKbps);
+      body.requested_bitrate_kbps = options.requestedBitrateKbps;
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/cowatch/transport`,
+      { body },
+    );
+    const data = raw ?? {};
+    return parseCoWatchState(data.cowatch && typeof data.cowatch === "object" ? data.cowatch : data);
+  }
+
+  async cowatchHandoff(
+    channelId: string,
+    action: CoWatchHandoffAction,
+    options: { targetUserId?: string | null } = {},
+  ): Promise<CoWatchState> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!VALID_COWATCH_HANDOFF_ACTIONS.has(action)) {
+      throw new Error(`Invalid Co-Watch handoff action '${String(action)}'`);
+    }
+    const body: Record<string, unknown> = { action };
+    if (options.targetUserId !== undefined && options.targetUserId !== null) {
+      body.target_user_id = options.targetUserId;
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/cowatch/handoff`,
+      { body },
+    );
+    const data = raw ?? {};
+    return parseCoWatchState(data.cowatch && typeof data.cowatch === "object" ? data.cowatch : data);
+  }
+
+  async listTables(channelId: string): Promise<TableSession[]> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables`,
+    );
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.tables)) {
+      throw new CampfireClientError("Invalid GET /tables response: expected { tables: [...] }");
+    }
+    return raw.tables
+      .filter((r: any): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r: any) => parseTableSession(r));
+  }
+
+  async openTable(
+    channelId: string,
+    tableId: string,
+    cartridgeId: string,
+    cartridgeSha384: string,
+    maxSeats = 4,
+  ): Promise<TableSession> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanTid = tableId.trim();
+    const cleanCart = cartridgeId.trim();
+    const cleanSha = cartridgeSha384.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanTid || cleanTid.includes("|")) throw new Error("Invalid tableId");
+    if (!cleanCart || cleanCart.includes("|")) throw new Error("Invalid cartridgeId");
+    if (!/^[0-9a-f]{96}$/.test(cleanSha)) throw new Error("cartridgeSha384 must be 96 hex chars");
+    if (!Number.isInteger(maxSeats) || maxSeats < 1 || maxSeats > 8) {
+      throw new RangeError(`maxSeats must be in [1, 8]`);
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/open`,
+      { body: { cartridge_id: cleanCart, cartridge_sha384: cleanSha, max_seats: maxSeats } },
+    );
+    if (!raw?.table || typeof raw.table !== "object" || Array.isArray(raw.table)) {
+      throw new CampfireClientError("Invalid POST /open response");
+    }
+    return parseTableSession(raw.table as Record<string, any>);
+  }
+
+  async seatTable(
+    channelId: string,
+    tableId: string,
+    action: TableSeatAction,
+    seatIndex?: number | null,
+  ): Promise<TableSession> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanTid = tableId.trim();
+    const cleanAction = action.trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanTid || cleanTid.includes("|")) throw new Error("Invalid tableId");
+    if (!VALID_TABLE_SEAT_ACTIONS.has(cleanAction)) {
+      throw new Error(`Invalid table seat action '${action}'`);
+    }
+    const body: Record<string, unknown> = { action: cleanAction };
+    if (seatIndex !== undefined && seatIndex !== null) {
+      if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex > 7) {
+        throw new RangeError(`seatIndex must be in [0, 7]`);
+      }
+      body.seat_index = seatIndex;
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/seat`,
+      { body },
+    );
+    if (!raw?.table || typeof raw.table !== "object" || Array.isArray(raw.table)) {
+      throw new CampfireClientError("Invalid POST /seat response");
+    }
+    return parseTableSession(raw.table as Record<string, any>);
+  }
+
+  async closeTable(channelId: string, tableId: string): Promise<TableSession> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanTid = tableId.trim();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!cleanTid || cleanTid.includes("|")) throw new Error("Invalid tableId");
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/close`,
+    );
+    if (!raw?.table || typeof raw.table !== "object" || Array.isArray(raw.table)) {
+      throw new CampfireClientError("Invalid POST /close response");
+    }
+    return parseTableSession(raw.table as Record<string, any>);
+  }
+
+  async postTableEnvelope(
+    channelId: string,
+    tableId: string,
+    params: {
+      tableEpoch: number;
+      seq: number;
+      envelopeKind: TableEnvelopeKind;
+      senderDeviceId: string;
+      nonceB64: string;
+      ciphertextB64: string;
+      senderSigB64: string;
+    },
+  ): Promise<TableStateEnvelope> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanTid = tableId.trim();
+    if (!normCid || !cleanTid || cleanTid.includes("|")) throw new Error("Invalid channelId/tableId");
+    if (!Number.isInteger(params.tableEpoch) || params.tableEpoch < 1) {
+      throw new RangeError("tableEpoch must be >= 1");
+    }
+    if (!Number.isInteger(params.seq) || params.seq < 0) throw new RangeError("seq must be >= 0");
+    if (!VALID_TABLE_ENVELOPE_KINDS.has(params.envelopeKind)) {
+      throw new Error(`Invalid envelopeKind '${String(params.envelopeKind)}'`);
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/envelope`,
+      {
+        body: {
+          table_epoch: params.tableEpoch,
+          seq: params.seq,
+          envelope_kind: params.envelopeKind,
+          nonce_b64: params.nonceB64,
+          ciphertext_b64: params.ciphertextB64,
+          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
+          sender_sig_b64: params.senderSigB64,
+        },
+      },
+    );
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new CampfireClientError("Invalid POST /envelope response");
+    }
+    return parseTableStateEnvelope(raw, normCid);
+  }
+
+  async postTableSlices(
+    channelId: string,
+    tableId: string,
+    params: {
+      tableEpoch: number;
+      seatIndex: number;
+      senderDeviceId: string;
+      envelopes: TableSliceEnvelopeItem[];
+    },
+  ): Promise<UploadTableSlicesResponse> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanTid = tableId.trim();
+    if (!normCid || !cleanTid || cleanTid.includes("|")) throw new Error("Invalid channelId/tableId");
+    if (!Number.isInteger(params.tableEpoch) || params.tableEpoch < 1) {
+      throw new RangeError("tableEpoch must be >= 1");
+    }
+    if (!Number.isInteger(params.seatIndex) || params.seatIndex < 0 || params.seatIndex > 7) {
+      throw new RangeError("seatIndex must be in [0, 7]");
+    }
+    if (params.envelopes.length < 1 || params.envelopes.length > MAX_TABLE_SLICES_PER_BATCH) {
+      throw new RangeError(`envelopes must contain 1..${MAX_TABLE_SLICES_PER_BATCH} items`);
+    }
+    const encodedEnvelopes = params.envelopes.map((item) => {
+      const parsed = parseTableSliceEnvelopeItem(item as Record<string, any>);
+      return {
+        recipient_user_id: parsed.recipient_user_id.trim().toLowerCase(),
+        recipient_device_id: parsed.recipient_device_id.trim().toLowerCase(),
+        kem_ciphertext_b64: parsed.kem_ciphertext_b64,
+        wrapped_slice_b64: parsed.wrapped_slice_b64,
+        sender_sig_b64: parsed.sender_sig_b64,
+      };
+    });
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/slices`,
+      {
+        body: {
+          table_epoch: params.tableEpoch,
+          seat_index: params.seatIndex,
+          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
+          envelopes: encodedEnvelopes,
+        },
+      },
+    );
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new CampfireClientError("Invalid POST /slices response");
+    }
+    return parseUploadTableSlicesResponse(raw);
+  }
+
+  async getTableSlices(
+    channelId: string,
+    tableId: string,
+    epoch?: number | null,
+    deviceId?: string | null,
+  ): Promise<TablePrivateSlice[]> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanTid = tableId.trim();
+    if (!normCid || !cleanTid || cleanTid.includes("|")) throw new Error("Invalid channelId/tableId");
+    const params = new URLSearchParams();
+    if (epoch !== undefined && epoch !== null) {
+      validatePositiveInt("epoch", epoch);
+      params.set("epoch", String(epoch));
+    }
+    if (deviceId !== undefined && deviceId !== null) {
+      params.set("device_id", deviceId.trim().toLowerCase());
+    }
+    const qs = params.toString();
+    const raw = await this.requestJson<Record<string, any>[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/tables/${encodeURIComponent(cleanTid)}/slices${qs ? `?${qs}` : ""}`,
+    );
+    if (!Array.isArray(raw)) throw new CampfireClientError("Invalid GET /slices response");
+    return raw
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parseTablePrivateSlice(r, normCid));
+  }
+
+  // ------------------------------------------------------------------
+  // Portals, Parties, Reachability, Contact Cards & Visit Keys (16 routes)
+  // ------------------------------------------------------------------
+
+  async listPortals(channelId: string): Promise<PortalBinding[]> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const raw = await this.requestJson<Record<string, any>[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/portals`,
+    );
+    if (!Array.isArray(raw)) throw new CampfireClientError("Invalid GET /portals response");
+    return raw
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parsePortalBinding(r));
+  }
+
+  async putAdminPortal(
+    channelId: string,
+    portalId: string,
+    options: { targetDomain: string; targetChannelId?: string | null; displayLabel?: string },
+  ): Promise<PortalBinding> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanPid = validatePortalId(portalId, "portalId");
+    const normDomain = options.targetDomain.trim().toLowerCase();
+    const displayLabel = options.displayLabel ?? "";
+    if (!normCid || !normDomain) throw new Error("channelId and targetDomain required");
+    const body: Record<string, unknown> = { target_domain: normDomain, display_label: displayLabel };
+    if (options.targetChannelId !== undefined && options.targetChannelId !== null) {
+      body.target_channel_id = options.targetChannelId.trim().toLowerCase();
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "PUT",
+      `/api/v1/admin/channels/${encodeURIComponent(normCid)}/portals/${encodeURIComponent(cleanPid)}`,
+      { body },
+    );
+    return parsePortalBinding(raw ?? {});
+  }
+
+  async deleteAdminPortal(channelId: string, portalId: string): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    const cleanPid = validatePortalId(portalId, "portalId");
+    const raw = await this.requestJson<Record<string, any>>(
+      "DELETE",
+      `/api/v1/admin/channels/${encodeURIComponent(normCid)}/portals/${encodeURIComponent(cleanPid)}`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async partyGather(
+    channelId: string,
+    options: { targetDomain?: string; targetChannelId?: string | null } = {},
+  ): Promise<PartyState> {
+    const normCid = channelId.trim().toLowerCase();
+    const body: Record<string, unknown> = {
+      target_domain: (options.targetDomain ?? "").trim().toLowerCase(),
+    };
+    if (options.targetChannelId !== undefined && options.targetChannelId !== null) {
+      body.target_channel_id = options.targetChannelId.trim().toLowerCase();
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/party/gather`,
+      { body },
+    );
+    return parsePartyState(raw ?? {});
+  }
+
+  async partyJoin(channelId: string, partyId: string): Promise<PartyState> {
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/party/join`,
+      { body: { party_id: partyId.trim().toLowerCase() } },
+    );
+    return parsePartyState(raw ?? {});
+  }
+
+  async partyLeave(
+    channelId: string,
+    partyId: string,
+  ): Promise<PartyState | { party_id: string; disbanded: true }> {
+    const normPid = partyId.trim().toLowerCase();
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/party/leave`,
+      { body: { party_id: normPid } },
+    );
+    if (raw && raw.disbanded === true) {
+      return { party_id: String(raw.party_id ?? normPid), disbanded: true };
+    }
+    return parsePartyState(raw ?? {});
+  }
+
+  async partyDepart(
+    channelId: string,
+    partyId: string,
+    options: { targetDomain: string; targetChannelId: string; ttlSeconds?: number },
+  ): Promise<Record<string, any>> {
+    const ttlSeconds = options.ttlSeconds ?? PASSPORT_MAX_TTL_SECONDS;
+    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > PASSPORT_MAX_TTL_SECONDS) {
+      throw new RangeError(`ttlSeconds must be in [30, ${PASSPORT_MAX_TTL_SECONDS}]`);
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/party/depart`,
+      {
+        body: {
+          party_id: partyId.trim().toLowerCase(),
+          target_domain: options.targetDomain.trim().toLowerCase(),
+          target_channel_id: options.targetChannelId.trim().toLowerCase(),
+          ttl_seconds: ttlSeconds,
+        },
+      },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async partyReturnHome(channelId: string, partyId?: string | null): Promise<Record<string, any>> {
+    const body: Record<string, unknown> = {};
+    if (partyId !== undefined && partyId !== null) body.party_id = partyId.trim().toLowerCase();
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/party/return-home`,
+      { body },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async postPartyWhisperEnvelopes(
+    channelId: string,
+    partyId: string,
+    params: { partyEpoch: number; senderDeviceId: string; envelopes: Record<string, any>[] },
+  ): Promise<Record<string, any>> {
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/party/whisper-envelopes`,
+      {
+        body: {
+          party_id: partyId.trim().toLowerCase(),
+          party_epoch: params.partyEpoch,
+          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
+          envelopes: params.envelopes.map((e) => ({ ...e })),
+        },
+      },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getPartyWhisperEnvelopes(
+    channelId: string,
+    partyId: string,
+    options: { deviceId: string; epoch?: number | null },
+  ): Promise<PartyWhisperEnvelope[]> {
+    const normCid = channelId.trim().toLowerCase();
+    const params = new URLSearchParams({
+      party_id: partyId.trim().toLowerCase(),
+      device_id: options.deviceId.trim().toLowerCase(),
+    });
+    if (options.epoch !== undefined && options.epoch !== null) {
+      params.set("epoch", String(options.epoch));
+    }
+    const raw = await this.requestJson<Record<string, any>[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/party/whisper-envelopes?${params.toString()}`,
+    );
+    if (!Array.isArray(raw)) throw new CampfireClientError("Invalid whisper envelopes response");
+    return raw
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parsePartyWhisperEnvelope(r, normCid));
+  }
+
+  async setReachability(inboundReachability: ReachabilityTier): Promise<Record<string, any>> {
+    if (typeof inboundReachability !== "string" || !VALID_REACHABILITY_TIERS.has(inboundReachability)) {
+      throw new Error(`Invalid inbound_reachability '${String(inboundReachability)}'`);
+    }
+    const raw = await this.requestJson<Record<string, any>>("PUT", "/api/v1/users/me/reachability", {
+      body: { inbound_reachability: inboundReachability },
+    });
+    return raw && typeof raw === "object" ? { ...raw } : { inbound_reachability: inboundReachability };
+  }
+
+  async listContactCards(): Promise<ContactCard[]> {
+    const raw = await this.requestJson<Record<string, any>[]>("GET", "/api/v1/users/me/contact-cards");
+    if (!Array.isArray(raw)) throw new CampfireClientError("Invalid contact cards response");
+    return raw
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parseContactCard(r));
+  }
+
+  async createContactCard(
+    options: { label?: string; maxUses?: number; expiresInHours?: number | null } = {},
+  ): Promise<ContactCard> {
+    const body: Record<string, unknown> = {
+      label: options.label ?? "",
+      max_uses: options.maxUses ?? 10,
+    };
+    if (options.expiresInHours !== undefined && options.expiresInHours !== null) {
+      body.expires_in_hours = options.expiresInHours;
+    }
+    const raw = await this.requestJson<Record<string, any>>("POST", "/api/v1/users/me/contact-cards", {
+      body,
+    });
+    return parseContactCard(raw ?? {});
+  }
+
+  async deleteContactCard(cardId: string): Promise<Record<string, any>> {
+    const raw = await this.requestJson<Record<string, any>>(
+      "DELETE",
+      `/api/v1/users/me/contact-cards/${encodeURIComponent(cardId.trim().toLowerCase())}`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async setChannelFederationAccess(
+    channelId: string,
+    federationAccess: FederationAccess,
+  ): Promise<{ channel_id: string; federation_access: FederationAccess; is_listed: boolean }> {
+    const normCid = channelId.trim().toLowerCase();
+    if (typeof federationAccess !== "string" || !VALID_FEDERATION_ACCESS_VALUES.has(federationAccess)) {
+      throw new Error(`Invalid federationAccess '${String(federationAccess)}'`);
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "PUT",
+      `/api/v1/admin/channels/${encodeURIComponent(normCid)}/federation-access`,
+      { body: { federation_access: federationAccess } },
+    );
+    return {
+      channel_id: String(raw?.channel_id ?? normCid),
+      federation_access: String(raw?.federation_access ?? federationAccess) as FederationAccess,
+      is_listed: Boolean(raw?.is_listed ?? false),
+    };
+  }
+
+  async postVisitKeys(
+    channelId: string,
+    params: { visitEpoch: number; senderDeviceId: string; envelopes: Record<string, any>[] },
+  ): Promise<Record<string, any>> {
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/visit-keys`,
+      {
+        body: {
+          visit_epoch: params.visitEpoch,
+          sender_device_id: params.senderDeviceId.trim().toLowerCase(),
+          envelopes: params.envelopes.map((e) => ({ ...e })),
+        },
+      },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getVisitKeys(
+    channelId: string,
+    options: { deviceId: string; epoch?: number | null },
+  ): Promise<VisitKeyEnvelope[]> {
+    const normCid = channelId.trim().toLowerCase();
+    const params = new URLSearchParams({ device_id: options.deviceId.trim().toLowerCase() });
+    if (options.epoch !== undefined && options.epoch !== null) {
+      params.set("epoch", String(options.epoch));
+    }
+    const raw = await this.requestJson<Record<string, any>[]>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/visit-keys?${params.toString()}`,
+    );
+    if (!Array.isArray(raw)) throw new CampfireClientError("Invalid visit keys response");
+    return raw
+      .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
+      .map((r) => parseVisitKeyEnvelope(r, normCid));
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 17 Account, MFA, Recovery, Email & Devices (18 routes)
+  // ------------------------------------------------------------------
+
+  getAuthMe(): Promise<accountApi.AuthMeResponse> {
+    return accountApi.getAuthMe(this._domainCtx());
+  }
+  deleteAccount(payload: accountApi.AccountDeleteParams): Promise<accountApi.AccountDeleteResponse> {
+    return accountApi.deleteAccount(this._domainCtx(), payload);
+  }
+  recoveryChallenge(
+    payload: accountApi.RecoveryChallengeParams,
+  ): Promise<accountApi.RecoveryChallengeResponse> {
+    return accountApi.recoveryChallenge(this._domainCtx(), payload);
+  }
+  recoveryComplete(
+    payload: accountApi.RecoveryCompleteParams,
+  ): Promise<accountApi.RecoveryCompleteResponse> {
+    return accountApi.recoveryComplete(this._domainCtx(), payload);
+  }
+  completeAdminReset(payload: accountApi.ResetWithTokenParams): Promise<Record<string, any>> {
+    return accountApi.completeAdminReset(this._domainCtx(), payload);
+  }
+  completeTokenReset(payload: accountApi.ResetWithTokenParams): Promise<Record<string, any>> {
+    return accountApi.completeTokenReset(this._domainCtx(), payload);
+  }
+  enrollMfa(): Promise<accountApi.MfaEnrollResponse> {
+    return accountApi.enrollMfa(this._domainCtx());
+  }
+  confirmMfa(
+    pendingEnrollmentToken: string,
+    totpCode: string,
+  ): Promise<accountApi.MfaConfirmResponse> {
+    return accountApi.confirmMfa(this._domainCtx(), pendingEnrollmentToken, totpCode);
+  }
+  disableMfa(payload: accountApi.MfaDisableParams): Promise<{ mfa_enabled: boolean }> {
+    return accountApi.disableMfa(this._domainCtx(), payload);
+  }
+  regenerateMfaBackupCodes(totpCode: string): Promise<{ backup_codes: string[] }> {
+    return accountApi.regenerateMfaBackupCodes(this._domainCtx(), totpCode);
+  }
+  getMfaStatus(): Promise<accountApi.MfaStatusResponse> {
+    return accountApi.getMfaStatus(this._domainCtx());
+  }
+  setAccountEmail(payload: accountApi.SetAccountEmailParams): Promise<{ email_configured: boolean }> {
+    return accountApi.setAccountEmail(this._domainCtx(), payload);
+  }
+  deleteAccountEmail(
+    payload: accountApi.DeleteAccountEmailParams,
+  ): Promise<{ email_configured: boolean }> {
+    return accountApi.deleteAccountEmail(this._domainCtx(), payload);
+  }
+  requestSmtpReset(email: string): Promise<{ status: string }> {
+    return accountApi.requestSmtpReset(this._domainCtx(), email);
+  }
+  listAllDevices(includeRevoked = false): Promise<accountApi.MyDeviceEntry[]> {
+    return accountApi.listAllDevices(this._domainCtx(), includeRevoked);
+  }
+  revokeDevice(deviceId: string): Promise<accountApi.DeviceRevokeResponse> {
+    return accountApi.revokeDevice(this._domainCtx(), deviceId);
+  }
+  deleteDevice(deviceId: string): Promise<accountApi.DeviceRevokeResponse> {
+    return accountApi.deleteDevice(this._domainCtx(), deviceId);
+  }
+  getUserKeys(userId: string, includeRevoked = false): Promise<Record<string, any>[]> {
+    return accountApi.getUserKeys(this._domainCtx(), userId, includeRevoked);
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 17 Channels, Social, Reactions, Polls, Emojis & Rooms (20 routes)
+  // ------------------------------------------------------------------
+
+  getChannel(channelId: string): Promise<Channel> {
+    return socialApi.getChannel(this._domainCtx(), channelId);
+  }
+  deleteChannel(channelId: string): Promise<void> {
+    return socialApi.deleteChannel(this._domainCtx(), channelId);
+  }
+  listChannelMembers(
+    channelId: string,
+    options: { paginated?: boolean; limit?: number; afterId?: string } = {},
+  ): Promise<socialApi.ChannelMemberEntry[] | socialApi.ChannelMemberPage> {
+    return socialApi.listChannelMembers(this._domainCtx(), channelId, options);
+  }
+  addChannelMember(channelId: string, userId: string): Promise<socialApi.ChannelMemberEntry> {
+    return socialApi.addChannelMember(this._domainCtx(), channelId, userId);
+  }
+  removeChannelMember(channelId: string, userId: string): Promise<void> {
+    return socialApi.removeChannelMember(this._domainCtx(), channelId, userId);
+  }
+  listChannelEpochs(channelId: string): Promise<socialApi.ChannelEpochsResponse> {
+    return socialApi.listChannelEpochs(this._domainCtx(), channelId);
+  }
+  deleteAttachment(attachmentId: string): Promise<void> {
+    return socialApi.deleteAttachment(this._domainCtx(), attachmentId);
+  }
+  getServerIcon(
+    options: { ifNoneMatch?: string; maxBytes?: number } = {},
+  ): Promise<socialApi.ServerIconResult> {
+    return socialApi.getServerIcon(this._domainCtx(), options);
+  }
+  createPoll(channelId: string, payload: socialApi.CreatePollParams): Promise<Record<string, any>> {
+    return socialApi.createPoll(this._domainCtx(), channelId, payload);
+  }
+  votePoll(pollId: string, optionId: string): Promise<Record<string, any>> {
+    return socialApi.votePoll(this._domainCtx(), pollId, optionId);
+  }
+  closePoll(pollId: string): Promise<Record<string, any>> {
+    return socialApi.closePoll(this._domainCtx(), pollId);
+  }
+  addReaction(
+    channelId: string,
+    messageId: string,
+    payload: socialApi.AddReactionParams,
+  ): Promise<Record<string, any>> {
+    return socialApi.addReaction(this._domainCtx(), channelId, messageId, payload);
+  }
+  removeReaction(
+    channelId: string,
+    messageId: string,
+    reactionSlotId: string,
+  ): Promise<Record<string, any>> {
+    return socialApi.removeReaction(this._domainCtx(), channelId, messageId, reactionSlotId);
+  }
+  createCustomEmoji(payload: socialApi.CreateCustomEmojiParams): Promise<CustomEmoji> {
+    return socialApi.createCustomEmoji(this._domainCtx(), payload);
+  }
+  deleteCustomEmoji(emojiId: string): Promise<void> {
+    return socialApi.deleteCustomEmoji(this._domainCtx(), emojiId);
+  }
+  listChannelCommands(channelId: string): Promise<Record<string, any>> {
+    return socialApi.listChannelCommands(this._domainCtx(), channelId);
+  }
+  joinChannel(
+    channelId: string,
+    options: { avatarRecipe?: Record<string, any> | null; cek?: Uint8Array; deriveMek?: boolean } = {},
+  ): Promise<socialApi.JoinChannelResponse> {
+    return socialApi.joinChannel(this._domainCtx(), channelId, options);
+  }
+  leaveChannel(channelId: string): Promise<socialApi.LeaveChannelResponse> {
+    return socialApi.leaveChannel(this._domainCtx(), channelId);
+  }
+  kickFromChannel(
+    channelId: string,
+    payload: socialApi.KickChannelParams,
+  ): Promise<socialApi.KickChannelResponse> {
+    return socialApi.kickFromChannel(this._domainCtx(), channelId, payload);
+  }
+  muteInChannel(
+    channelId: string,
+    payload: socialApi.MuteChannelParams,
+  ): Promise<socialApi.MuteChannelResponse> {
+    return socialApi.muteInChannel(this._domainCtx(), channelId, payload);
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 17 Admin, Invites, Bots/AI, Discovery/Fed & Worlds (68 routes)
+  // ------------------------------------------------------------------
+
+  listAdminUsers(
+    options: { q?: string; role?: string; status?: string; limit?: number; offset?: number } = {},
+  ): Promise<Record<string, any>> {
+    return adminApi.listAdminUsers(this._domainCtx(), options);
+  }
+  setAdminUserRole(
+    userId: string,
+    role: string,
+    reason?: string | null,
+  ): Promise<Record<string, any>> {
+    return adminApi.setAdminUserRole(this._domainCtx(), userId, role, reason);
+  }
+  listAdminBans(options: { limit?: number; offset?: number } = {}): Promise<Record<string, any>> {
+    return adminApi.listAdminBans(this._domainCtx(), options);
+  }
+  banUser(userId: string, reason?: string | null): Promise<Record<string, any>> {
+    return adminApi.banUser(this._domainCtx(), userId, reason);
+  }
+  unbanUser(userId: string, reason?: string | null): Promise<Record<string, any>> {
+    return adminApi.unbanUser(this._domainCtx(), userId, reason);
+  }
+  listAuditLogs(
+    options: { action?: string; targetUserId?: string; limit?: number; offset?: number } = {},
+  ): Promise<Record<string, any>> {
+    return adminApi.listAuditLogs(this._domainCtx(), options);
+  }
+  provisionUser(payload: {
+    username: string;
+    display_name: string;
+    role?: string;
+    expires_in_hours?: number;
+  }): Promise<Record<string, any>> {
+    return adminApi.provisionUser(this._domainCtx(), payload);
+  }
+  adminResetUserMfa(
+    userId: string,
+    options: { reason?: string | null; revoke_sessions?: boolean } = {},
+  ): Promise<Record<string, any>> {
+    return adminApi.adminResetUserMfa(this._domainCtx(), userId, options);
+  }
+  adminIssueResetToken(
+    userId: string,
+    options: { reason?: string | null; expires_in_hours?: number } = {},
+  ): Promise<Record<string, any>> {
+    return adminApi.adminIssueResetToken(this._domainCtx(), userId, options);
+  }
+  getAdminSettings(): Promise<Record<string, any>> {
+    return adminApi.getAdminSettings(this._domainCtx());
+  }
+  updateAdminSettings(payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.updateAdminSettings(this._domainCtx(), payload);
+  }
+  uploadServerIcon(imageBytesOrB64: Uint8Array | string): Promise<Record<string, any>> {
+    return adminApi.uploadServerIcon(this._domainCtx(), imageBytesOrB64);
+  }
+  deleteServerIcon(): Promise<Record<string, any>> {
+    return adminApi.deleteServerIcon(this._domainCtx());
+  }
+  getAdminHealth(): Promise<Record<string, any>> {
+    return adminApi.getAdminHealth(this._domainCtx());
+  }
+  createInvite(
+    payload: { grants_role?: string; expires_in_hours?: number | null; max_uses?: number | null } = {},
+  ): Promise<Record<string, any>> {
+    return adminApi.createInvite(this._domainCtx(), payload);
+  }
+  listInvites(): Promise<Record<string, any>[]> {
+    return adminApi.listInvites(this._domainCtx());
+  }
+  revokeInvite(inviteId: string): Promise<void> {
+    return adminApi.revokeInvite(this._domainCtx(), inviteId);
+  }
+  createBot(payload: {
+    username: string;
+    display_name: string;
+    token_label?: string;
+    expires_in_days?: number | null;
+    bridge_network?: string | null;
+    bridge_label?: string | null;
+  }): Promise<Record<string, any>> {
+    return adminApi.createBot(this._domainCtx(), payload);
+  }
+  listBots(): Promise<Record<string, any>[]> {
+    return adminApi.listBots(this._domainCtx());
+  }
+  deleteBot(botId: string): Promise<void> {
+    return adminApi.deleteBot(this._domainCtx(), botId);
+  }
+  upsertBotBridge(
+    botId: string,
+    payload: { network: string; network_label?: string | null },
+  ): Promise<Record<string, any>> {
+    return adminApi.upsertBotBridge(this._domainCtx(), botId, payload);
+  }
+  deleteBotBridge(botId: string): Promise<void> {
+    return adminApi.deleteBotBridge(this._domainCtx(), botId);
+  }
+  mintBotToken(
+    botId: string,
+    payload: { label?: string; expires_in_days?: number | null } = {},
+  ): Promise<Record<string, any>> {
+    return adminApi.mintBotToken(this._domainCtx(), botId, payload);
+  }
+  revokeBotToken(botId: string, tokenId: string): Promise<void> {
+    return adminApi.revokeBotToken(this._domainCtx(), botId, tokenId);
+  }
+  grantBotChannel(botId: string, channelId: string): Promise<Record<string, any>> {
+    return adminApi.grantBotChannel(this._domainCtx(), botId, channelId);
+  }
+  revokeBotChannel(botId: string, channelId: string): Promise<void> {
+    return adminApi.revokeBotChannel(this._domainCtx(), botId, channelId);
+  }
+  listAiAgents(): Promise<Record<string, any>[]> {
+    return adminApi.listAiAgents(this._domainCtx());
+  }
+  createAiAgent(payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.createAiAgent(this._domainCtx(), payload);
+  }
+  updateAiAgent(botId: string, payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.updateAiAgent(this._domainCtx(), botId, payload);
+  }
+  deleteAiAgent(botId: string): Promise<void> {
+    return adminApi.deleteAiAgent(this._domainCtx(), botId);
+  }
+  testAiAgentHandshake(botId: string): Promise<Record<string, any>> {
+    return adminApi.testAiAgentHandshake(this._domainCtx(), botId);
+  }
+  listMyAiMemories(botId: string, refresh = false): Promise<Record<string, any>> {
+    return adminApi.listMyAiMemories(this._domainCtx(), botId, refresh);
+  }
+  forgetMyAiMemories(botId: string): Promise<Record<string, any>> {
+    return adminApi.forgetMyAiMemories(this._domainCtx(), botId);
+  }
+  getBotAiConfig(): Promise<Record<string, any>> {
+    return adminApi.getBotAiConfig(this._domainCtx());
+  }
+  reportBotAiUsage(tokensDelta: number): Promise<Record<string, any>> {
+    return adminApi.reportBotAiUsage(this._domainCtx(), tokensDelta);
+  }
+  listBotMemoryRequests(): Promise<Record<string, any>[]> {
+    return adminApi.listBotMemoryRequests(this._domainCtx());
+  }
+  fulfillBotMemoryRequest(
+    requestId: string,
+    responseJson?: Record<string, any> | null,
+  ): Promise<Record<string, any>> {
+    return adminApi.fulfillBotMemoryRequest(this._domainCtx(), requestId, responseJson);
+  }
+  getAdminDiscoverySettings(): Promise<Record<string, any>> {
+    return adminApi.getAdminDiscoverySettings(this._domainCtx());
+  }
+  updateAdminDiscoverySettings(payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.updateAdminDiscoverySettings(this._domainCtx(), payload);
+  }
+  triggerGossipSync(): Promise<Record<string, any>> {
+    return adminApi.triggerGossipSync(this._domainCtx());
+  }
+  triggerNexusCheckin(): Promise<Record<string, any>> {
+    return adminApi.triggerNexusCheckin(this._domainCtx());
+  }
+  getAdminFederationSettings(): Promise<Record<string, any>> {
+    return adminApi.getAdminFederationSettings(this._domainCtx());
+  }
+  updateAdminFederationSettings(payload: {
+    federation_enabled?: boolean;
+    dm_federation_policy?: string;
+  }): Promise<Record<string, any>> {
+    return adminApi.updateAdminFederationSettings(this._domainCtx(), payload);
+  }
+  listAdminFederationPeers(): Promise<Record<string, any>[]> {
+    return adminApi.listAdminFederationPeers(this._domainCtx());
+  }
+  addAdminFederationPeer(payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.addAdminFederationPeer(this._domainCtx(), payload);
+  }
+  updateAdminFederationPeer(
+    domain: string,
+    payload: Record<string, any>,
+  ): Promise<Record<string, any>> {
+    return adminApi.updateAdminFederationPeer(this._domainCtx(), domain, payload);
+  }
+  deleteAdminFederationPeer(domain: string): Promise<void> {
+    return adminApi.deleteAdminFederationPeer(this._domainCtx(), domain);
+  }
+  suspendAdminFederationPeer(domain: string): Promise<Record<string, any>> {
+    return adminApi.suspendAdminFederationPeer(this._domainCtx(), domain);
+  }
+  unsuspendAdminFederationPeer(domain: string): Promise<Record<string, any>> {
+    return adminApi.unsuspendAdminFederationPeer(this._domainCtx(), domain);
+  }
+  listFederationDomainRules(): Promise<Record<string, any>[]> {
+    return adminApi.listFederationDomainRules(this._domainCtx());
+  }
+  upsertFederationDomainRule(
+    domain: string,
+    payload: { rule: string; reason?: string | null },
+  ): Promise<Record<string, any>> {
+    return adminApi.upsertFederationDomainRule(this._domainCtx(), domain, payload);
+  }
+  deleteFederationDomainRule(domain: string): Promise<void> {
+    return adminApi.deleteFederationDomainRule(this._domainCtx(), domain);
+  }
+  getChannelFederationPeers(channelId: string): Promise<Record<string, any>> {
+    return adminApi.getChannelFederationPeers(this._domainCtx(), channelId);
+  }
+  setChannelFederationPeers(
+    channelId: string,
+    peerDomains: string[],
+  ): Promise<Record<string, any>> {
+    return adminApi.setChannelFederationPeers(this._domainCtx(), channelId, peerDomains);
+  }
+  banFederatedGuest(handle: string): Promise<Record<string, any>> {
+    return adminApi.banFederatedGuest(this._domainCtx(), handle);
+  }
+  unbanFederatedGuest(handle: string): Promise<void> {
+    return adminApi.unbanFederatedGuest(this._domainCtx(), handle);
+  }
+  listFederationOutbox(): Promise<Record<string, any>[]> {
+    return adminApi.listFederationOutbox(this._domainCtx());
+  }
+  retryFederationOutbox(includePermanent = false): Promise<Record<string, any>> {
+    return adminApi.retryFederationOutbox(this._domainCtx(), includePermanent);
+  }
+  listCustomRooms(): Promise<Record<string, any>[]> {
+    return adminApi.listCustomRooms(this._domainCtx());
+  }
+  downloadCustomRoomBlob(sceneId: string, maxBytes?: number): Promise<Uint8Array> {
+    return adminApi.downloadCustomRoomBlob(this._domainCtx(), sceneId, maxBytes);
+  }
+  createCustomRoom(payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.createCustomRoom(this._domainCtx(), payload);
+  }
+  uploadCustomRoomBlob(sceneId: string, blob: Uint8Array): Promise<Record<string, any>> {
+    return adminApi.uploadCustomRoomBlob(this._domainCtx(), sceneId, blob);
+  }
+  deleteCustomRoom(sceneId: string): Promise<void> {
+    return adminApi.deleteCustomRoom(this._domainCtx(), sceneId);
+  }
+  listJukeboxTracks(channelId?: string | null): Promise<Record<string, any>[]> {
+    return adminApi.listJukeboxTracks(this._domainCtx(), channelId);
+  }
+  downloadJukeboxTrackBlob(trackId: string, maxBytes?: number): Promise<Uint8Array> {
+    return adminApi.downloadJukeboxTrackBlob(this._domainCtx(), trackId, maxBytes);
+  }
+  createJukeboxTrack(payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.createJukeboxTrack(this._domainCtx(), payload);
+  }
+  uploadJukeboxTrackBlob(trackId: string, blob: Uint8Array): Promise<Record<string, any>> {
+    return adminApi.uploadJukeboxTrackBlob(this._domainCtx(), trackId, blob);
+  }
+  deleteJukeboxTrack(trackId: string): Promise<void> {
+    return adminApi.deleteJukeboxTrack(this._domainCtx(), trackId);
   }
 }

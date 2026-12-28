@@ -16,7 +16,25 @@ jobs:
         with:
           node-version: "24"
       - name: Run TypeScript SDK tests & PQC vectors
-        run: cd ts && node --test test/*.test.ts
+        run: cd ts && npm test
+
+  rust-tauri-core:
+    name: Rust Tauri Core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libasound2-dev \
+            libssl-dev \
+            pkg-config \
+            cmake
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run campfire-tauri-core tests
+        run: cargo test --manifest-path rust/campfire-tauri-core/Cargo.toml
 
   python:
     name: Python SDK (OpenSSL 3.5+)
