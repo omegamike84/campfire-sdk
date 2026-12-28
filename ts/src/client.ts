@@ -5205,4 +5205,119 @@ export class CampfireClient {
     );
     return raw && typeof raw === "object" ? { ...raw } : body;
   }
+
+  // ------------------------------------------------------------------
+  // Phase 15 — Immortal Communities & Hearth Keepers
+  // ------------------------------------------------------------------
+
+  async getCommunityRoot(): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>("GET", "/api/v1/community/root", {
+      auth: false,
+    });
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async updateCommunityQuorum(payload: Record<string, any>): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      "/api/v1/admin/community/quorum",
+      { body: { ...payload } },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async publishMigrationCert(cert: Record<string, any>): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      "/api/v1/admin/community/migration-cert",
+      { body: { ...cert } },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async registerKeeper(payload: Record<string, any>): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>("POST", "/api/v1/keeper/register", {
+      body: { ...payload },
+    });
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getKeeperStatus(): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>("GET", "/api/v1/keeper/status");
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async unregisterKeeper(options: { keeperId?: string } = {}): Promise<Record<string, any>> {
+    const qs = options.keeperId ? `?keeper_id=${encodeURIComponent(options.keeperId)}` : "";
+    const raw = await this.request<Record<string, any>>("DELETE", `/api/v1/keeper/register${qs}`);
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async triggerKeeperSnapshot(payload: Record<string, any> = {}): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>("POST", "/api/v1/keeper/snapshot", {
+      body: { ...payload },
+    });
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getKeeperLog(options: { afterSeq?: number; limit?: number } = {}): Promise<Record<string, any>> {
+    const afterSeq = options.afterSeq ?? 0;
+    const limit = options.limit ?? 500;
+    if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+      throw new RangeError(`afterSeq must be an integer >= 0, got ${String(afterSeq)}`);
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+      throw new RangeError(`limit must be an integer in [1, 1000], got ${String(limit)}`);
+    }
+    const qs = new URLSearchParams({ after_seq: String(afterSeq), limit: String(limit) });
+    const raw = await this.request<Record<string, any>>(
+      "GET",
+      `/api/v1/keeper/log?${qs.toString()}`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async downloadKeeperBlob(
+    blobId: string,
+    options: { expectedSha384?: string; maxBytes?: number } = {},
+  ): Promise<{ bytes: Buffer; sha384: string }> {
+    const normId = blobId.trim();
+    if (!normId) throw new Error("blobId must be non-empty");
+    const resp = await this.requestRaw(
+      "GET",
+      `/api/v1/keeper/blobs/${encodeURIComponent(normId)}`,
+    );
+    const bytes = await readResponseBytesCapped(
+      resp,
+      options.maxBytes ?? MAX_ATTACHMENT_DOWNLOAD_BYTES,
+    );
+    const actualSha = createHash("sha384").update(bytes).digest("hex");
+    const headerSha = resp.headers.get("x-campfire-blob-sha384");
+    if (headerSha !== null) {
+      const normHdr = headerSha.trim().toLowerCase();
+      if (normHdr !== actualSha) {
+        throw new CampfireClientError(
+          `Keeper blob ${normId} SHA-384 mismatch against X-Campfire-Blob-Sha384: expected ${normHdr}, got ${actualSha}`,
+        );
+      }
+    }
+    if (options.expectedSha384 !== undefined) {
+      const normExp = options.expectedSha384.trim().toLowerCase();
+      if (normExp !== actualSha) {
+        throw new CampfireClientError(
+          `Keeper blob ${normId} SHA-384 mismatch: expected ${normExp}, got ${actualSha}`,
+        );
+      }
+    }
+    return { bytes, sha384: actualSha };
+  }
+
+  async repitchCommunity(bundle: Record<string, any>): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      "/api/v1/admin/community/repitch",
+      { body: { ...bundle } },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
 }

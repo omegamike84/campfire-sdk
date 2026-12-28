@@ -3441,3 +3441,282 @@ def parse_phase145_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
     if payload.get("cutoff_ts") is not None:
         result["cutoff_ts"] = str(payload["cutoff_ts"])
     return result
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 — Immortal Communities & Hearth Keepers
+# ---------------------------------------------------------------------------
+
+Phase15WsEventType = Literal["community_migration_announced"]
+PHASE15_WS_EVENTS: tuple[str, ...] = ("community_migration_announced",)
+
+ReplicationEntryType = Literal[
+    "channel_state",
+    "identity_key",
+    "cek_envelope",
+    "message_ciphertext",
+    "message_tombstone",
+    "blob_manifest",
+    "poll_ciphertext",
+    "trace_ciphertext",
+]
+VALID_REPLICATION_ENTRY_TYPES: frozenset[str] = frozenset(
+    {
+        "channel_state",
+        "identity_key",
+        "cek_envelope",
+        "message_ciphertext",
+        "message_tombstone",
+        "blob_manifest",
+        "poll_ciphertext",
+        "trace_ciphertext",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StewardInfo:
+    """Public identity entry for a Community Steward."""
+
+    steward_sig_fp: str
+    steward_sig_pub: str
+    label: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "steward_sig_fp": self.steward_sig_fp,
+            "steward_sig_pub": self.steward_sig_pub,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StewardInfo:
+        pub = data.get("steward_sig_pub") or data.get("steward_sig_pub_b64") or ""
+        return cls(
+            steward_sig_fp=str(data["steward_sig_fp"]).lower(),
+            steward_sig_pub=str(pub),
+            label=str(data.get("label") or ""),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DomainMigrationCertificate:
+    """Quorum-signed migration certificate moving a community to a new domain/key."""
+
+    community_id: str
+    old_domain: str
+    new_domain: str
+    new_api_base_url: str
+    new_server_sig_fp: str
+    new_server_sig_pub: str
+    monotonic_seq: int
+    threshold: int
+    issued_at: int
+    reason: str
+    quorum_sigs: tuple[dict[str, str], ...] = ()
+
+    def to_payload_dict(self) -> dict[str, Any]:
+        return {
+            "community_id": self.community_id,
+            "issued_at": self.issued_at,
+            "monotonic_seq": self.monotonic_seq,
+            "new_api_base_url": self.new_api_base_url,
+            "new_domain": self.new_domain,
+            "new_server_sig_fp": self.new_server_sig_fp,
+            "new_server_sig_pub": self.new_server_sig_pub,
+            "old_domain": self.old_domain,
+            "reason": self.reason,
+            "threshold": self.threshold,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        out = self.to_payload_dict()
+        out["quorum_sigs"] = [dict(sig) for sig in self.quorum_sigs]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DomainMigrationCertificate:
+        raw_sigs = data.get("quorum_sigs")
+        sigs: list[dict[str, str]] = []
+        if isinstance(raw_sigs, list):
+            for entry in raw_sigs:
+                if isinstance(entry, Mapping):
+                    sigs.append(
+                        {
+                            "steward_fp": str(entry["steward_fp"]),
+                            "signature": str(entry["signature"]),
+                        }
+                    )
+        raw_seq = data["monotonic_seq"]
+        raw_thresh = data["threshold"]
+        raw_issued = data["issued_at"]
+        return cls(
+            community_id=str(data["community_id"]).lower(),
+            old_domain=str(data["old_domain"]),
+            new_domain=str(data["new_domain"]),
+            new_api_base_url=str(data["new_api_base_url"]),
+            new_server_sig_fp=str(data["new_server_sig_fp"]).lower(),
+            new_server_sig_pub=str(data["new_server_sig_pub"]),
+            monotonic_seq=raw_seq if _is_strict_int(raw_seq) else int(str(raw_seq)),
+            threshold=raw_thresh if _is_strict_int(raw_thresh) else int(str(raw_thresh)),
+            issued_at=raw_issued if _is_strict_int(raw_issued) else int(str(raw_issued)),
+            reason=str(data.get("reason") or ""),
+            quorum_sigs=tuple(sigs),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CommunityRootInfo:
+    """Public response from ``GET /api/v1/community/root``."""
+
+    community_id: str
+    threshold: int
+    quorum_seq: int
+    stewards: tuple[StewardInfo, ...] = ()
+    latest_migration_cert: DomainMigrationCertificate | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CommunityRootInfo:
+        raw_stewards = data.get("stewards") or data.get("active_stewards") or []
+        stewards = tuple(
+            StewardInfo.from_dict(s) for s in raw_stewards if isinstance(s, Mapping)
+        )
+        raw_cert = data.get("latest_migration_cert") or data.get("migration_cert")
+        cert = (
+            DomainMigrationCertificate.from_dict(raw_cert)
+            if isinstance(raw_cert, Mapping)
+            else None
+        )
+        raw_thresh = data["threshold"]
+        raw_qseq = data.get("quorum_seq", 0)
+        return cls(
+            community_id=str(data["community_id"]).lower(),
+            threshold=raw_thresh if _is_strict_int(raw_thresh) else int(str(raw_thresh)),
+            quorum_seq=raw_qseq if _is_strict_int(raw_qseq) else int(str(raw_qseq)),
+            stewards=stewards,
+            latest_migration_cert=cert,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicationLogEntry:
+    """One signed, hash-chained entry from the Immortal Community replication log."""
+
+    seq: int
+    prev_entry_hash: str
+    entry_type: str
+    entity_id: str
+    payload_json: Any
+    entry_hash: str
+    server_sig: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "prev_entry_hash": self.prev_entry_hash,
+            "entry_type": self.entry_type,
+            "entity_id": self.entity_id,
+            "payload_json": self.payload_json,
+            "entry_hash": self.entry_hash,
+            "server_sig": self.server_sig,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ReplicationLogEntry:
+        raw_seq = data["seq"]
+        return cls(
+            seq=raw_seq if _is_strict_int(raw_seq) else int(str(raw_seq)),
+            prev_entry_hash=str(data["prev_entry_hash"]),
+            entry_type=str(data["entry_type"]),
+            entity_id=str(data["entity_id"]),
+            payload_json=data["payload_json"],
+            entry_hash=str(data["entry_hash"]),
+            server_sig=str(data["server_sig"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class KeeperStatus:
+    """Status metadata returned by ``GET /api/v1/keeper/status``."""
+
+    registered: bool
+    keeper_id: str | None = None
+    label: str = ""
+    quota_bytes: int | None = None
+    last_seq: int = 0
+    latest_entry_hash: str | None = None
+    blob_count: int = 0
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> KeeperStatus:
+        raw_quota = data.get("quota_bytes")
+        raw_last_seq = data.get("last_seq", data.get("latest_seq", 0))
+        raw_blobs = data.get("blob_count", 0)
+        return cls(
+            registered=bool(data.get("registered", data.get("keeper_id") is not None)),
+            keeper_id=str(data["keeper_id"]) if data.get("keeper_id") is not None else None,
+            label=str(data.get("label") or ""),
+            quota_bytes=(
+                (raw_quota if _is_strict_int(raw_quota) else int(str(raw_quota)))
+                if raw_quota is not None
+                else None
+            ),
+            last_seq=raw_last_seq if _is_strict_int(raw_last_seq) else int(str(raw_last_seq)),
+            latest_entry_hash=(
+                str(data["latest_entry_hash"])
+                if data.get("latest_entry_hash") is not None
+                else None
+            ),
+            blob_count=raw_blobs if _is_strict_int(raw_blobs) else int(str(raw_blobs)),
+            raw=dict(data),
+        )
+
+
+def parse_phase15_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Parse Phase 15 ``community_migration_announced`` WebSocket frames, or return ``None``."""
+    event_type = frame.get("type")
+    if not isinstance(event_type, str) or event_type not in PHASE15_WS_EVENTS:
+        return None
+    raw_payload = frame.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else frame
+    raw_cert = payload.get("migration_cert") or payload.get("cert")
+    cert: DomainMigrationCertificate | None = None
+    if isinstance(raw_cert, Mapping):
+        cert = DomainMigrationCertificate.from_dict(raw_cert)
+    elif all(
+        k in payload
+        for k in (
+            "community_id",
+            "old_domain",
+            "new_domain",
+            "new_api_base_url",
+            "new_server_sig_fp",
+            "new_server_sig_pub",
+            "monotonic_seq",
+            "threshold",
+            "issued_at",
+            "quorum_sigs",
+        )
+    ):
+        cert = DomainMigrationCertificate.from_dict(payload)
+    out: dict[str, Any] = {
+        "type": "community_migration_announced",
+        "cert": cert,
+    }
+    if cert is not None:
+        out["community_id"] = cert.community_id
+        out["new_domain"] = cert.new_domain
+        out["new_api_base_url"] = cert.new_api_base_url
+        out["monotonic_seq"] = cert.monotonic_seq
+    else:
+        if payload.get("community_id") is not None:
+            out["community_id"] = str(payload["community_id"]).strip().lower()
+        if payload.get("new_domain") is not None:
+            out["new_domain"] = str(payload["new_domain"]).strip().lower()
+        if payload.get("new_api_base_url") is not None:
+            out["new_api_base_url"] = str(payload["new_api_base_url"]).strip()
+        if payload.get("monotonic_seq") is not None:
+            raw_seq = payload["monotonic_seq"]
+            out["monotonic_seq"] = raw_seq if _is_strict_int(raw_seq) else int(str(raw_seq))
+    return out

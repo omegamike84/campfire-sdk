@@ -3087,3 +3087,254 @@ export function parsePhase145WsEvent(
   }
   return result;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 15 — Immortal Communities & Hearth Keepers
+// ---------------------------------------------------------------------------
+
+export const PHASE15_WS_EVENTS = ["community_migration_announced"] as const;
+export type Phase15WsEventType = (typeof PHASE15_WS_EVENTS)[number];
+
+export type ReplicationEntryType =
+  | "channel_state"
+  | "identity_key"
+  | "cek_envelope"
+  | "message_ciphertext"
+  | "message_tombstone"
+  | "blob_manifest"
+  | "poll_ciphertext"
+  | "trace_ciphertext";
+
+export const VALID_REPLICATION_ENTRY_TYPES: ReadonlySet<string> = new Set([
+  "channel_state",
+  "identity_key",
+  "cek_envelope",
+  "message_ciphertext",
+  "message_tombstone",
+  "blob_manifest",
+  "poll_ciphertext",
+  "trace_ciphertext",
+]);
+
+export interface StewardInfo {
+  label: string;
+  steward_sig_fp: string;
+  steward_sig_pub: string;
+}
+
+export interface MigrationCertModel {
+  community_id: string;
+  issued_at: number;
+  monotonic_seq: number;
+  new_api_base_url: string;
+  new_domain: string;
+  new_server_sig_fp: string;
+  new_server_sig_pub: string;
+  old_domain: string;
+  reason: string;
+  threshold: number;
+  quorum_sigs: Array<{ steward_fp: string; signature: string }>;
+}
+
+export interface CommunityRootInfo {
+  community_id: string;
+  threshold: number;
+  quorum_seq: number;
+  stewards: StewardInfo[];
+  latest_migration_cert: MigrationCertModel | null;
+}
+
+export interface ReplicationLogEntryModel {
+  seq: number;
+  prev_entry_hash: string;
+  entry_type: string;
+  entity_id: string;
+  payload_json: unknown;
+  entry_hash: string;
+  server_sig: string;
+}
+
+export interface KeeperStatus {
+  registered: boolean;
+  keeper_id: string | null;
+  label: string;
+  quota_bytes: number | null;
+  last_seq: number;
+  latest_entry_hash: string | null;
+  blob_count: number;
+  raw: Record<string, any>;
+}
+
+export function parseStewardInfo(data: Record<string, any>): StewardInfo {
+  return {
+    label: String(data.label ?? ""),
+    steward_sig_fp: String(data.steward_sig_fp ?? "").toLowerCase(),
+    steward_sig_pub: String(data.steward_sig_pub ?? data.steward_sig_pub_b64 ?? ""),
+  };
+}
+
+export function parseMigrationCert(data: Record<string, any>): MigrationCertModel {
+  const rawSigs = Array.isArray(data.quorum_sigs) ? data.quorum_sigs : [];
+  return {
+    community_id: String(data.community_id ?? "").toLowerCase(),
+    old_domain: String(data.old_domain ?? ""),
+    new_domain: String(data.new_domain ?? ""),
+    new_api_base_url: String(data.new_api_base_url ?? ""),
+    new_server_sig_fp: String(data.new_server_sig_fp ?? "").toLowerCase(),
+    new_server_sig_pub: String(data.new_server_sig_pub ?? ""),
+    monotonic_seq:
+      typeof data.monotonic_seq === "number"
+        ? data.monotonic_seq
+        : Number.parseInt(String(data.monotonic_seq), 10),
+    threshold:
+      typeof data.threshold === "number"
+        ? data.threshold
+        : Number.parseInt(String(data.threshold), 10),
+    issued_at:
+      typeof data.issued_at === "number"
+        ? data.issued_at
+        : Number.parseInt(String(data.issued_at), 10),
+    reason: String(data.reason ?? ""),
+    quorum_sigs: rawSigs
+      .filter((s: unknown): s is Record<string, any> => Boolean(s && typeof s === "object"))
+      .map((s: Record<string, any>) => ({
+        steward_fp: String(s.steward_fp ?? ""),
+        signature: String(s.signature ?? ""),
+      })),
+  };
+}
+
+export function parseCommunityRootInfo(data: Record<string, any>): CommunityRootInfo {
+  const rawStewards = Array.isArray(data.stewards)
+    ? data.stewards
+    : Array.isArray(data.active_stewards)
+      ? data.active_stewards
+      : [];
+  const rawCert = data.latest_migration_cert ?? data.migration_cert;
+  return {
+    community_id: String(data.community_id ?? "").toLowerCase(),
+    threshold:
+      typeof data.threshold === "number"
+        ? data.threshold
+        : Number.parseInt(String(data.threshold), 10),
+    quorum_seq:
+      data.quorum_seq === undefined || data.quorum_seq === null
+        ? 0
+        : typeof data.quorum_seq === "number"
+          ? data.quorum_seq
+          : Number.parseInt(String(data.quorum_seq), 10),
+    stewards: rawStewards
+      .filter((s: unknown): s is Record<string, any> => Boolean(s && typeof s === "object"))
+      .map((s: Record<string, any>) => parseStewardInfo(s)),
+    latest_migration_cert:
+      rawCert && typeof rawCert === "object"
+        ? parseMigrationCert(rawCert as Record<string, any>)
+        : null,
+  };
+}
+
+export function parseReplicationLogEntry(data: Record<string, any>): ReplicationLogEntryModel {
+  return {
+    seq: typeof data.seq === "number" ? data.seq : Number.parseInt(String(data.seq), 10),
+    prev_entry_hash: String(data.prev_entry_hash ?? ""),
+    entry_type: String(data.entry_type ?? ""),
+    entity_id: String(data.entity_id ?? ""),
+    payload_json: data.payload_json,
+    entry_hash: String(data.entry_hash ?? ""),
+    server_sig: String(data.server_sig ?? ""),
+  };
+}
+
+export function parseKeeperStatus(data: Record<string, any>): KeeperStatus {
+  const rawLastSeq = data.last_seq ?? data.latest_seq ?? 0;
+  const rawBlobs = data.blob_count ?? 0;
+  const rawQuota = data.quota_bytes;
+  return {
+    registered: Boolean(data.registered ?? data.keeper_id !== undefined),
+    keeper_id: data.keeper_id !== undefined && data.keeper_id !== null ? String(data.keeper_id) : null,
+    label: String(data.label ?? ""),
+    quota_bytes:
+      rawQuota === undefined || rawQuota === null
+        ? null
+        : typeof rawQuota === "number"
+          ? rawQuota
+          : Number.parseInt(String(rawQuota), 10),
+    last_seq: typeof rawLastSeq === "number" ? rawLastSeq : Number.parseInt(String(rawLastSeq), 10),
+    latest_entry_hash:
+      data.latest_entry_hash !== undefined && data.latest_entry_hash !== null
+        ? String(data.latest_entry_hash)
+        : null,
+    blob_count: typeof rawBlobs === "number" ? rawBlobs : Number.parseInt(String(rawBlobs), 10),
+    raw: { ...data },
+  };
+}
+
+export interface ParsedPhase15MigrationEvent {
+  type: "community_migration_announced";
+  cert: MigrationCertModel | null;
+  community_id?: string;
+  new_domain?: string;
+  new_api_base_url?: string;
+  monotonic_seq?: number;
+}
+
+export function parsePhase15WsEvent(
+  frame: Record<string, any>,
+): ParsedPhase15MigrationEvent | null {
+  const eventType = frame?.type;
+  if (
+    typeof eventType !== "string" ||
+    !(PHASE15_WS_EVENTS as readonly string[]).includes(eventType)
+  ) {
+    return null;
+  }
+  const payload =
+    frame.payload && typeof frame.payload === "object"
+      ? (frame.payload as Record<string, any>)
+      : frame;
+  const rawCert = payload.migration_cert ?? payload.cert;
+  let cert: MigrationCertModel | null = null;
+  if (rawCert && typeof rawCert === "object") {
+    cert = parseMigrationCert(rawCert as Record<string, any>);
+  } else if (
+    "community_id" in payload &&
+    "old_domain" in payload &&
+    "new_domain" in payload &&
+    "new_api_base_url" in payload &&
+    "new_server_sig_fp" in payload &&
+    "new_server_sig_pub" in payload &&
+    "monotonic_seq" in payload &&
+    "threshold" in payload &&
+    "issued_at" in payload &&
+    "quorum_sigs" in payload
+  ) {
+    cert = parseMigrationCert(payload);
+  }
+  const out: ParsedPhase15MigrationEvent = {
+    type: "community_migration_announced",
+    cert,
+  };
+  if (cert !== null) {
+    out.community_id = cert.community_id;
+    out.new_domain = cert.new_domain;
+    out.new_api_base_url = cert.new_api_base_url;
+    out.monotonic_seq = cert.monotonic_seq;
+  } else {
+    if (payload.community_id !== undefined && payload.community_id !== null) {
+      out.community_id = String(payload.community_id).trim().toLowerCase();
+    }
+    if (payload.new_domain !== undefined && payload.new_domain !== null) {
+      out.new_domain = String(payload.new_domain).trim().toLowerCase();
+    }
+    if (payload.new_api_base_url !== undefined && payload.new_api_base_url !== null) {
+      out.new_api_base_url = String(payload.new_api_base_url).trim();
+    }
+    if (payload.monotonic_seq !== undefined && payload.monotonic_seq !== null) {
+      out.monotonic_seq =
+        typeof payload.monotonic_seq === "number"
+          ? payload.monotonic_seq
+          : Number.parseInt(String(payload.monotonic_seq), 10);
+    }
+  }
+  return out;
+}

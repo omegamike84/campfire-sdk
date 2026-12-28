@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -5142,3 +5143,135 @@ class CampfireClient:
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else body
+
+    # ------------------------------------------------------------------
+    # Phase 15 — Immortal Communities & Hearth Keepers
+    # ------------------------------------------------------------------
+
+    async def get_community_root(self) -> dict[str, Any]:
+        """Fetch public community root, active Steward quorum, and latest migration cert."""
+        resp = await self._request("GET", "/api/v1/community/root", auth=False)
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def update_community_quorum(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Submit a quorum-signed Steward rotation update (admin)."""
+        resp = await self._request(
+            "PUT",
+            "/api/v1/admin/community/quorum",
+            json_body=dict(payload),
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def publish_migration_cert(self, cert: Mapping[str, Any]) -> dict[str, Any]:
+        """Publish a quorum-signed ``DomainMigrationCertificate`` (admin)."""
+        resp = await self._request(
+            "POST",
+            "/api/v1/admin/community/migration-cert",
+            json_body=dict(cert),
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def register_keeper(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Register the caller as a Hearth Keeper mirror."""
+        resp = await self._request(
+            "POST",
+            "/api/v1/keeper/register",
+            json_body=dict(payload),
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def get_keeper_status(self) -> dict[str, Any]:
+        """Fetch Hearth Keeper registration and sync status."""
+        resp = await self._request("GET", "/api/v1/keeper/status")
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def unregister_keeper(self, *, keeper_id: str | None = None) -> dict[str, Any]:
+        """Unregister a Hearth Keeper mirror."""
+        params = {"keeper_id": keeper_id} if keeper_id is not None else None
+        resp = await self._request(
+            "DELETE",
+            "/api/v1/keeper/register",
+            params=params,
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def trigger_keeper_snapshot(
+        self, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Request an encrypted replication snapshot manifest for the Hearth Keeper."""
+        resp = await self._request(
+            "POST",
+            "/api/v1/keeper/snapshot",
+            json_body=dict(payload) if payload is not None else {},
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def get_keeper_log(
+        self,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Fetch signed, hash-chained replication log entries after ``after_seq``."""
+        if isinstance(after_seq, bool) or not isinstance(after_seq, int) or after_seq < 0:
+            raise ValueError(f"after_seq must be an integer >= 0, got {after_seq!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 1000):
+            raise ValueError(f"limit must be an integer in [1, 1000], got {limit!r}")
+        resp = await self._request(
+            "GET",
+            "/api/v1/keeper/log",
+            params={"after_seq": after_seq, "limit": limit},
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def download_keeper_blob(
+        self,
+        blob_id: str,
+        *,
+        expected_sha384: str | None = None,
+        max_bytes: int = MAX_ATTACHMENT_DOWNLOAD_BYTES,
+    ) -> tuple[bytes, str | None]:
+        """Download an encrypted blob for a Hearth Keeper and verify its SHA-384 digest."""
+        norm_id = blob_id.strip()
+        if not norm_id:
+            raise ValueError("blob_id must be non-empty")
+        resp = await self._request(
+            "GET",
+            f"/api/v1/keeper/blobs/{quote(norm_id, safe='')}",
+            max_response_bytes=max_bytes,
+        )
+        blob_bytes = resp.content
+        actual_sha = hashlib.sha384(blob_bytes).hexdigest()
+        header_sha = resp.headers.get("x-campfire-blob-sha384")
+        if header_sha is not None:
+            norm_hdr = header_sha.strip().lower()
+            if norm_hdr != actual_sha:
+                raise CampfireClientError(
+                    f"Keeper blob {norm_id} SHA-384 mismatch against X-Campfire-Blob-Sha384: "
+                    f"expected {norm_hdr}, got {actual_sha}"
+                )
+        if expected_sha384 is not None:
+            norm_exp = expected_sha384.strip().lower()
+            if norm_exp != actual_sha:
+                raise CampfireClientError(
+                    f"Keeper blob {norm_id} SHA-384 mismatch: expected {norm_exp}, got {actual_sha}"
+                )
+        return blob_bytes, header_sha.strip().lower() if header_sha is not None else actual_sha
+
+    async def repitch_community(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
+        """Restore a community from a verified encrypted Hearth Keeper re-pitch bundle (admin)."""
+        resp = await self._request(
+            "POST",
+            "/api/v1/admin/community/repitch",
+            json_body=dict(bundle),
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}

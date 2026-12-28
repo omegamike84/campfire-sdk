@@ -141,6 +141,24 @@ PARTY_WHISPER_AAD_PREFIX: Final[bytes] = b"campfire-party-whisper-v1|"
 PARTY_WHISPER_SIG_DOMAIN: Final[bytes] = b"campfire-party-whisper-sig-v1|"
 VISIT_KEY_AAD_PREFIX: Final[bytes] = b"campfire-visit-key-v1|"
 VISIT_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-visit-key-sig-v1|"
+COMMUNITY_ROOT_DOMAIN: Final[bytes] = b"campfire-community-root-v1|"
+COMMUNITY_MIGRATION_SIG_DOMAIN: Final[bytes] = b"campfire-community-migration-v1|"
+COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN: Final[bytes] = b"campfire-community-quorum-update-v1|"
+REPLICATION_LOG_SIG_DOMAIN: Final[bytes] = b"campfire-replication-log-v1|"
+REPLICATION_LOG_GENESIS_PREV_HASH: Final[str] = "0" * 96
+MAX_COMMUNITY_STEWARDS: Final[int] = 16
+ALLOWED_REPLICATION_ENTRY_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "channel_state",
+        "identity_key",
+        "cek_envelope",
+        "message_ciphertext",
+        "message_tombstone",
+        "blob_manifest",
+        "poll_ciphertext",
+        "trace_ciphertext",
+    }
+)
 TABLE_MIN_SEAT_INDEX: Final[int] = 0
 TABLE_MAX_SEAT_INDEX: Final[int] = 7
 TABLE_RNG_SALT_LEN: Final[int] = 32
@@ -4050,3 +4068,797 @@ def parse_contact_card_uri(uri: str) -> ParsedContactCardUri:
     norm_fp = _norm_table_sha384(params["fp"], "fp")
     norm_intro = _validate_contact_intro_token(params["intro"])
     return ParsedContactCardUri(handle=norm_handle, fp_sha384=norm_fp, intro_token=norm_intro)
+
+
+# ---------------------------------------------------------------------------
+# Phase 15: Immortal Communities, Migration Certs, Quorum Updates & Rep Log
+# ---------------------------------------------------------------------------
+
+_MIGRATION_CERT_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "community_id",
+        "issued_at",
+        "monotonic_seq",
+        "new_api_base_url",
+        "new_domain",
+        "new_server_sig_fp",
+        "new_server_sig_pub",
+        "old_domain",
+        "reason",
+        "threshold",
+    }
+)
+_QUORUM_UPDATE_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "community_id",
+        "issued_at",
+        "new_stewards",
+        "new_threshold",
+        "quorum_seq",
+    }
+)
+_HEX_SHA384_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{96}$")
+_MAX_MIGRATION_REASON_LEN: Final[int] = 500
+_MAX_STEWARD_LABEL_LEN: Final[int] = 120
+
+
+def canonical_json_utf8(obj: Any) -> bytes:
+    """Serialize ``obj`` to canonical compact UTF-8 JSON with sorted keys (Phase 15)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def _is_strict_int_p15(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _norm_steward_fp(entry: bytes | bytearray | str | Mapping[str, Any]) -> str:
+    if isinstance(entry, (bytes, bytearray)):
+        raw = bytes(entry)
+        if len(raw) != HYBRID_SIG_PUB_LEN:
+            raise CampfireCryptoError(
+                f"Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {len(raw)}"
+            )
+        return hashlib.sha384(raw).hexdigest()
+    if isinstance(entry, Mapping):
+        fp_raw = entry.get("steward_sig_fp")
+        pub_raw = entry.get("steward_sig_pub")
+        computed_fp: str | None = None
+        if pub_raw is not None:
+            pub_bytes = (
+                bytes(pub_raw)
+                if isinstance(pub_raw, (bytes, bytearray))
+                else b64_decode(str(pub_raw))
+            )
+            if len(pub_bytes) != HYBRID_SIG_PUB_LEN:
+                raise CampfireCryptoError(
+                    f"Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {len(pub_bytes)}"
+                )
+            computed_fp = hashlib.sha384(pub_bytes).hexdigest()
+        if fp_raw is not None:
+            if not isinstance(fp_raw, str) or not _HEX_SHA384_ANY_RE.fullmatch(fp_raw):
+                raise CampfireCryptoError(f"Invalid steward_sig_fp: {fp_raw!r}")
+            norm_fp = fp_raw.lower()
+            if computed_fp is not None and norm_fp != computed_fp:
+                raise CampfireCryptoError("steward_sig_fp does not match steward_sig_pub")
+            return norm_fp
+        if computed_fp is not None:
+            return computed_fp
+        raise CampfireCryptoError("Steward entry missing steward_sig_fp / steward_sig_pub")
+    if isinstance(entry, str):
+        if _HEX_SHA384_ANY_RE.fullmatch(entry):
+            return entry.lower()
+        try:
+            raw = b64_decode(entry)
+        except Exception as exc:
+            raise CampfireCryptoError(
+                f"Steward entry must be 96-hex SHA-384 fingerprint or base64 pubkey: {exc}"
+            ) from exc
+        if len(raw) != HYBRID_SIG_PUB_LEN:
+            raise CampfireCryptoError(
+                f"Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {len(raw)}"
+            )
+        return hashlib.sha384(raw).hexdigest()
+    raise CampfireCryptoError(f"Unsupported steward entry type: {type(entry).__name__}")
+
+
+def _decode_steward_pubkey_map(
+    stewards: Mapping[str, bytes | bytearray | str]
+    | Sequence[Mapping[str, Any] | bytes | bytearray],
+) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    if isinstance(stewards, Mapping):
+        for raw_fp, raw_pub in stewards.items():
+            if not isinstance(raw_fp, str) or not _HEX_SHA384_ANY_RE.fullmatch(raw_fp):
+                raise CampfireCryptoError(f"Invalid steward fingerprint key: {raw_fp!r}")
+            fp = raw_fp.lower()
+            if fp in out:
+                raise CampfireCryptoError(f"Duplicate steward fingerprint: {fp}")
+            pub = (
+                bytes(raw_pub)
+                if isinstance(raw_pub, (bytes, bytearray))
+                else b64_decode(str(raw_pub))
+            )
+            if len(pub) != HYBRID_SIG_PUB_LEN:
+                raise CampfireCryptoError(
+                    f"Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {len(pub)}"
+                )
+            actual_fp = hashlib.sha384(pub).hexdigest()
+            if actual_fp != fp:
+                raise CampfireCryptoError(
+                    f"Steward fingerprint mismatch for {fp}: pub hashes to {actual_fp}"
+                )
+            out[fp] = pub
+        return out
+    for item in stewards:
+        if isinstance(item, (bytes, bytearray)):
+            pub = bytes(item)
+            if len(pub) != HYBRID_SIG_PUB_LEN:
+                raise CampfireCryptoError(
+                    f"Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {len(pub)}"
+                )
+            fp = hashlib.sha384(pub).hexdigest()
+        elif isinstance(item, Mapping):
+            raw_pub = item.get("steward_sig_pub")
+            if raw_pub is None:
+                raise CampfireCryptoError("Steward object missing steward_sig_pub")
+            pub = (
+                bytes(raw_pub)
+                if isinstance(raw_pub, (bytes, bytearray))
+                else b64_decode(str(raw_pub))
+            )
+            if len(pub) != HYBRID_SIG_PUB_LEN:
+                raise CampfireCryptoError(
+                    f"Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {len(pub)}"
+                )
+            actual_fp = hashlib.sha384(pub).hexdigest()
+            raw_fp = item.get("steward_sig_fp")
+            if raw_fp is not None:
+                if not isinstance(raw_fp, str) or not _HEX_SHA384_ANY_RE.fullmatch(raw_fp):
+                    raise CampfireCryptoError(f"Invalid steward_sig_fp: {raw_fp!r}")
+                if raw_fp.lower() != actual_fp:
+                    raise CampfireCryptoError("steward_sig_fp does not match steward_sig_pub")
+            fp = actual_fp
+        else:
+            raise CampfireCryptoError(
+                f"Active steward entry must be bytes or mapping, got {type(item).__name__}"
+            )
+        if fp in out:
+            raise CampfireCryptoError(f"Duplicate steward fingerprint: {fp}")
+        out[fp] = pub
+    return out
+
+
+def _validate_migration_domain(value: Any, field_name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or value != value.lower()
+        or not _CARD_DOMAIN_RE.fullmatch(value)
+    ):
+        raise CampfireCryptoError(f"Invalid lowercase domain for {field_name}: {value!r}")
+    return value
+
+
+def _validate_migration_api_base_url(
+    value: Any,
+    *,
+    allow_loopback_http: bool = False,
+    allowlist_http_hosts: Sequence[str] = (),
+) -> str:
+    if not isinstance(value, str) or not value:
+        raise CampfireCryptoError("new_api_base_url must be a non-empty string")
+    if value != value.strip() or _card_has_control_or_ws(value):
+        raise CampfireCryptoError(
+            "new_api_base_url must not contain leading/trailing whitespace or control chars"
+        )
+    if "?" in value or "#" in value:
+        raise CampfireCryptoError("new_api_base_url must not contain query or fragment")
+    parsed = urlsplit(value)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise CampfireCryptoError("new_api_base_url must not contain userinfo")
+    if not parsed.hostname:
+        raise CampfireCryptoError("new_api_base_url must include a hostname")
+    host = _card_normalize_host(parsed.hostname)
+    scheme = parsed.scheme.lower()
+    allowed_http = {h.strip().lower().rstrip(".") for h in allowlist_http_hosts if h.strip()}
+    if scheme == "https":
+        pass
+    elif scheme == "http":
+        if not (
+            (allow_loopback_http and host in _CARD_LOOPBACK_HOSTS) or host in allowed_http
+        ):
+            raise CampfireCryptoError(
+                f"new_api_base_url must use https:// (got http:// for host {host!r})"
+            )
+    else:
+        raise CampfireCryptoError(
+            f"new_api_base_url scheme must be https (got {parsed.scheme!r})"
+        )
+    return value
+
+
+def compute_community_id(
+    threshold: int,
+    steward_sig_pubs_or_fps: Sequence[bytes | bytearray | str | Mapping[str, Any]],
+) -> str:
+    """Compute the deterministic 96-hex SHA-384 ``community_id`` for a Steward quorum."""
+    if not _is_strict_int_p15(threshold):
+        raise CampfireCryptoError("threshold must be an integer")
+    count = len(steward_sig_pubs_or_fps)
+    if not (1 <= threshold <= count <= MAX_COMMUNITY_STEWARDS):
+        raise CampfireCryptoError(
+            f"Must satisfy 1 <= threshold <= len(stewards) <= {MAX_COMMUNITY_STEWARDS}, "
+            f"got threshold={threshold}, count={count}"
+        )
+    fps: list[str] = []
+    seen: set[str] = set()
+    for entry in steward_sig_pubs_or_fps:
+        fp = _norm_steward_fp(entry)
+        if fp in seen:
+            raise CampfireCryptoError(f"Duplicate steward fingerprint: {fp}")
+        seen.add(fp)
+        fps.append(fp)
+    sorted_fps = sorted(fps)
+    digest = hashlib.sha384(
+        COMMUNITY_ROOT_DOMAIN
+        + canonical_json_utf8({"steward_fingerprints": sorted_fps, "threshold": threshold})
+    ).hexdigest()
+    return digest
+
+
+def build_migration_cert_payload(
+    *,
+    community_id: str,
+    old_domain: str,
+    new_domain: str,
+    new_api_base_url: str,
+    new_server_sig_pub: bytes | bytearray | str,
+    new_server_sig_fp: str | None = None,
+    monotonic_seq: int,
+    threshold: int,
+    issued_at: int,
+    reason: str = "",
+    allow_loopback_http: bool = False,
+    allowlist_http_hosts: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build the exact canonical payload dict for a ``DomainMigrationCertificate``."""
+    if not isinstance(community_id, str) or not _HEX_SHA384_LOWER_RE.fullmatch(community_id):
+        raise CampfireCryptoError("community_id must be a lowercase 96-hex SHA-384 digest")
+    old_dom = _validate_migration_domain(old_domain, "old_domain")
+    new_dom = _validate_migration_domain(new_domain, "new_domain")
+    api_url = _validate_migration_api_base_url(
+        new_api_base_url,
+        allow_loopback_http=allow_loopback_http,
+        allowlist_http_hosts=allowlist_http_hosts,
+    )
+    pub_bytes = (
+        bytes(new_server_sig_pub)
+        if isinstance(new_server_sig_pub, (bytes, bytearray))
+        else b64_decode(str(new_server_sig_pub))
+    )
+    if len(pub_bytes) != HYBRID_SIG_PUB_LEN:
+        raise CampfireCryptoError(
+            f"new_server_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes, got {len(pub_bytes)}"
+        )
+    computed_fp = hashlib.sha384(pub_bytes).hexdigest()
+    if new_server_sig_fp is not None:
+        if not isinstance(new_server_sig_fp, str) or not _HEX_SHA384_LOWER_RE.fullmatch(
+            new_server_sig_fp
+        ):
+            raise CampfireCryptoError("new_server_sig_fp must be lowercase 96-hex SHA-384")
+        if new_server_sig_fp != computed_fp:
+            raise CampfireCryptoError("new_server_sig_fp does not match new_server_sig_pub")
+    if not _is_strict_int_p15(monotonic_seq) or monotonic_seq < 1:
+        raise CampfireCryptoError("monotonic_seq must be an integer >= 1")
+    if not _is_strict_int_p15(threshold) or not (1 <= threshold <= MAX_COMMUNITY_STEWARDS):
+        raise CampfireCryptoError(f"threshold must be an integer in [1, {MAX_COMMUNITY_STEWARDS}]")
+    if not _is_strict_int_p15(issued_at) or issued_at < 0:
+        raise CampfireCryptoError("issued_at must be an integer >= 0")
+    if not isinstance(reason, str) or len(reason) > _MAX_MIGRATION_REASON_LEN:
+        raise CampfireCryptoError(
+            f"reason must be a string with length <= {_MAX_MIGRATION_REASON_LEN}"
+        )
+    return {
+        "community_id": community_id,
+        "issued_at": issued_at,
+        "monotonic_seq": monotonic_seq,
+        "new_api_base_url": api_url,
+        "new_domain": new_dom,
+        "new_server_sig_fp": computed_fp,
+        "new_server_sig_pub": b64_encode(pub_bytes),
+        "old_domain": old_dom,
+        "reason": reason,
+        "threshold": threshold,
+    }
+
+
+def _extract_migration_payload(cert_or_payload: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(cert_or_payload, Mapping):
+        raise CampfireCryptoError("Migration certificate payload must be a mapping")
+    keys = set(cert_or_payload.keys())
+    if keys == _MIGRATION_CERT_PAYLOAD_KEYS:
+        return dict(cert_or_payload)
+    if keys == (_MIGRATION_CERT_PAYLOAD_KEYS | {"quorum_sigs"}):
+        return {k: cert_or_payload[k] for k in _MIGRATION_CERT_PAYLOAD_KEYS}
+    missing = sorted(_MIGRATION_CERT_PAYLOAD_KEYS - keys)
+    extra = sorted(keys - (_MIGRATION_CERT_PAYLOAD_KEYS | {"quorum_sigs"}))
+    raise CampfireCryptoError(
+        f"Invalid migration cert payload keys (missing={missing}, extra={extra})"
+    )
+
+
+def sign_migration_cert(
+    payload: Mapping[str, Any],
+    steward_sig_priv: bytes,
+) -> dict[str, str]:
+    """Sign a ``DomainMigrationCertificate`` payload with one Steward hybrid private key."""
+    clean_payload = _extract_migration_payload(payload)
+    pub = sig_public_from_private(steward_sig_priv)
+    fp = hashlib.sha384(pub).hexdigest()
+    sig = sig_sign(
+        steward_sig_priv,
+        canonical_json_utf8(clean_payload),
+        domain_prefix=COMMUNITY_MIGRATION_SIG_DOMAIN,
+    )
+    return {"steward_fp": fp, "signature": b64_encode(sig)}
+
+
+def _verify_quorum_sigs(
+    *,
+    domain_prefix: bytes,
+    message: bytes,
+    quorum_sigs: Any,
+    steward_pub_map: dict[str, bytes],
+    required_threshold: int,
+    label: str,
+) -> list[str]:
+    if not isinstance(quorum_sigs, list) or not quorum_sigs:
+        raise CampfireCryptoError(f"{label} quorum_sigs must be a non-empty list")
+    seen_fps: set[str] = set()
+    valid_fps: list[str] = []
+    for item in quorum_sigs:
+        if not isinstance(item, Mapping):
+            raise CampfireCryptoError(f"{label} quorum_sigs entries must be objects")
+        if set(item.keys()) != {"steward_fp", "signature"}:
+            raise CampfireCryptoError(
+                f"{label} quorum_sigs entry must have exact keys steward_fp and signature"
+            )
+        fp = item["steward_fp"]
+        sig_b64 = item["signature"]
+        if not isinstance(fp, str) or not _HEX_SHA384_LOWER_RE.fullmatch(fp):
+            raise CampfireCryptoError(f"{label} invalid steward_fp: {fp!r}")
+        if fp in seen_fps:
+            raise CampfireCryptoError(f"{label} duplicate steward_fp in quorum_sigs: {fp}")
+        seen_fps.add(fp)
+        if fp not in steward_pub_map:
+            raise CampfireCryptoError(f"{label} unknown steward_fp in quorum_sigs: {fp}")
+        if not isinstance(sig_b64, str) or not sig_b64.strip():
+            raise CampfireCryptoError(f"{label} missing signature for steward {fp}")
+        try:
+            sig_bytes = b64_decode(sig_b64)
+        except Exception as exc:
+            raise CampfireCryptoError(
+                f"{label} invalid base64 signature for steward {fp}"
+            ) from exc
+        if len(sig_bytes) != HYBRID_SIG_LEN:
+            raise CampfireCryptoError(
+                f"{label} signature for {fp} must be {HYBRID_SIG_LEN} bytes, got {len(sig_bytes)}"
+            )
+        if not sig_verify(
+            steward_pub_map[fp],
+            message,
+            sig_bytes,
+            domain_prefix=domain_prefix,
+        ):
+            raise CampfireCryptoError(
+                f"{label} invalid Hybrid Ed25519+ML-DSA-65 signature from steward {fp}"
+            )
+        valid_fps.append(fp)
+    if len(valid_fps) < required_threshold:
+        raise CampfireCryptoError(
+            f"{label} insufficient quorum signatures: got {len(valid_fps)}, "
+            f"need {required_threshold}"
+        )
+    return sorted(valid_fps)
+
+
+def verify_migration_cert(
+    cert: Mapping[str, Any],
+    active_stewards: Mapping[str, bytes | bytearray | str]
+    | Sequence[Mapping[str, Any] | bytes | bytearray],
+    *,
+    expected_threshold: int | None = None,
+    prev_seq: int | None = None,
+    expected_community_id: str | None = None,
+    expected_old_domain: str | None = None,
+    allow_loopback_http: bool = False,
+    allowlist_http_hosts: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Strictly verify a ``DomainMigrationCertificate`` against an active Steward quorum."""
+    if not isinstance(cert, Mapping):
+        raise CampfireCryptoError("Migration certificate must be a mapping")
+    if set(cert.keys()) != (_MIGRATION_CERT_PAYLOAD_KEYS | {"quorum_sigs"}):
+        missing = sorted((_MIGRATION_CERT_PAYLOAD_KEYS | {"quorum_sigs"}) - set(cert.keys()))
+        extra = sorted(set(cert.keys()) - (_MIGRATION_CERT_PAYLOAD_KEYS | {"quorum_sigs"}))
+        raise CampfireCryptoError(
+            f"Invalid migration cert keys (missing={missing}, extra={extra})"
+        )
+    steward_map = _decode_steward_pubkey_map(active_stewards)
+    threshold = cert["threshold"]
+    if not _is_strict_int_p15(threshold):
+        raise CampfireCryptoError("threshold must be an integer")
+    if expected_threshold is not None and threshold != expected_threshold:
+        raise CampfireCryptoError(
+            f"Migration cert threshold mismatch: got {threshold}, expected {expected_threshold}"
+        )
+    computed_cid = compute_community_id(threshold, list(steward_map.keys()))
+    if cert["community_id"] != computed_cid:
+        raise CampfireCryptoError(
+            f"Migration cert community_id mismatch: got {cert['community_id']!r}, "
+            f"expected {computed_cid!r}"
+        )
+    if expected_community_id is not None and cert["community_id"] != expected_community_id.lower():
+        raise CampfireCryptoError("Migration cert community_id does not match expected root")
+
+    payload = build_migration_cert_payload(
+        community_id=cert["community_id"],
+        old_domain=cert["old_domain"],
+        new_domain=cert["new_domain"],
+        new_api_base_url=cert["new_api_base_url"],
+        new_server_sig_pub=cert["new_server_sig_pub"],
+        new_server_sig_fp=cert["new_server_sig_fp"],
+        monotonic_seq=cert["monotonic_seq"],
+        threshold=threshold,
+        issued_at=cert["issued_at"],
+        reason=cert["reason"],
+        allow_loopback_http=allow_loopback_http,
+        allowlist_http_hosts=allowlist_http_hosts,
+    )
+    if expected_old_domain is not None and payload["old_domain"] != expected_old_domain.lower():
+        raise CampfireCryptoError(
+            f"Migration cert old_domain mismatch: got {payload['old_domain']!r}, "
+            f"expected {expected_old_domain.lower()!r}"
+        )
+    if prev_seq is not None:
+        if not _is_strict_int_p15(prev_seq) or prev_seq < 0:
+            raise CampfireCryptoError("prev_seq must be an integer >= 0")
+        if payload["monotonic_seq"] <= prev_seq:
+            raise CampfireCryptoError(
+                f"Migration cert monotonic_seq must be > {prev_seq}, "
+                f"got {payload['monotonic_seq']}"
+            )
+    valid_signers = _verify_quorum_sigs(
+        domain_prefix=COMMUNITY_MIGRATION_SIG_DOMAIN,
+        message=canonical_json_utf8(payload),
+        quorum_sigs=cert["quorum_sigs"],
+        steward_pub_map=steward_map,
+        required_threshold=threshold,
+        label="Migration cert",
+    )
+    return {
+        "valid": True,
+        "community_id": payload["community_id"],
+        "old_domain": payload["old_domain"],
+        "new_domain": payload["new_domain"],
+        "new_api_base_url": payload["new_api_base_url"],
+        "new_server_sig_fp": payload["new_server_sig_fp"],
+        "monotonic_seq": payload["monotonic_seq"],
+        "threshold": threshold,
+        "issued_at": payload["issued_at"],
+        "reason": payload["reason"],
+        "valid_signers": valid_signers,
+    }
+
+
+def build_quorum_update_payload(
+    *,
+    community_id: str,
+    quorum_seq: int,
+    new_threshold: int,
+    new_stewards: Sequence[Mapping[str, Any]],
+    issued_at: int,
+) -> dict[str, Any]:
+    """Build the canonical payload dict for a Steward quorum rotation update."""
+    if not isinstance(community_id, str) or not _HEX_SHA384_LOWER_RE.fullmatch(community_id):
+        raise CampfireCryptoError("community_id must be a lowercase 96-hex SHA-384 digest")
+    if not _is_strict_int_p15(quorum_seq) or quorum_seq < 1:
+        raise CampfireCryptoError("quorum_seq must be an integer >= 1")
+    if not _is_strict_int_p15(issued_at) or issued_at < 0:
+        raise CampfireCryptoError("issued_at must be an integer >= 0")
+    if not _is_strict_int_p15(new_threshold):
+        raise CampfireCryptoError("new_threshold must be an integer")
+    if not isinstance(new_stewards, Sequence) or isinstance(new_stewards, (str, bytes)):
+        raise CampfireCryptoError("new_stewards must be a list of steward objects")
+    if not (1 <= new_threshold <= len(new_stewards) <= MAX_COMMUNITY_STEWARDS):
+        raise CampfireCryptoError(
+            f"Must satisfy 1 <= new_threshold <= len(new_stewards) <= {MAX_COMMUNITY_STEWARDS}"
+        )
+    normalized: list[dict[str, str]] = []
+    seen_fps: set[str] = set()
+    for item in new_stewards:
+        if not isinstance(item, Mapping):
+            raise CampfireCryptoError("Each entry in new_stewards must be a mapping")
+        label = item.get("label", "")
+        if not isinstance(label, str) or len(label) > _MAX_STEWARD_LABEL_LEN:
+            raise CampfireCryptoError(
+                f"steward label must be a string with length <= {_MAX_STEWARD_LABEL_LEN}"
+            )
+        raw_pub = item.get("steward_sig_pub")
+        if raw_pub is None:
+            raise CampfireCryptoError("new_stewards entry missing steward_sig_pub")
+        pub_bytes = (
+            bytes(raw_pub)
+            if isinstance(raw_pub, (bytes, bytearray))
+            else b64_decode(str(raw_pub))
+        )
+        if len(pub_bytes) != HYBRID_SIG_PUB_LEN:
+            raise CampfireCryptoError(
+                f"steward_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes, got {len(pub_bytes)}"
+            )
+        computed_fp = hashlib.sha384(pub_bytes).hexdigest()
+        raw_fp = item.get("steward_sig_fp")
+        if raw_fp is not None:
+            if not isinstance(raw_fp, str) or not _HEX_SHA384_ANY_RE.fullmatch(raw_fp):
+                raise CampfireCryptoError(f"Invalid steward_sig_fp: {raw_fp!r}")
+            if raw_fp.lower() != computed_fp:
+                raise CampfireCryptoError("steward_sig_fp does not match steward_sig_pub")
+        if computed_fp in seen_fps:
+            raise CampfireCryptoError(f"Duplicate steward_sig_fp in new_stewards: {computed_fp}")
+        seen_fps.add(computed_fp)
+        normalized.append(
+            {
+                "label": label,
+                "steward_sig_fp": computed_fp,
+                "steward_sig_pub": b64_encode(pub_bytes),
+            }
+        )
+    normalized.sort(key=lambda entry: entry["steward_sig_fp"])
+    return {
+        "community_id": community_id,
+        "issued_at": issued_at,
+        "new_stewards": normalized,
+        "new_threshold": new_threshold,
+        "quorum_seq": quorum_seq,
+    }
+
+
+def _extract_quorum_update_payload(update_or_payload: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(update_or_payload, Mapping):
+        raise CampfireCryptoError("Quorum update payload must be a mapping")
+    keys = set(update_or_payload.keys())
+    if keys == _QUORUM_UPDATE_PAYLOAD_KEYS:
+        return dict(update_or_payload)
+    if keys == (_QUORUM_UPDATE_PAYLOAD_KEYS | {"quorum_sigs"}):
+        return {k: update_or_payload[k] for k in _QUORUM_UPDATE_PAYLOAD_KEYS}
+    missing = sorted(_QUORUM_UPDATE_PAYLOAD_KEYS - keys)
+    extra = sorted(keys - (_QUORUM_UPDATE_PAYLOAD_KEYS | {"quorum_sigs"}))
+    raise CampfireCryptoError(
+        f"Invalid quorum update payload keys (missing={missing}, extra={extra})"
+    )
+
+
+def sign_quorum_update(
+    payload: Mapping[str, Any],
+    steward_sig_priv: bytes,
+) -> dict[str, str]:
+    """Sign a Steward quorum update payload with one current Steward hybrid private key."""
+    clean_payload = _extract_quorum_update_payload(payload)
+    pub = sig_public_from_private(steward_sig_priv)
+    fp = hashlib.sha384(pub).hexdigest()
+    sig = sig_sign(
+        steward_sig_priv,
+        canonical_json_utf8(clean_payload),
+        domain_prefix=COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN,
+    )
+    return {"steward_fp": fp, "signature": b64_encode(sig)}
+
+
+def verify_quorum_update(
+    update: Mapping[str, Any],
+    current_stewards: Mapping[str, bytes | bytearray | str]
+    | Sequence[Mapping[str, Any] | bytes | bytearray],
+    old_threshold: int,
+    *,
+    prev_quorum_seq: int | None = None,
+    expected_community_id: str | None = None,
+) -> dict[str, Any]:
+    """Strictly verify a Steward quorum update against the current Steward quorum."""
+    if not isinstance(update, Mapping):
+        raise CampfireCryptoError("Quorum update must be a mapping")
+    if set(update.keys()) != (_QUORUM_UPDATE_PAYLOAD_KEYS | {"quorum_sigs"}):
+        missing = sorted((_QUORUM_UPDATE_PAYLOAD_KEYS | {"quorum_sigs"}) - set(update.keys()))
+        extra = sorted(set(update.keys()) - (_QUORUM_UPDATE_PAYLOAD_KEYS | {"quorum_sigs"}))
+        raise CampfireCryptoError(
+            f"Invalid quorum update keys (missing={missing}, extra={extra})"
+        )
+    steward_map = _decode_steward_pubkey_map(current_stewards)
+    computed_cid = compute_community_id(old_threshold, list(steward_map.keys()))
+    if update["community_id"] != computed_cid:
+        raise CampfireCryptoError("Quorum update community_id mismatch")
+    if (
+        expected_community_id is not None
+        and update["community_id"] != expected_community_id.lower()
+    ):
+        raise CampfireCryptoError("Quorum update community_id does not match expected root")
+    raw_new_stewards = update["new_stewards"]
+    if not isinstance(raw_new_stewards, list):
+        raise CampfireCryptoError("new_stewards must be a list")
+    for item in raw_new_stewards:
+        if not isinstance(item, Mapping) or set(item.keys()) != {
+            "label",
+            "steward_sig_fp",
+            "steward_sig_pub",
+        }:
+            raise CampfireCryptoError(
+                "Each new_stewards entry must have exact keys "
+                "label, steward_sig_fp, steward_sig_pub"
+            )
+        if not _HEX_SHA384_LOWER_RE.fullmatch(str(item["steward_sig_fp"])):
+            raise CampfireCryptoError("new_stewards steward_sig_fp must be lowercase 96-hex")
+    fps_order = [str(item["steward_sig_fp"]) for item in raw_new_stewards]
+    if fps_order != sorted(fps_order):
+        raise CampfireCryptoError("new_stewards must be sorted ascending by steward_sig_fp")
+    payload = build_quorum_update_payload(
+        community_id=update["community_id"],
+        quorum_seq=update["quorum_seq"],
+        new_threshold=update["new_threshold"],
+        new_stewards=raw_new_stewards,
+        issued_at=update["issued_at"],
+    )
+    if prev_quorum_seq is not None:
+        if not _is_strict_int_p15(prev_quorum_seq) or prev_quorum_seq < 0:
+            raise CampfireCryptoError("prev_quorum_seq must be an integer >= 0")
+        if payload["quorum_seq"] <= prev_quorum_seq:
+            raise CampfireCryptoError(
+                f"quorum_seq must be > {prev_quorum_seq}, got {payload['quorum_seq']}"
+            )
+    valid_signers = _verify_quorum_sigs(
+        domain_prefix=COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN,
+        message=canonical_json_utf8(payload),
+        quorum_sigs=update["quorum_sigs"],
+        steward_pub_map=steward_map,
+        required_threshold=old_threshold,
+        label="Quorum update",
+    )
+    return {
+        "valid": True,
+        "community_id": payload["community_id"],
+        "quorum_seq": payload["quorum_seq"],
+        "new_threshold": payload["new_threshold"],
+        "new_stewards": payload["new_stewards"],
+        "issued_at": payload["issued_at"],
+        "valid_signers": valid_signers,
+    }
+
+
+def compute_replication_entry_hash(
+    prev_entry_hash: str,
+    seq: int,
+    entry_type: str,
+    entity_id: str,
+    payload_json: Any,
+) -> str:
+    """Compute the 96-hex SHA-384 hash-chain digest for a replication log entry."""
+    if not isinstance(prev_entry_hash, str) or not _HEX_SHA384_LOWER_RE.fullmatch(prev_entry_hash):
+        raise CampfireCryptoError("prev_entry_hash must be a lowercase 96-hex SHA-384 string")
+    if not _is_strict_int_p15(seq) or seq < 1:
+        raise CampfireCryptoError("seq must be an integer >= 1")
+    if not isinstance(entry_type, str) or entry_type not in ALLOWED_REPLICATION_ENTRY_TYPES:
+        raise CampfireCryptoError(
+            f"Unsupported replication entry_type {entry_type!r}; "
+            f"allowed={sorted(ALLOWED_REPLICATION_ENTRY_TYPES)}"
+        )
+    if not isinstance(entity_id, str) or not entity_id:
+        raise CampfireCryptoError("entity_id must be a non-empty string")
+    if "|" in entity_id:
+        raise CampfireCryptoError("entity_id must not contain '|'")
+    prefix = f"{prev_entry_hash}|{seq}|{entry_type}|{entity_id}|".encode()
+    return hashlib.sha384(prefix + canonical_json_utf8(payload_json)).hexdigest()
+
+
+def sign_replication_entry(entry_hash: str, server_sig_priv: bytes) -> str:
+    """Sign a 96-hex replication log ``entry_hash`` with the server hybrid identity key."""
+    if not isinstance(entry_hash, str) or not _HEX_SHA384_LOWER_RE.fullmatch(entry_hash):
+        raise CampfireCryptoError("entry_hash must be a lowercase 96-hex SHA-384 string")
+    return b64_encode(
+        sig_sign(
+            server_sig_priv,
+            entry_hash.encode("ascii"),
+            domain_prefix=REPLICATION_LOG_SIG_DOMAIN,
+        )
+    )
+
+
+def verify_replication_log_chain(
+    entries: Sequence[Mapping[str, Any]],
+    server_sig_pub: bytes | bytearray | str,
+    *,
+    expected_prev_hash: str = REPLICATION_LOG_GENESIS_PREV_HASH,
+    expected_start_seq: int | None = None,
+) -> dict[str, Any]:
+    """Verify hash chaining and Hybrid server signatures for a sequence of replication entries."""
+    if not isinstance(expected_prev_hash, str) or not _HEX_SHA384_LOWER_RE.fullmatch(
+        expected_prev_hash
+    ):
+        raise CampfireCryptoError("expected_prev_hash must be lowercase 96-hex SHA-384")
+    pub_bytes = (
+        bytes(server_sig_pub)
+        if isinstance(server_sig_pub, (bytes, bytearray))
+        else b64_decode(str(server_sig_pub))
+    )
+    if len(pub_bytes) != HYBRID_SIG_PUB_LEN:
+        raise CampfireCryptoError(
+            f"server_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes, got {len(pub_bytes)}"
+        )
+    if not entries:
+        return {"valid": True, "count": 0, "last_seq": None, "last_entry_hash": expected_prev_hash}
+
+    prev_hash = expected_prev_hash
+    expected_seq: int | None = expected_start_seq
+    if expected_seq is None and expected_prev_hash == REPLICATION_LOG_GENESIS_PREV_HASH:
+        expected_seq = 1
+
+    last_seq: int = 0
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            raise CampfireCryptoError(f"Replication entry at index {idx} must be a mapping")
+        seq = entry.get("seq")
+        if not _is_strict_int_p15(seq) or seq < 1:
+            raise CampfireCryptoError(f"Replication entry {idx} has invalid seq: {seq!r}")
+        if expected_seq is not None and seq != expected_seq:
+            raise CampfireCryptoError(
+                f"Replication entry {idx} seq discontinuity: got {seq}, expected {expected_seq}"
+            )
+        entry_prev = entry.get("prev_entry_hash")
+        if entry_prev != prev_hash:
+            raise CampfireCryptoError(
+                f"Replication entry seq={seq} prev_entry_hash mismatch: "
+                f"got {entry_prev!r}, expected {prev_hash!r}"
+            )
+        entry_type = entry.get("entry_type")
+        entity_id = entry.get("entity_id")
+        if "payload_json" not in entry:
+            raise CampfireCryptoError(f"Replication entry seq={seq} missing payload_json")
+        payload_json = entry["payload_json"]
+        entry_hash = entry.get("entry_hash")
+        sig_b64 = entry.get("server_sig")
+        recomputed = compute_replication_entry_hash(
+            entry_prev, seq, str(entry_type), str(entity_id), payload_json
+        )
+        if not isinstance(entry_hash, str) or entry_hash != recomputed:
+            raise CampfireCryptoError(
+                f"Replication entry seq={seq} entry_hash mismatch: "
+                f"got {entry_hash!r}, expected {recomputed!r}"
+            )
+        if not isinstance(sig_b64, str) or not sig_b64.strip():
+            raise CampfireCryptoError(f"Replication entry seq={seq} missing server_sig")
+        try:
+            sig_bytes = b64_decode(sig_b64)
+        except Exception as exc:
+            raise CampfireCryptoError(
+                f"Replication entry seq={seq} has invalid base64 server_sig"
+            ) from exc
+        if len(sig_bytes) != HYBRID_SIG_LEN:
+            raise CampfireCryptoError(
+                f"Replication entry seq={seq} server_sig must be {HYBRID_SIG_LEN} bytes"
+            )
+        if not sig_verify(
+            pub_bytes,
+            entry_hash.encode("ascii"),
+            sig_bytes,
+            domain_prefix=REPLICATION_LOG_SIG_DOMAIN,
+        ):
+            raise CampfireCryptoError(
+                f"Replication entry seq={seq} failed Hybrid Ed25519+ML-DSA-65 signature check"
+            )
+        prev_hash = entry_hash
+        expected_seq = seq + 1
+        last_seq = seq
+
+    return {
+        "valid": True,
+        "count": len(entries),
+        "last_seq": last_seq,
+        "last_entry_hash": prev_hash,
+    }

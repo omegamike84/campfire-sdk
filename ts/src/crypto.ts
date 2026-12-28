@@ -111,6 +111,28 @@ export const PARTY_WHISPER_AAD_PREFIX = Buffer.from("campfire-party-whisper-v1|"
 export const PARTY_WHISPER_SIG_DOMAIN = Buffer.from("campfire-party-whisper-sig-v1|", "utf8");
 export const VISIT_KEY_AAD_PREFIX = Buffer.from("campfire-visit-key-v1|", "utf8");
 export const VISIT_KEY_SIG_DOMAIN = Buffer.from("campfire-visit-key-sig-v1|", "utf8");
+export const COMMUNITY_ROOT_DOMAIN = Buffer.from("campfire-community-root-v1|", "utf8");
+export const COMMUNITY_MIGRATION_SIG_DOMAIN = Buffer.from(
+  "campfire-community-migration-v1|",
+  "utf8",
+);
+export const COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN = Buffer.from(
+  "campfire-community-quorum-update-v1|",
+  "utf8",
+);
+export const REPLICATION_LOG_SIG_DOMAIN = Buffer.from("campfire-replication-log-v1|", "utf8");
+export const REPLICATION_LOG_GENESIS_PREV_HASH = "0".repeat(96);
+export const MAX_COMMUNITY_STEWARDS = 16;
+export const ALLOWED_REPLICATION_ENTRY_TYPES: ReadonlySet<string> = new Set([
+  "channel_state",
+  "identity_key",
+  "cek_envelope",
+  "message_ciphertext",
+  "message_tombstone",
+  "blob_manifest",
+  "poll_ciphertext",
+  "trace_ciphertext",
+]);
 export const TABLE_MIN_SEAT_INDEX = 0;
 export const TABLE_MAX_SEAT_INDEX = 7;
 export const TABLE_RNG_SALT_LEN = 32;
@@ -3867,4 +3889,1021 @@ export function mlkem768Decapsulate(mlPriv: Uint8Array, mlCt: Uint8Array): Uint8
   }
   const privKeyObj = loadMlkemPrivateKey(mlPriv);
   return new Uint8Array(nodeCrypto.decapsulate(privKeyObj, mlCt));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 15: Immortal Communities, Migration Certs, Quorum Updates & Rep Log
+// ---------------------------------------------------------------------------
+
+const MIGRATION_CERT_PAYLOAD_KEYS = [
+  "community_id",
+  "issued_at",
+  "monotonic_seq",
+  "new_api_base_url",
+  "new_domain",
+  "new_server_sig_fp",
+  "new_server_sig_pub",
+  "old_domain",
+  "reason",
+  "threshold",
+] as const;
+const MIGRATION_CERT_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(MIGRATION_CERT_PAYLOAD_KEYS);
+
+const QUORUM_UPDATE_PAYLOAD_KEYS = [
+  "community_id",
+  "issued_at",
+  "new_stewards",
+  "new_threshold",
+  "quorum_seq",
+] as const;
+const QUORUM_UPDATE_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(QUORUM_UPDATE_PAYLOAD_KEYS);
+
+const HEX_SHA384_ANY_RE = /^[0-9a-fA-F]{96}$/;
+const MAX_MIGRATION_REASON_LEN = 500;
+const MAX_STEWARD_LABEL_LEN = 120;
+
+export interface MigrationCertPayload {
+  community_id: string;
+  issued_at: number;
+  monotonic_seq: number;
+  new_api_base_url: string;
+  new_domain: string;
+  new_server_sig_fp: string;
+  new_server_sig_pub: string;
+  old_domain: string;
+  reason: string;
+  threshold: number;
+}
+
+export interface QuorumSignature {
+  steward_fp: string;
+  signature: string;
+}
+
+export interface DomainMigrationCertificate extends MigrationCertPayload {
+  quorum_sigs: QuorumSignature[];
+}
+
+export interface VerifiedMigrationCert extends MigrationCertPayload {
+  valid: true;
+  valid_signers: string[];
+}
+
+export interface StewardPubEntry {
+  label: string;
+  steward_sig_fp: string;
+  steward_sig_pub: string;
+}
+
+export interface QuorumUpdatePayload {
+  community_id: string;
+  issued_at: number;
+  new_stewards: StewardPubEntry[];
+  new_threshold: number;
+  quorum_seq: number;
+}
+
+export interface QuorumUpdateEnvelope extends QuorumUpdatePayload {
+  quorum_sigs: QuorumSignature[];
+}
+
+export interface VerifiedQuorumUpdate extends QuorumUpdatePayload {
+  valid: true;
+  valid_signers: string[];
+}
+
+export interface ReplicationLogEntryInput {
+  seq: number;
+  prev_entry_hash: string;
+  entry_type: string;
+  entity_id: string;
+  payload_json: unknown;
+  entry_hash: string;
+  server_sig: string;
+  [key: string]: unknown;
+}
+
+export interface VerifiedReplicationChain {
+  valid: true;
+  count: number;
+  last_seq: number | null;
+  last_entry_hash: string;
+}
+
+export type ActiveStewardsInput =
+  | Record<string, Uint8Array | string>
+  | ReadonlyArray<Uint8Array | { steward_sig_fp?: string; steward_sig_pub: Uint8Array | string }>;
+
+function serializeCanonicalJsonUtf8Value(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new CampfireCryptoError("Non-finite numbers are not allowed in canonical JSON");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) =>
+      item === undefined ? "null" : serializeCanonicalJsonUtf8Value(item),
+    );
+    return `[${items.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort(compareUnicodeCodePoints);
+    const pairs = keys.map(
+      (k) => `${JSON.stringify(k)}:${serializeCanonicalJsonUtf8Value(obj[k])}`,
+    );
+    return `{${pairs.join(",")}}`;
+  }
+  throw new CampfireCryptoError(`Unsupported type in canonical JSON: ${typeof value}`);
+}
+
+/**
+ * Serialize `obj` to canonical compact UTF-8 JSON with sorted keys.
+ * Matches Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+ */
+export function canonicalJsonUtf8(obj: unknown): Buffer {
+  return Buffer.from(serializeCanonicalJsonUtf8Value(obj), "utf8");
+}
+
+function sha384HexBytes(data: Uint8Array): string {
+  return nodeCrypto.createHash("sha384").update(data).digest("hex");
+}
+
+function isStrictIntP15(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value);
+}
+
+function hasExactKeys(obj: Record<string, unknown>, expected: ReadonlySet<string>): boolean {
+  const keys = Object.keys(obj);
+  if (keys.length !== expected.size) return false;
+  for (const k of keys) {
+    if (!expected.has(k)) return false;
+  }
+  return true;
+}
+
+function normStewardFp(
+  entry: Uint8Array | string | { steward_sig_fp?: unknown; steward_sig_pub?: unknown },
+): string {
+  if (entry instanceof Uint8Array) {
+    if (entry.byteLength !== HYBRID_SIG_PUB_LEN) {
+      throw new CampfireCryptoError(
+        `Steward public key must be ${HYBRID_SIG_PUB_LEN} bytes, got ${entry.byteLength}`,
+      );
+    }
+    return sha384HexBytes(entry);
+  }
+  if (typeof entry === "string") {
+    if (HEX_SHA384_ANY_RE.test(entry)) {
+      return entry.toLowerCase();
+    }
+    let raw: Buffer;
+    try {
+      raw = b64Decode(entry);
+    } catch (err) {
+      throw new CampfireCryptoError(
+        `Steward entry must be 96-hex SHA-384 fingerprint or base64 pubkey: ${String(err)}`,
+      );
+    }
+    if (raw.byteLength !== HYBRID_SIG_PUB_LEN) {
+      throw new CampfireCryptoError(
+        `Steward public key must be ${HYBRID_SIG_PUB_LEN} bytes, got ${raw.byteLength}`,
+      );
+    }
+    return sha384HexBytes(raw);
+  }
+  if (entry && typeof entry === "object") {
+    let computedFp: string | null = null;
+    if (entry.steward_sig_pub !== undefined && entry.steward_sig_pub !== null) {
+      const pubBytes =
+        entry.steward_sig_pub instanceof Uint8Array
+          ? entry.steward_sig_pub
+          : b64Decode(String(entry.steward_sig_pub));
+      if (pubBytes.byteLength !== HYBRID_SIG_PUB_LEN) {
+        throw new CampfireCryptoError(
+          `Steward public key must be ${HYBRID_SIG_PUB_LEN} bytes, got ${pubBytes.byteLength}`,
+        );
+      }
+      computedFp = sha384HexBytes(pubBytes);
+    }
+    if (entry.steward_sig_fp !== undefined && entry.steward_sig_fp !== null) {
+      if (typeof entry.steward_sig_fp !== "string" || !HEX_SHA384_ANY_RE.test(entry.steward_sig_fp)) {
+        throw new CampfireCryptoError(`Invalid steward_sig_fp: ${String(entry.steward_sig_fp)}`);
+      }
+      const normFp = entry.steward_sig_fp.toLowerCase();
+      if (computedFp !== null && normFp !== computedFp) {
+        throw new CampfireCryptoError("steward_sig_fp does not match steward_sig_pub");
+      }
+      return normFp;
+    }
+    if (computedFp !== null) return computedFp;
+    throw new CampfireCryptoError("Steward entry missing steward_sig_fp / steward_sig_pub");
+  }
+  throw new CampfireCryptoError(`Unsupported steward entry type: ${typeof entry}`);
+}
+
+function decodeStewardPubkeyMap(stewards: ActiveStewardsInput): Map<string, Uint8Array> {
+  const out = new Map<string, Uint8Array>();
+  if (Array.isArray(stewards)) {
+    for (const item of stewards) {
+      let pub: Uint8Array;
+      let fp: string;
+      if (item instanceof Uint8Array) {
+        if (item.byteLength !== HYBRID_SIG_PUB_LEN) {
+          throw new CampfireCryptoError(
+            `Steward public key must be ${HYBRID_SIG_PUB_LEN} bytes, got ${item.byteLength}`,
+          );
+        }
+        pub = item;
+        fp = sha384HexBytes(pub);
+      } else if (item && typeof item === "object") {
+        if (item.steward_sig_pub === undefined || item.steward_sig_pub === null) {
+          throw new CampfireCryptoError("Steward object missing steward_sig_pub");
+        }
+        pub =
+          item.steward_sig_pub instanceof Uint8Array
+            ? item.steward_sig_pub
+            : b64Decode(String(item.steward_sig_pub));
+        if (pub.byteLength !== HYBRID_SIG_PUB_LEN) {
+          throw new CampfireCryptoError(
+            `Steward public key must be ${HYBRID_SIG_PUB_LEN} bytes, got ${pub.byteLength}`,
+          );
+        }
+        const actualFp = sha384HexBytes(pub);
+        if (item.steward_sig_fp !== undefined && item.steward_sig_fp !== null) {
+          if (typeof item.steward_sig_fp !== "string" || !HEX_SHA384_ANY_RE.test(item.steward_sig_fp)) {
+            throw new CampfireCryptoError(`Invalid steward_sig_fp: ${String(item.steward_sig_fp)}`);
+          }
+          if (item.steward_sig_fp.toLowerCase() !== actualFp) {
+            throw new CampfireCryptoError("steward_sig_fp does not match steward_sig_pub");
+          }
+        }
+        fp = actualFp;
+      } else {
+        throw new CampfireCryptoError("Active steward entry must be Uint8Array or object");
+      }
+      if (out.has(fp)) {
+        throw new CampfireCryptoError(`Duplicate steward fingerprint: ${fp}`);
+      }
+      out.set(fp, pub);
+    }
+    return out;
+  }
+  for (const [rawFp, rawPub] of Object.entries(stewards)) {
+    if (!HEX_SHA384_ANY_RE.test(rawFp)) {
+      throw new CampfireCryptoError(`Invalid steward fingerprint key: ${rawFp}`);
+    }
+    const fp = rawFp.toLowerCase();
+    if (out.has(fp)) {
+      throw new CampfireCryptoError(`Duplicate steward fingerprint: ${fp}`);
+    }
+    const pub = rawPub instanceof Uint8Array ? rawPub : b64Decode(String(rawPub));
+    if (pub.byteLength !== HYBRID_SIG_PUB_LEN) {
+      throw new CampfireCryptoError(
+        `Steward public key must be ${HYBRID_SIG_PUB_LEN} bytes, got ${pub.byteLength}`,
+      );
+    }
+    const actualFp = sha384HexBytes(pub);
+    if (actualFp !== fp) {
+      throw new CampfireCryptoError(
+        `Steward fingerprint mismatch for ${fp}: pub hashes to ${actualFp}`,
+      );
+    }
+    out.set(fp, pub);
+  }
+  return out;
+}
+
+function validateMigrationDomain(value: unknown, fieldName: string): string {
+  if (typeof value !== "string" || value !== value.toLowerCase() || !CARD_DOMAIN_RE.test(value)) {
+    throw new CampfireCryptoError(`Invalid lowercase domain for ${fieldName}: ${String(value)}`);
+  }
+  return value;
+}
+
+export interface MigrationUrlOptions {
+  allowLoopbackHttp?: boolean;
+  allowlistHttpHosts?: ReadonlyArray<string>;
+}
+
+function validateMigrationApiBaseUrl(value: unknown, options: MigrationUrlOptions = {}): string {
+  if (typeof value !== "string" || !value) {
+    throw new CampfireCryptoError("new_api_base_url must be a non-empty string");
+  }
+  if (value !== value.trim() || cardHasControlOrWs(value)) {
+    throw new CampfireCryptoError(
+      "new_api_base_url must not contain leading/trailing whitespace or control chars",
+    );
+  }
+  if (value.includes("?") || value.includes("#")) {
+    throw new CampfireCryptoError("new_api_base_url must not contain query or fragment");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch (err) {
+    throw new CampfireCryptoError(`Invalid new_api_base_url: ${String(err)}`);
+  }
+  if (parsed.username !== "" || parsed.password !== "" || value.includes("@")) {
+    throw new CampfireCryptoError("new_api_base_url must not contain userinfo");
+  }
+  const host = cardNormalizeHost(parsed.hostname);
+  if (!host) {
+    throw new CampfireCryptoError("new_api_base_url must include a hostname");
+  }
+  const allowHttp = new Set(
+    (options.allowlistHttpHosts ?? []).map((h) => h.trim().toLowerCase().replace(/\.+$/, "")).filter(Boolean),
+  );
+  if (parsed.protocol === "https:") {
+    // OK
+  } else if (parsed.protocol === "http:") {
+    if (!((options.allowLoopbackHttp && CARD_LOOPBACK_HOSTS.has(host)) || allowHttp.has(host))) {
+      throw new CampfireCryptoError(
+        `new_api_base_url must use https:// (got http:// for host ${host})`,
+      );
+    }
+  } else {
+    throw new CampfireCryptoError(
+      `new_api_base_url scheme must be https (got ${parsed.protocol})`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Compute the deterministic 96-hex SHA-384 `community_id` for a Steward quorum.
+ */
+export function computeCommunityId(
+  threshold: number,
+  stewardSigPubsOrFps: ReadonlyArray<
+    Uint8Array | string | { steward_sig_fp?: unknown; steward_sig_pub?: unknown }
+  >,
+): string {
+  if (!isStrictIntP15(threshold)) {
+    throw new CampfireCryptoError("threshold must be an integer");
+  }
+  const count = stewardSigPubsOrFps.length;
+  if (threshold < 1 || threshold > count || count > MAX_COMMUNITY_STEWARDS) {
+    throw new CampfireCryptoError(
+      `Must satisfy 1 <= threshold <= len(stewards) <= ${MAX_COMMUNITY_STEWARDS}, got threshold=${threshold}, count=${count}`,
+    );
+  }
+  const seen = new Set<string>();
+  const fps: string[] = [];
+  for (const entry of stewardSigPubsOrFps) {
+    const fp = normStewardFp(entry);
+    if (seen.has(fp)) {
+      throw new CampfireCryptoError(`Duplicate steward fingerprint: ${fp}`);
+    }
+    seen.add(fp);
+    fps.push(fp);
+  }
+  fps.sort();
+  return sha384HexBytes(
+    Buffer.concat([
+      COMMUNITY_ROOT_DOMAIN,
+      canonicalJsonUtf8({ steward_fingerprints: fps, threshold }),
+    ]),
+  );
+}
+
+export interface BuildMigrationCertPayloadInput extends MigrationUrlOptions {
+  community_id: string;
+  old_domain: string;
+  new_domain: string;
+  new_api_base_url: string;
+  new_server_sig_pub: Uint8Array | string;
+  new_server_sig_fp?: string;
+  monotonic_seq: number;
+  threshold: number;
+  issued_at: number;
+  reason?: string;
+}
+
+export function buildMigrationCertPayload(
+  input: BuildMigrationCertPayloadInput,
+): MigrationCertPayload {
+  if (typeof input.community_id !== "string" || !HEX_SHA384_LOWER_RE.test(input.community_id)) {
+    throw new CampfireCryptoError("community_id must be a lowercase 96-hex SHA-384 digest");
+  }
+  const oldDom = validateMigrationDomain(input.old_domain, "old_domain");
+  const newDom = validateMigrationDomain(input.new_domain, "new_domain");
+  const apiUrl = validateMigrationApiBaseUrl(input.new_api_base_url, {
+    allowLoopbackHttp: input.allowLoopbackHttp,
+    allowlistHttpHosts: input.allowlistHttpHosts,
+  });
+  const pubBytes =
+    input.new_server_sig_pub instanceof Uint8Array
+      ? input.new_server_sig_pub
+      : b64Decode(String(input.new_server_sig_pub));
+  if (pubBytes.byteLength !== HYBRID_SIG_PUB_LEN) {
+    throw new CampfireCryptoError(
+      `new_server_sig_pub must be ${HYBRID_SIG_PUB_LEN} bytes, got ${pubBytes.byteLength}`,
+    );
+  }
+  const computedFp = sha384HexBytes(pubBytes);
+  if (input.new_server_sig_fp !== undefined) {
+    if (
+      typeof input.new_server_sig_fp !== "string" ||
+      !HEX_SHA384_LOWER_RE.test(input.new_server_sig_fp)
+    ) {
+      throw new CampfireCryptoError("new_server_sig_fp must be lowercase 96-hex SHA-384");
+    }
+    if (input.new_server_sig_fp !== computedFp) {
+      throw new CampfireCryptoError("new_server_sig_fp does not match new_server_sig_pub");
+    }
+  }
+  if (!isStrictIntP15(input.monotonic_seq) || input.monotonic_seq < 1) {
+    throw new CampfireCryptoError("monotonic_seq must be an integer >= 1");
+  }
+  if (!isStrictIntP15(input.threshold) || input.threshold < 1 || input.threshold > MAX_COMMUNITY_STEWARDS) {
+    throw new CampfireCryptoError(
+      `threshold must be an integer in [1, ${MAX_COMMUNITY_STEWARDS}]`,
+    );
+  }
+  if (!isStrictIntP15(input.issued_at) || input.issued_at < 0) {
+    throw new CampfireCryptoError("issued_at must be an integer >= 0");
+  }
+  const reason = input.reason ?? "";
+  if (typeof reason !== "string" || reason.length > MAX_MIGRATION_REASON_LEN) {
+    throw new CampfireCryptoError(
+      `reason must be a string with length <= ${MAX_MIGRATION_REASON_LEN}`,
+    );
+  }
+  return {
+    community_id: input.community_id,
+    issued_at: input.issued_at,
+    monotonic_seq: input.monotonic_seq,
+    new_api_base_url: apiUrl,
+    new_domain: newDom,
+    new_server_sig_fp: computedFp,
+    new_server_sig_pub: b64Encode(pubBytes),
+    old_domain: oldDom,
+    reason,
+    threshold: input.threshold,
+  };
+}
+
+function extractMigrationPayload(obj: Record<string, unknown>): MigrationCertPayload {
+  const keys = Object.keys(obj);
+  const allExpected = new Set<string>([...MIGRATION_CERT_PAYLOAD_KEYS, "quorum_sigs"]);
+  for (const k of keys) {
+    if (!allExpected.has(k)) {
+      throw new CampfireCryptoError(`Unexpected migration cert payload key: ${k}`);
+    }
+  }
+  for (const k of MIGRATION_CERT_PAYLOAD_KEYS) {
+    if (!(k in obj)) {
+      throw new CampfireCryptoError(`Missing migration cert payload key: ${k}`);
+    }
+  }
+  return {
+    community_id: obj.community_id as string,
+    issued_at: obj.issued_at as number,
+    monotonic_seq: obj.monotonic_seq as number,
+    new_api_base_url: obj.new_api_base_url as string,
+    new_domain: obj.new_domain as string,
+    new_server_sig_fp: obj.new_server_sig_fp as string,
+    new_server_sig_pub: obj.new_server_sig_pub as string,
+    old_domain: obj.old_domain as string,
+    reason: obj.reason as string,
+    threshold: obj.threshold as number,
+  };
+}
+
+export function signMigrationCert(
+  payload: MigrationCertPayload | DomainMigrationCertificate,
+  stewardSigPriv: Uint8Array,
+): QuorumSignature {
+  const cleanPayload = extractMigrationPayload(payload as unknown as Record<string, unknown>);
+  const pub = sigPublicFromPrivate(stewardSigPriv);
+  const fp = sha384HexBytes(pub);
+  const sig = sigSign(
+    stewardSigPriv,
+    canonicalJsonUtf8(cleanPayload),
+    COMMUNITY_MIGRATION_SIG_DOMAIN,
+  );
+  return { steward_fp: fp, signature: b64Encode(sig) };
+}
+
+function verifyQuorumSigs(
+  domainPrefix: Uint8Array,
+  message: Uint8Array,
+  quorumSigs: unknown,
+  stewardPubMap: Map<string, Uint8Array>,
+  requiredThreshold: number,
+  label: string,
+): string[] {
+  if (!Array.isArray(quorumSigs) || quorumSigs.length === 0) {
+    throw new CampfireCryptoError(`${label} quorum_sigs must be a non-empty array`);
+  }
+  const seenFps = new Set<string>();
+  const validFps: string[] = [];
+  const expectedKeys = new Set(["steward_fp", "signature"]);
+  for (const item of quorumSigs) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new CampfireCryptoError(`${label} quorum_sigs entries must be objects`);
+    }
+    const rec = item as Record<string, unknown>;
+    if (!hasExactKeys(rec, expectedKeys)) {
+      throw new CampfireCryptoError(
+        `${label} quorum_sigs entry must have exact keys steward_fp and signature`,
+      );
+    }
+    const fp = rec.steward_fp;
+    const sigB64 = rec.signature;
+    if (typeof fp !== "string" || !HEX_SHA384_LOWER_RE.test(fp)) {
+      throw new CampfireCryptoError(`${label} invalid steward_fp: ${String(fp)}`);
+    }
+    if (seenFps.has(fp)) {
+      throw new CampfireCryptoError(`${label} duplicate steward_fp in quorum_sigs: ${fp}`);
+    }
+    seenFps.add(fp);
+    const pub = stewardPubMap.get(fp);
+    if (!pub) {
+      throw new CampfireCryptoError(`${label} unknown steward_fp in quorum_sigs: ${fp}`);
+    }
+    if (typeof sigB64 !== "string" || !sigB64.trim()) {
+      throw new CampfireCryptoError(`${label} missing signature for steward ${fp}`);
+    }
+    let sigBytes: Buffer;
+    try {
+      sigBytes = b64Decode(sigB64);
+    } catch {
+      throw new CampfireCryptoError(`${label} invalid base64 signature for steward ${fp}`);
+    }
+    if (sigBytes.byteLength !== HYBRID_SIG_LEN) {
+      throw new CampfireCryptoError(
+        `${label} signature for ${fp} must be ${HYBRID_SIG_LEN} bytes, got ${sigBytes.byteLength}`,
+      );
+    }
+    if (!sigVerify(pub, message, sigBytes, domainPrefix)) {
+      throw new CampfireCryptoError(
+        `${label} invalid Hybrid Ed25519+ML-DSA-65 signature from steward ${fp}`,
+      );
+    }
+    validFps.push(fp);
+  }
+  if (validFps.length < requiredThreshold) {
+    throw new CampfireCryptoError(
+      `${label} insufficient quorum signatures: got ${validFps.length}, need ${requiredThreshold}`,
+    );
+  }
+  return validFps.sort();
+}
+
+export interface VerifyMigrationCertOptions extends MigrationUrlOptions {
+  expectedThreshold?: number;
+  prevSeq?: number;
+  expectedCommunityId?: string;
+  expectedOldDomain?: string;
+}
+
+export function verifyMigrationCert(
+  cert: unknown,
+  activeStewards: ActiveStewardsInput,
+  options: VerifyMigrationCertOptions = {},
+): VerifiedMigrationCert {
+  if (!cert || typeof cert !== "object" || Array.isArray(cert)) {
+    throw new CampfireCryptoError("Migration certificate must be an object");
+  }
+  const rec = cert as Record<string, unknown>;
+  const fullKeySet = new Set<string>([...MIGRATION_CERT_PAYLOAD_KEYS, "quorum_sigs"]);
+  if (!hasExactKeys(rec, fullKeySet)) {
+    throw new CampfireCryptoError("Invalid migration cert keys");
+  }
+  const stewardMap = decodeStewardPubkeyMap(activeStewards);
+  const threshold = rec.threshold;
+  if (!isStrictIntP15(threshold)) {
+    throw new CampfireCryptoError("threshold must be an integer");
+  }
+  if (options.expectedThreshold !== undefined && threshold !== options.expectedThreshold) {
+    throw new CampfireCryptoError(
+      `Migration cert threshold mismatch: got ${threshold}, expected ${options.expectedThreshold}`,
+    );
+  }
+  const computedCid = computeCommunityId(threshold, [...stewardMap.keys()]);
+  if (rec.community_id !== computedCid) {
+    throw new CampfireCryptoError(
+      `Migration cert community_id mismatch: got ${String(rec.community_id)}, expected ${computedCid}`,
+    );
+  }
+  if (
+    options.expectedCommunityId !== undefined &&
+    rec.community_id !== options.expectedCommunityId.toLowerCase()
+  ) {
+    throw new CampfireCryptoError("Migration cert community_id does not match expected root");
+  }
+  const payload = buildMigrationCertPayload({
+    community_id: rec.community_id as string,
+    old_domain: rec.old_domain as string,
+    new_domain: rec.new_domain as string,
+    new_api_base_url: rec.new_api_base_url as string,
+    new_server_sig_pub: rec.new_server_sig_pub as string,
+    new_server_sig_fp: rec.new_server_sig_fp as string,
+    monotonic_seq: rec.monotonic_seq as number,
+    threshold,
+    issued_at: rec.issued_at as number,
+    reason: rec.reason as string,
+    allowLoopbackHttp: options.allowLoopbackHttp,
+    allowlistHttpHosts: options.allowlistHttpHosts,
+  });
+  if (
+    options.expectedOldDomain !== undefined &&
+    payload.old_domain !== options.expectedOldDomain.toLowerCase()
+  ) {
+    throw new CampfireCryptoError(
+      `Migration cert old_domain mismatch: got ${payload.old_domain}, expected ${options.expectedOldDomain.toLowerCase()}`,
+    );
+  }
+  if (options.prevSeq !== undefined) {
+    if (!isStrictIntP15(options.prevSeq) || options.prevSeq < 0) {
+      throw new CampfireCryptoError("prevSeq must be an integer >= 0");
+    }
+    if (payload.monotonic_seq <= options.prevSeq) {
+      throw new CampfireCryptoError(
+        `Migration cert monotonic_seq must be > ${options.prevSeq}, got ${payload.monotonic_seq}`,
+      );
+    }
+  }
+  const validSigners = verifyQuorumSigs(
+    COMMUNITY_MIGRATION_SIG_DOMAIN,
+    canonicalJsonUtf8(payload),
+    rec.quorum_sigs,
+    stewardMap,
+    threshold,
+    "Migration cert",
+  );
+  return {
+    ...payload,
+    valid: true,
+    valid_signers: validSigners,
+  };
+}
+
+export interface BuildQuorumUpdatePayloadInput {
+  community_id: string;
+  quorum_seq: number;
+  new_threshold: number;
+  new_stewards: ReadonlyArray<{
+    label?: string;
+    steward_sig_fp?: string;
+    steward_sig_pub: Uint8Array | string;
+  }>;
+  issued_at: number;
+}
+
+export function buildQuorumUpdatePayload(
+  input: BuildQuorumUpdatePayloadInput,
+): QuorumUpdatePayload {
+  if (typeof input.community_id !== "string" || !HEX_SHA384_LOWER_RE.test(input.community_id)) {
+    throw new CampfireCryptoError("community_id must be a lowercase 96-hex SHA-384 digest");
+  }
+  if (!isStrictIntP15(input.quorum_seq) || input.quorum_seq < 1) {
+    throw new CampfireCryptoError("quorum_seq must be an integer >= 1");
+  }
+  if (!isStrictIntP15(input.issued_at) || input.issued_at < 0) {
+    throw new CampfireCryptoError("issued_at must be an integer >= 0");
+  }
+  if (!isStrictIntP15(input.new_threshold)) {
+    throw new CampfireCryptoError("new_threshold must be an integer");
+  }
+  if (!Array.isArray(input.new_stewards)) {
+    throw new CampfireCryptoError("new_stewards must be an array");
+  }
+  if (
+    input.new_threshold < 1 ||
+    input.new_threshold > input.new_stewards.length ||
+    input.new_stewards.length > MAX_COMMUNITY_STEWARDS
+  ) {
+    throw new CampfireCryptoError(
+      `Must satisfy 1 <= new_threshold <= len(new_stewards) <= ${MAX_COMMUNITY_STEWARDS}`,
+    );
+  }
+  const normalized: StewardPubEntry[] = [];
+  const seenFps = new Set<string>();
+  for (const item of input.new_stewards) {
+    if (!item || typeof item !== "object") {
+      throw new CampfireCryptoError("Each entry in new_stewards must be an object");
+    }
+    const label = item.label ?? "";
+    if (typeof label !== "string" || label.length > MAX_STEWARD_LABEL_LEN) {
+      throw new CampfireCryptoError(
+        `steward label must be a string with length <= ${MAX_STEWARD_LABEL_LEN}`,
+      );
+    }
+    if (item.steward_sig_pub === undefined || item.steward_sig_pub === null) {
+      throw new CampfireCryptoError("new_stewards entry missing steward_sig_pub");
+    }
+    const pubBytes =
+      item.steward_sig_pub instanceof Uint8Array
+        ? item.steward_sig_pub
+        : b64Decode(String(item.steward_sig_pub));
+    if (pubBytes.byteLength !== HYBRID_SIG_PUB_LEN) {
+      throw new CampfireCryptoError(
+        `steward_sig_pub must be ${HYBRID_SIG_PUB_LEN} bytes, got ${pubBytes.byteLength}`,
+      );
+    }
+    const computedFp = sha384HexBytes(pubBytes);
+    if (item.steward_sig_fp !== undefined) {
+      if (
+        typeof item.steward_sig_fp !== "string" ||
+        !HEX_SHA384_ANY_RE.test(item.steward_sig_fp)
+      ) {
+        throw new CampfireCryptoError(`Invalid steward_sig_fp: ${String(item.steward_sig_fp)}`);
+      }
+      if (item.steward_sig_fp.toLowerCase() !== computedFp) {
+        throw new CampfireCryptoError("steward_sig_fp does not match steward_sig_pub");
+      }
+    }
+    if (seenFps.has(computedFp)) {
+      throw new CampfireCryptoError(`Duplicate steward_sig_fp in new_stewards: ${computedFp}`);
+    }
+    seenFps.add(computedFp);
+    normalized.push({
+      label,
+      steward_sig_fp: computedFp,
+      steward_sig_pub: b64Encode(pubBytes),
+    });
+  }
+  normalized.sort((a, b) => (a.steward_sig_fp < b.steward_sig_fp ? -1 : a.steward_sig_fp > b.steward_sig_fp ? 1 : 0));
+  return {
+    community_id: input.community_id,
+    issued_at: input.issued_at,
+    new_stewards: normalized,
+    new_threshold: input.new_threshold,
+    quorum_seq: input.quorum_seq,
+  };
+}
+
+function extractQuorumUpdatePayload(obj: Record<string, unknown>): QuorumUpdatePayload {
+  const keys = Object.keys(obj);
+  const allExpected = new Set<string>([...QUORUM_UPDATE_PAYLOAD_KEYS, "quorum_sigs"]);
+  for (const k of keys) {
+    if (!allExpected.has(k)) {
+      throw new CampfireCryptoError(`Unexpected quorum update payload key: ${k}`);
+    }
+  }
+  for (const k of QUORUM_UPDATE_PAYLOAD_KEYS) {
+    if (!(k in obj)) {
+      throw new CampfireCryptoError(`Missing quorum update payload key: ${k}`);
+    }
+  }
+  return {
+    community_id: obj.community_id as string,
+    issued_at: obj.issued_at as number,
+    new_stewards: obj.new_stewards as StewardPubEntry[],
+    new_threshold: obj.new_threshold as number,
+    quorum_seq: obj.quorum_seq as number,
+  };
+}
+
+export function signQuorumUpdate(
+  payload: QuorumUpdatePayload | QuorumUpdateEnvelope,
+  stewardSigPriv: Uint8Array,
+): QuorumSignature {
+  const cleanPayload = extractQuorumUpdatePayload(payload as unknown as Record<string, unknown>);
+  const pub = sigPublicFromPrivate(stewardSigPriv);
+  const fp = sha384HexBytes(pub);
+  const sig = sigSign(
+    stewardSigPriv,
+    canonicalJsonUtf8(cleanPayload),
+    COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN,
+  );
+  return { steward_fp: fp, signature: b64Encode(sig) };
+}
+
+export interface VerifyQuorumUpdateOptions {
+  prevQuorumSeq?: number;
+  expectedCommunityId?: string;
+}
+
+export function verifyQuorumUpdate(
+  update: unknown,
+  currentStewards: ActiveStewardsInput,
+  oldThreshold: number,
+  options: VerifyQuorumUpdateOptions = {},
+): VerifiedQuorumUpdate {
+  if (!update || typeof update !== "object" || Array.isArray(update)) {
+    throw new CampfireCryptoError("Quorum update must be an object");
+  }
+  const rec = update as Record<string, unknown>;
+  const fullKeySet = new Set<string>([...QUORUM_UPDATE_PAYLOAD_KEYS, "quorum_sigs"]);
+  if (!hasExactKeys(rec, fullKeySet)) {
+    throw new CampfireCryptoError("Invalid quorum update keys");
+  }
+  const stewardMap = decodeStewardPubkeyMap(currentStewards);
+  const computedCid = computeCommunityId(oldThreshold, [...stewardMap.keys()]);
+  if (rec.community_id !== computedCid) {
+    throw new CampfireCryptoError("Quorum update community_id mismatch");
+  }
+  if (
+    options.expectedCommunityId !== undefined &&
+    rec.community_id !== options.expectedCommunityId.toLowerCase()
+  ) {
+    throw new CampfireCryptoError("Quorum update community_id does not match expected root");
+  }
+  const rawNewStewards = rec.new_stewards;
+  if (!Array.isArray(rawNewStewards)) {
+    throw new CampfireCryptoError("new_stewards must be an array");
+  }
+  const stewardEntryKeys = new Set(["label", "steward_sig_fp", "steward_sig_pub"]);
+  const fpsOrder: string[] = [];
+  for (const item of rawNewStewards) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new CampfireCryptoError("Each new_stewards entry must be an object");
+    }
+    const itemRec = item as Record<string, unknown>;
+    if (!hasExactKeys(itemRec, stewardEntryKeys)) {
+      throw new CampfireCryptoError(
+        "Each new_stewards entry must have exact keys label, steward_sig_fp, steward_sig_pub",
+      );
+    }
+    if (
+      typeof itemRec.steward_sig_fp !== "string" ||
+      !HEX_SHA384_LOWER_RE.test(itemRec.steward_sig_fp)
+    ) {
+      throw new CampfireCryptoError("new_stewards steward_sig_fp must be lowercase 96-hex");
+    }
+    fpsOrder.push(itemRec.steward_sig_fp);
+  }
+  const sortedOrder = [...fpsOrder].sort();
+  if (fpsOrder.some((fp, idx) => fp !== sortedOrder[idx])) {
+    throw new CampfireCryptoError("new_stewards must be sorted ascending by steward_sig_fp");
+  }
+  const payload = buildQuorumUpdatePayload({
+    community_id: rec.community_id as string,
+    quorum_seq: rec.quorum_seq as number,
+    new_threshold: rec.new_threshold as number,
+    new_stewards: rawNewStewards as StewardPubEntry[],
+    issued_at: rec.issued_at as number,
+  });
+  if (options.prevQuorumSeq !== undefined) {
+    if (!isStrictIntP15(options.prevQuorumSeq) || options.prevQuorumSeq < 0) {
+      throw new CampfireCryptoError("prevQuorumSeq must be an integer >= 0");
+    }
+    if (payload.quorum_seq <= options.prevQuorumSeq) {
+      throw new CampfireCryptoError(
+        `quorum_seq must be > ${options.prevQuorumSeq}, got ${payload.quorum_seq}`,
+      );
+    }
+  }
+  const validSigners = verifyQuorumSigs(
+    COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN,
+    canonicalJsonUtf8(payload),
+    rec.quorum_sigs,
+    stewardMap,
+    oldThreshold,
+    "Quorum update",
+  );
+  return {
+    ...payload,
+    valid: true,
+    valid_signers: validSigners,
+  };
+}
+
+export function computeReplicationEntryHash(
+  prevEntryHash: string,
+  seq: number,
+  entryType: string,
+  entityId: string,
+  payloadJson: unknown,
+): string {
+  if (typeof prevEntryHash !== "string" || !HEX_SHA384_LOWER_RE.test(prevEntryHash)) {
+    throw new CampfireCryptoError("prev_entry_hash must be a lowercase 96-hex SHA-384 string");
+  }
+  if (!isStrictIntP15(seq) || seq < 1) {
+    throw new CampfireCryptoError("seq must be an integer >= 1");
+  }
+  if (typeof entryType !== "string" || !ALLOWED_REPLICATION_ENTRY_TYPES.has(entryType)) {
+    throw new CampfireCryptoError(`Unsupported replication entry_type: ${String(entryType)}`);
+  }
+  if (typeof entityId !== "string" || !entityId) {
+    throw new CampfireCryptoError("entity_id must be a non-empty string");
+  }
+  if (entityId.includes("|")) {
+    throw new CampfireCryptoError("entity_id must not contain '|'");
+  }
+  const prefix = Buffer.from(`${prevEntryHash}|${seq}|${entryType}|${entityId}|`, "utf8");
+  return sha384HexBytes(Buffer.concat([prefix, canonicalJsonUtf8(payloadJson)]));
+}
+
+export function signReplicationEntry(entryHash: string, serverSigPriv: Uint8Array): string {
+  if (typeof entryHash !== "string" || !HEX_SHA384_LOWER_RE.test(entryHash)) {
+    throw new CampfireCryptoError("entry_hash must be a lowercase 96-hex SHA-384 string");
+  }
+  return b64Encode(
+    sigSign(serverSigPriv, Buffer.from(entryHash, "ascii"), REPLICATION_LOG_SIG_DOMAIN),
+  );
+}
+
+export interface VerifyReplicationLogOptions {
+  expectedPrevHash?: string;
+  expectedStartSeq?: number;
+}
+
+export function verifyReplicationLogChain(
+  entries: ReadonlyArray<ReplicationLogEntryInput>,
+  serverSigPub: Uint8Array | string,
+  options: VerifyReplicationLogOptions = {},
+): VerifiedReplicationChain {
+  const expectedPrevHash = options.expectedPrevHash ?? REPLICATION_LOG_GENESIS_PREV_HASH;
+  if (typeof expectedPrevHash !== "string" || !HEX_SHA384_LOWER_RE.test(expectedPrevHash)) {
+    throw new CampfireCryptoError("expectedPrevHash must be lowercase 96-hex SHA-384");
+  }
+  const pubBytes =
+    serverSigPub instanceof Uint8Array ? serverSigPub : b64Decode(String(serverSigPub));
+  if (pubBytes.byteLength !== HYBRID_SIG_PUB_LEN) {
+    throw new CampfireCryptoError(
+      `server_sig_pub must be ${HYBRID_SIG_PUB_LEN} bytes, got ${pubBytes.byteLength}`,
+    );
+  }
+  if (entries.length === 0) {
+    return {
+      valid: true,
+      count: 0,
+      last_seq: null,
+      last_entry_hash: expectedPrevHash,
+    };
+  }
+  let prevHash = expectedPrevHash;
+  let expectedSeq: number | undefined = options.expectedStartSeq;
+  if (expectedSeq === undefined && expectedPrevHash === REPLICATION_LOG_GENESIS_PREV_HASH) {
+    expectedSeq = 1;
+  }
+  let lastSeq = 0;
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx];
+    if (!entry || typeof entry !== "object") {
+      throw new CampfireCryptoError(`Replication entry at index ${idx} must be an object`);
+    }
+    const seq = entry.seq;
+    if (!isStrictIntP15(seq) || seq < 1) {
+      throw new CampfireCryptoError(`Replication entry ${idx} has invalid seq: ${String(seq)}`);
+    }
+    if (expectedSeq !== undefined && seq !== expectedSeq) {
+      throw new CampfireCryptoError(
+        `Replication entry ${idx} seq discontinuity: got ${seq}, expected ${expectedSeq}`,
+      );
+    }
+    if (entry.prev_entry_hash !== prevHash) {
+      throw new CampfireCryptoError(
+        `Replication entry seq=${seq} prev_entry_hash mismatch: got ${String(entry.prev_entry_hash)}, expected ${prevHash}`,
+      );
+    }
+    if (!("payload_json" in entry)) {
+      throw new CampfireCryptoError(`Replication entry seq=${seq} missing payload_json`);
+    }
+    const recomputed = computeReplicationEntryHash(
+      entry.prev_entry_hash,
+      seq,
+      String(entry.entry_type),
+      String(entry.entity_id),
+      entry.payload_json,
+    );
+    if (typeof entry.entry_hash !== "string" || entry.entry_hash !== recomputed) {
+      throw new CampfireCryptoError(
+        `Replication entry seq=${seq} entry_hash mismatch: got ${String(entry.entry_hash)}, expected ${recomputed}`,
+      );
+    }
+    if (typeof entry.server_sig !== "string" || !entry.server_sig.trim()) {
+      throw new CampfireCryptoError(`Replication entry seq=${seq} missing server_sig`);
+    }
+    let sigBytes: Buffer;
+    try {
+      sigBytes = b64Decode(entry.server_sig);
+    } catch {
+      throw new CampfireCryptoError(
+        `Replication entry seq=${seq} has invalid base64 server_sig`,
+      );
+    }
+    if (sigBytes.byteLength !== HYBRID_SIG_LEN) {
+      throw new CampfireCryptoError(
+        `Replication entry seq=${seq} server_sig must be ${HYBRID_SIG_LEN} bytes`,
+      );
+    }
+    if (!sigVerify(pubBytes, Buffer.from(entry.entry_hash, "ascii"), sigBytes, REPLICATION_LOG_SIG_DOMAIN)) {
+      throw new CampfireCryptoError(
+        `Replication entry seq=${seq} failed Hybrid Ed25519+ML-DSA-65 signature check`,
+      );
+    }
+    prevHash = entry.entry_hash;
+    expectedSeq = seq + 1;
+    lastSeq = seq;
+  }
+  return {
+    valid: true,
+    count: entries.length,
+    last_seq: lastSeq,
+    last_entry_hash: prevHash,
+  };
 }
