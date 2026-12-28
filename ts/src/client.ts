@@ -2897,6 +2897,7 @@ export class CampfireClient {
     let lastResp: ImportBatchResponse | undefined;
     let totalImported = 0;
     let totalSkipped = 0;
+    const allImportedIds: string[] = [];
     for (const chunk of chunks) {
       const res = await this.request<ImportBatchResponse>(
         "POST",
@@ -2910,17 +2911,19 @@ export class CampfireClient {
         },
       );
       lastResp = res;
-      const rec = res as Record<string, unknown>;
-      totalImported += Number(rec.imported ?? rec.imported_count ?? 0) || 0;
-      totalSkipped += Number(rec.skipped ?? rec.skipped_count ?? 0) || 0;
+      totalImported += Number(res.imported_count ?? 0) || 0;
+      totalSkipped += Number(res.skipped_duplicate_count ?? 0) || 0;
+      if (Array.isArray(res.imported_ids)) {
+        allImportedIds.push(...res.imported_ids);
+      }
     }
     if (chunks.length > 1 && lastResp) {
-      const out = { ...(lastResp as Record<string, unknown>) };
-      if ("imported" in out) out.imported = totalImported;
-      if ("imported_count" in out) out.imported_count = totalImported;
-      if ("skipped" in out) out.skipped = totalSkipped;
-      if ("skipped_count" in out) out.skipped_count = totalSkipped;
-      return out as ImportBatchResponse;
+      return {
+        ...lastResp,
+        imported_count: totalImported,
+        skipped_duplicate_count: totalSkipped,
+        imported_ids: allImportedIds,
+      };
     }
     return lastResp!;
   }
