@@ -1623,6 +1623,11 @@ export class CampfirePortableClient {
   ): Promise<Record<string, any>> {
     const deniable = options.deniable ?? false;
     const pad = options.pad ?? true;
+    if (deniable) {
+      throw new PortableClientError(
+        "deniable_dm_v1 static-CEK edits are disallowed; edits must carry sender_sig",
+      );
+    }
     if ((!deniable && !this.sigKeypair) || !this.userId) {
       throw new PortableClientError("sigKeypair and userId required to edit E2EE messages");
     }
@@ -1736,7 +1741,8 @@ export class CampfirePortableClient {
       }
     }
     const msgType = String(payload.message_type ?? "default");
-    const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
+    const deniableAccepted =
+      allowDeniable1to1 && !hasSig && msgType === "default" && hasRatchet && Boolean(dmRatchet);
 
     let dk = hasSig || deniableAccepted ? this.deviceKeyCache.get(senderDeviceId.toLowerCase()) : undefined;
     if ((hasSig || deniableAccepted) && !dk) {
@@ -2900,7 +2906,7 @@ export class CampfirePortableClient {
     this.pinnedCommunityRoot.monotonic_seq = verified.monotonic_seq;
     this.setBaseUrlAfterVerifiedMigration(verified.new_api_base_url);
     await this.tofu.repinKey(
-      `server:${verified.new_api_base_url.toLowerCase()}`,
+      `server:${verified.new_api_base_url.replace(/\/+$/, "").toLowerCase()}`,
       verified.new_server_sig_fp,
     );
     return verified;

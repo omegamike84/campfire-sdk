@@ -3353,7 +3353,7 @@ def decrypt_attachment_blob(
         raise DecryptionError(f"file_key must be {AES256GCM_KEY_LEN} bytes")
     if len(nonce) != AES256GCM_NONCE_LEN:
         raise DecryptionError(f"nonce must be {AES256GCM_NONCE_LEN} bytes")
-    if pad_v not in (0, CF_PAD_VERSION):
+    if isinstance(pad_v, bool) or pad_v not in (0, CF_PAD_VERSION):
         raise DecryptionError(f"Unsupported attachment pad_v: {pad_v!r}")
     aad = build_attachment_aad(channel_id, attachment_id, is_preview=is_preview)
     decrypted = aead_decrypt(file_key, nonce, ciphertext, aad)

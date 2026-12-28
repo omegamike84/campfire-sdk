@@ -248,12 +248,9 @@ class CampfireBot:
         elif event_type == "treekem_commit":
             channel_id = payload.get("channel_id")
             if isinstance(channel_id, str):
-                raw_epoch = payload.get("epoch")
-                since_epoch = (
-                    int(raw_epoch) if isinstance(raw_epoch, int) and raw_epoch >= 1 else None
-                )
                 try:
-                    await self.client.sync_channel_treekem(channel_id, since_epoch=since_epoch)
+                    # Omit since_epoch so sync starts at local state.epoch + 1 (never skips).
+                    await self.client.sync_channel_treekem(channel_id)
                 except Exception as exc:
                     logger.warning(
                         "Failed to apply treekem_commit for %s: %s",

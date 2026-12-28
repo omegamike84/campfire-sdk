@@ -2286,6 +2286,10 @@ class CampfireClient:
         deniable: bool = False,
         pad: bool = True,
     ) -> dict[str, Any]:
+        if deniable:
+            raise CampfireClientError(
+                "deniable_dm_v1 static-CEK edits are disallowed; edits must carry sender_sig"
+            )
         if not deniable and self.sig_keypair is None:
             raise CampfireClientError("sig_keypair is required to sign message edits")
         if not self.user_id:
@@ -2628,7 +2632,13 @@ class CampfireClient:
             has_sig = True
             sender_sig = b""
         msg_type = str(row.get("message_type", "default"))
-        deniable_accepted = allow_deniable_1to1 and not has_sig and msg_type == "default"
+        deniable_accepted = (
+            allow_deniable_1to1
+            and not has_sig
+            and msg_type == "default"
+            and has_ratchet
+            and dm_ratchet is not None
+        )
         sig_valid = False
         sender_key = None
         if has_sig:

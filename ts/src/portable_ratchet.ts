@@ -397,6 +397,9 @@ export class PortableSpqrDoubleRatchet {
     if (this.wiped) throw new Error("PortableSpqrDoubleRatchet wiped");
     const { header } = frame;
     const aad = await buildPortableSpqrAad(this.dmId, header);
+    if (!Number.isInteger(header.msgIndex) || header.msgIndex < 0) {
+      throw new Error(`Invalid msgIndex: ${header.msgIndex}`);
+    }
     const cacheKey = `${hexEncode(header.dhPub)}:${header.pqEpoch}:${header.msgIndex}`;
     const cached = this.skippedKeys.get(cacheKey);
     if (cached) {
@@ -570,6 +573,11 @@ export class PortableSpqrDoubleRatchet {
       zeroBytes(recvCkTmp);
       zeroBytes(sendCkTmp);
       zeroBytes(localDhPrivTmp);
+      if (tempSkipped.size > 0) {
+        for (const [k, v] of tempSkipped.entries()) {
+          if (this.skippedKeys.get(k) !== v) zeroBytes(v);
+        }
+      }
       void KEY_LEN;
     }
   }

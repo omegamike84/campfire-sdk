@@ -167,13 +167,24 @@ export async function verifyCommunityRootPortable(
   return { community_id: cid, quorum_threshold: threshold, stewards, monotonic_seq: seq };
 }
 
-function validateMigrationBaseUrl(rawUrl: string, allowLoopbackHttp: boolean): string {
+function validateMigrationBaseUrl(
+  rawUrl: string,
+  newDomain: string,
+  allowLoopbackHttp: boolean,
+): string {
   const parsed = new URL(rawUrl.trim());
   const isHttps = parsed.protocol === "https:";
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const dom = newDomain.trim().toLowerCase().replace(/\.$/, "");
   const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
   if (!isHttps && !(allowLoopbackHttp && parsed.protocol === "http:" && isLoopback)) {
     throw new Error(`Migration target URL must use HTTPS (got ${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("Migration target URL must not contain userinfo, query, or fragment");
+  }
+  if (!host || !dom || (host !== dom && !host.endsWith(`.${dom}`))) {
+    throw new Error(`Migration target URL host (${host}) does not match new_domain (${dom})`);
   }
   return rawUrl.trim().replace(/\/+$/, "");
 }
@@ -206,10 +217,16 @@ export async function verifyDomainMigrationCertPortable(
       `Migration cert monotonic_seq (${seq}) must exceed current (${root.monotonic_seq})`,
     );
   }
+  const newDomain = String(cert.new_domain ?? "").trim().toLowerCase();
   const newUrl = validateMigrationBaseUrl(
     String(cert.new_api_base_url ?? ""),
+    newDomain,
     options.allowLoopbackHttp ?? false,
   );
+  const issuedAt = Number(cert.issued_at);
+  if (!Number.isFinite(issuedAt) || issuedAt <= 0 || issuedAt > Math.floor(Date.now() / 1000) + 300) {
+    throw new Error(`Migration cert issued_at is invalid or too far in the future: ${issuedAt}`);
+  }
   const newPubBytes = b64Decode(String(cert.new_server_sig_pub ?? ""));
   if (newPubBytes.byteLength !== HYBRID_SIG_PUB_LEN) {
     throw new Error("Invalid new_server_sig_pub length");
@@ -345,6 +362,9 @@ export async function verifyAndApplyTreekemCommitPortable(
   const removed = Array.isArray(commitPayload.removed_leaf_indices)
     ? commitPayload.removed_leaf_indices.map((n: any) => Number(n))
     : [];
+  if (removed.some((r: number) => !Number.isInteger(r) || r < 0 || r >= leafCount)) {
+    throw new Error("Invalid removed_leaf_indices entry in TreeKEM commit");
+  }
   if (removed.includes(state.ownLeafIdx)) {
     throw new Error(`Local leaf ${state.ownLeafIdx} was removed in epoch ${epoch}`);
   }
@@ -475,6 +495,9 @@ export async function verifyAndApplyTreekemCommitPortable(
     }
     const cekInfo = concatBytes(TREEKEM_CEK_INFO, utf8Encode(`${channelId}|${epoch}`));
     cek = await hkdfSha384Portable(curSecret, new Uint8Array(0), cekInfo, 32);
+  } catch (err) {
+    for (const v of newNodePrivs.values()) zeroBytes(v);
+    throw err;
   } finally {
     zeroBytes(curSecret);
   }

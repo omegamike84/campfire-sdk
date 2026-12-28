@@ -3011,6 +3011,11 @@ export class CampfireClient {
   ): Promise<Record<string, unknown>> {
     const deniable = typeof epochOrOptions === "object" ? (epochOrOptions?.deniable ?? false) : false;
     const pad = typeof epochOrOptions === "object" ? (epochOrOptions?.pad ?? true) : true;
+    if (deniable) {
+      throw new CampfireClientError(
+        "deniable_dm_v1 static-CEK edits are disallowed; edits must carry sender_sig",
+      );
+    }
     if (!deniable && !this.sigKeypair) {
       throw new CampfireClientError("sigKeypair is required to sign message edits");
     }
@@ -3146,7 +3151,8 @@ export class CampfireClient {
       }
     }
     const msgType = String(row.message_type ?? "default");
-    const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
+    const deniableAccepted =
+      allowDeniable1to1 && !hasSig && msgType === "default" && hasRatchet && Boolean(dmRatchet);
     let senderKey = hasSig || deniableAccepted ? this.getCachedDeviceKey(senderDeviceId) : undefined;
     if ((hasSig || deniableAccepted) && !senderKey) {
       await this.fetchChannelKeysRateLimited(channelId, true);
