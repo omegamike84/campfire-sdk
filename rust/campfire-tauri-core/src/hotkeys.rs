@@ -1185,7 +1185,7 @@ mod macos_backend {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
-        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrusted() -> u8;
         fn CGEventTapCreate(
             tap: u32,
             place: u32,
@@ -1194,7 +1194,7 @@ mod macos_backend {
             callback: CGEventTapCallBack,
             user_info: *mut c_void,
         ) -> CFMachPortRef;
-        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: u8);
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
         fn CGEventGetFlags(event: CGEventRef) -> u64;
     }
@@ -1207,6 +1207,7 @@ mod macos_backend {
             port: CFMachPortRef,
             order: isize,
         ) -> CFRunLoopSourceRef;
+        fn CFMachPortInvalidate(port: CFMachPortRef);
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
         fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
@@ -1225,6 +1226,36 @@ mod macos_backend {
         tap: CFMachPortRef,
     }
 
+    struct TapCleanupGuard {
+        run_loop: CFRunLoopRef,
+        source: CFRunLoopSourceRef,
+        tap: CFMachPortRef,
+        ctx_ptr: *mut TapContext,
+    }
+
+    impl Drop for TapCleanupGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.tap.is_null() {
+                    CGEventTapEnable(self.tap, 0);
+                }
+                if !self.run_loop.is_null() && !self.source.is_null() {
+                    CFRunLoopRemoveSource(self.run_loop, self.source, kCFRunLoopDefaultMode);
+                }
+                if !self.source.is_null() {
+                    CFRelease(self.source as *const c_void);
+                }
+                if !self.tap.is_null() {
+                    CFMachPortInvalidate(self.tap);
+                    CFRelease(self.tap as *const c_void);
+                }
+                if !self.ctx_ptr.is_null() {
+                    drop(Box::from_raw(self.ctx_ptr));
+                }
+            }
+        }
+    }
+
     unsafe extern "C" fn event_tap_callback(
         _proxy: CGEventTapProxy,
         event_type: u32,
@@ -1240,7 +1271,7 @@ mod macos_backend {
                 || event_type == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
             {
                 if !ctx.tap.is_null() {
-                    CGEventTapEnable(ctx.tap, true);
+                    CGEventTapEnable(ctx.tap, 1);
                 }
                 return;
             }
@@ -1249,10 +1280,13 @@ mod macos_backend {
             }
             let flags = CGEventGetFlags(event);
             let (keycode, mouse_button) = match event_type {
-                CG_EVENT_KEY_DOWN | CG_EVENT_KEY_UP | CG_EVENT_FLAGS_CHANGED => (
-                    CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16,
-                    0,
-                ),
+                CG_EVENT_KEY_DOWN | CG_EVENT_KEY_UP | CG_EVENT_FLAGS_CHANGED => {
+                    let raw = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE);
+                    let Ok(kc) = u16::try_from(raw) else {
+                        return;
+                    };
+                    (kc, 0)
+                }
                 CG_EVENT_OTHER_MOUSE_DOWN | CG_EVENT_OTHER_MOUSE_UP => (
                     0,
                     CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER),
@@ -1277,7 +1311,7 @@ mod macos_backend {
         mute: Option<Accelerator>,
         stop_flag: Arc<AtomicBool>,
     ) -> Result<std::thread::JoinHandle<()>, String> {
-        if !unsafe { AXIsProcessTrusted() } {
+        if unsafe { AXIsProcessTrusted() } == 0 {
             return Err(
                 "macOS Accessibility permission is required for global hotkeys. \
                  Grant access in System Settings -> Privacy & Security -> Accessibility, \
@@ -1297,6 +1331,12 @@ mod macos_backend {
                     tap: std::ptr::null_mut(),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
+                let mut guard = TapCleanupGuard {
+                    run_loop: std::ptr::null_mut(),
+                    source: std::ptr::null_mut(),
+                    tap: std::ptr::null_mut(),
+                    ctx_ptr,
+                };
 
                 let mask = (1u64 << CG_EVENT_KEY_DOWN)
                     | (1u64 << CG_EVENT_KEY_UP)
@@ -1313,38 +1353,39 @@ mod macos_backend {
                     ctx_ptr as *mut c_void,
                 );
                 if tap.is_null() {
-                    drop(Box::from_raw(ctx_ptr));
                     let _ = ready_tx.send(Err(
                         "Failed to create macOS CGEventTap; ensure Accessibility permission is enabled in System Settings -> Privacy & Security -> Accessibility".into(),
                     ));
                     return;
                 }
+                guard.tap = tap;
                 (*ctx_ptr).tap = tap;
 
                 let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
                 if source.is_null() {
-                    CFRelease(tap as *const c_void);
-                    drop(Box::from_raw(ctx_ptr));
                     let _ = ready_tx.send(Err(
                         "Failed to create CFRunLoopSource for macOS CGEventTap".into(),
                     ));
                     return;
                 }
+                guard.source = source;
 
                 let run_loop = CFRunLoopGetCurrent();
+                if run_loop.is_null() {
+                    let _ = ready_tx.send(Err(
+                        "Failed to acquire current CFRunLoop for macOS CGEventTap".into(),
+                    ));
+                    return;
+                }
+                guard.run_loop = run_loop;
+
                 CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
-                CGEventTapEnable(tap, true);
+                CGEventTapEnable(tap, 1);
                 let _ = ready_tx.send(Ok(()));
 
                 while !stop_flag.load(Ordering::SeqCst) {
                     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
                 }
-
-                CGEventTapEnable(tap, false);
-                CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode);
-                CFRelease(source as *const c_void);
-                CFRelease(tap as *const c_void);
-                drop(Box::from_raw(ctx_ptr));
             })
             .map_err(|e| format!("Failed spawning macOS hotkey thread: {e}"))?;
 

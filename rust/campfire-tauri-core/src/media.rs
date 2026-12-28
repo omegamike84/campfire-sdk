@@ -246,6 +246,17 @@ pub(crate) fn validate_livekit_url(raw: &str) -> Result<Url, String> {
             ));
         }
     }
+    if scheme == "ws" {
+        let is_loopback = match parsed.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if !is_loopback {
+            return Err("LiveKit URL must use wss:// for non-loopback hosts".into());
+        }
+    }
     let _ = crate::net::validate_safe_origin_pub(trimmed)?;
     Ok(parsed)
 }
@@ -376,11 +387,13 @@ pub(crate) fn validate_livekit_ffi_path(raw: &str) -> Result<PathBuf, String> {
         .and_then(|s| s.to_str())
         .ok_or_else(|| "liblivekit_ffi path missing valid filename".to_string())?;
     let lower = fname.to_ascii_lowercase();
-    let valid_prefix = lower.starts_with("liblivekit_ffi") || lower.starts_with("livekit_ffi");
-    let valid_ext = lower.ends_with(".so") || lower.ends_with(".dll") || lower.ends_with(".dylib");
-    if !valid_prefix || !valid_ext {
+    let valid_exact = matches!(
+        lower.as_str(),
+        "liblivekit_ffi.so" | "livekit_ffi.dll" | "liblivekit_ffi.dylib"
+    );
+    if !valid_exact {
         return Err(format!(
-            "liblivekit_ffi filename '{fname}' must start with 'liblivekit_ffi' or 'livekit_ffi' and end with .so/.dll/.dylib"
+            "liblivekit_ffi filename '{fname}' must be exactly liblivekit_ffi.so, livekit_ffi.dll, or liblivekit_ffi.dylib"
         ));
     }
     Ok(path.to_path_buf())
@@ -400,6 +413,21 @@ fn verify_regular_non_symlink_file(path: &Path) -> Result<(), String> {
             "liblivekit_ffi path is not a regular file: '{}'",
             path.display()
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        let euid = unsafe { geteuid() };
+        let owner = meta.uid();
+        if owner != 0 && owner != euid {
+            return Err(format!(
+                "Refusing liblivekit_ffi owned by unexpected uid {owner}: '{}'",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -793,6 +821,7 @@ pub(crate) fn parse_pw_dump_audio_apps(raw: &str, excluded_pids: &HashSet<u32>) 
         let node_name = json_non_empty_str(props.get("node.name"));
         if is_excluded_self_binary(binary)
             || is_excluded_self_binary(app_name)
+            || is_excluded_self_binary(media_name)
             || is_excluded_self_binary(node_name)
         {
             continue;
@@ -915,7 +944,16 @@ fn start_linux_app_audio_capture(
 
     let (resolved_target, is_monitor) = match target_id.as_deref().map(str::trim) {
         None | Some("") => (resolve_default_monitor_source()?, true),
-        Some(t) if is_valid_audio_target_id(t) => (t.to_string(), false),
+        Some(t) if is_valid_audio_target_id(t) => {
+            // Re-verify against the self-excluded audio app list to prevent PID/echo bypass.
+            let allowed = list_linux_audio_apps();
+            if !allowed.iter().any(|a| a.id == t) {
+                return Err(format!(
+                    "Audio capture target '{t}' is unavailable or belongs to Campfire (excluded to prevent voice echo)"
+                ));
+            }
+            (t.to_string(), false)
+        }
         Some(t) if is_valid_monitor_source(t) => (t.to_string(), true),
         Some(_) => {
             return Err(
@@ -1397,10 +1435,10 @@ pub fn media_native_set_mic(
         .session
         .lock()
         .map_err(|_| "Native media session lock poisoned".to_string())?;
-    session.mic_enabled = enabled;
     if !session.active {
         return Err("No active native media session".into());
     }
+    session.mic_enabled = enabled;
     Ok(())
 }
 
@@ -1416,10 +1454,10 @@ pub fn media_native_set_cam(
         .session
         .lock()
         .map_err(|_| "Native media session lock poisoned".to_string())?;
-    session.cam_enabled = enabled;
     if !session.active {
         return Err("No active native media session".into());
     }
+    session.cam_enabled = enabled;
     Ok(())
 }
 
@@ -1461,6 +1499,7 @@ mod tests {
         assert!(validate_livekit_url("wss://lk.example.com/rtc?auth=secret").is_err());
         assert!(validate_livekit_url("wss://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_livekit_url("ws://[fe80::1]:7880").is_err());
+        assert!(validate_livekit_url("ws://lk.example.com/rtc").is_err());
     }
 
     #[test]
@@ -1679,6 +1718,7 @@ mod tests {
         assert!(validate_livekit_ffi_path("./liblivekit_ffi.so").is_err());
         assert!(validate_livekit_ffi_path("/opt/../tmp/liblivekit_ffi.so").is_err());
         assert!(validate_livekit_ffi_path("/opt/campfire/libevil.so").is_err());
+        assert!(validate_livekit_ffi_path("/tmp/liblivekit_ffi_evil.so").is_err());
         assert!(validate_livekit_ffi_path("/opt/campfire/liblivekit_ffi.txt").is_err());
         assert!(validate_livekit_ffi_path("/opt/campfire/liblivekit_ffi.so\0.txt").is_err());
     }
