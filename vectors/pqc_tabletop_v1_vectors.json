@@ -1,0 +1,77 @@
+{
+  "protocol": "campfire-tabletop-v1",
+  "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
+  "constants": {
+    "cartridge_pack_sig_domain_utf8": "campfire-cartridge-pack-sig-v1|",
+    "table_state_aad_prefix_utf8": "campfire-table-state-v1|",
+    "table_state_sig_domain_utf8": "campfire-table-sig-v1|",
+    "table_slice_aad_prefix_utf8": "campfire-table-slice-v1|",
+    "table_slice_sig_domain_utf8": "campfire-table-slice-sig-v1|",
+    "rng_commit_prefix_utf8": "campfire-table-rng-commit-v1|",
+    "rng_seed_prefix_utf8": "campfire-table-rng-seed-v1|"
+  },
+  "cartridge_pack_sig_payload": {
+    "cartridge_id": "tavern_liars_dice",
+    "version": "1.0.0",
+    "wasm_sha384": "DCBE1DD612FBAAE7FC9A0B54B4DBF251D7878158D61D6FDF1E21ABCB9052FED31000B76002CB09E839BE4F088AC002E3",
+    "manifest_sha384": "e6bec70ae9b331e88ea818aabf5538e318fac05a6ba5ccf4d0476b49388943abc29593bca8ff053ead2865daabd045ce",
+    "expected_utf8": "campfire-cartridge-pack-sig-v1|tavern_liars_dice|1.0.0|dcbe1dd612fbaae7fc9a0b54b4dbf251d7878158d61d6fdf1e21abcb9052fed31000b76002cb09e839be4f088ac002e3|e6bec70ae9b331e88ea818aabf5538e318fac05a6ba5ccf4d0476b49388943abc29593bca8ff053ead2865daabd045ce",
+    "expected_hex": "63616d70666972652d6361727472696467652d7061636b2d7369672d76317c74617665726e5f6c696172735f646963657c312e302e307c6463626531646436313266626161653766633961306235346234646266323531643738373831353864363164366664663165323161626362393035326665643331303030623736303032636230396538333962653466303838616330303265337c653662656337306165396233333165383865613831386161626635353338653331386661633035613662613563636634643034373662343933383839343361626332393539336263613866663035336561643238363564616162643034356365"
+  },
+  "table_state_aad": {
+    "channel_id": "11111111-2222-4333-8444-555555555555",
+    "table_id": "Table_Hearth_01",
+    "cartridge_id": "tavern_liars_dice",
+    "table_epoch": 3,
+    "seq": 42,
+    "sender_device_id": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+    "expected_utf8": "campfire-table-state-v1|11111111-2222-4333-8444-555555555555|Table_Hearth_01|tavern_liars_dice|3|42|aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "expected_hex": "63616d70666972652d7461626c652d73746174652d76317c31313131313131312d323232322d343333332d383434342d3535353535353535353535357c5461626c655f4865617274685f30317c74617665726e5f6c696172735f646963657c337c34327c61616161616161612d626262622d346363632d386464642d656565656565656565656565"
+  },
+  "table_slice_aad": {
+    "channel_id": "11111111-2222-4333-8444-555555555555",
+    "table_id": "Table_Hearth_01",
+    "table_epoch": 3,
+    "seat_index": 2,
+    "sender_device_id": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+    "recipient_device_id": "99999999-8888-4777-8666-555555555555",
+    "expected_utf8": "campfire-table-slice-v1|11111111-2222-4333-8444-555555555555|Table_Hearth_01|3|2|aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee|99999999-8888-4777-8666-555555555555",
+    "expected_hex": "63616d70666972652d7461626c652d736c6963652d76317c31313131313131312d323232322d343333332d383434342d3535353535353535353535357c5461626c655f4865617274685f30317c337c327c61616161616161612d626262622d346363632d386464642d6565656565656565656565657c39393939393939392d383838382d343737372d383636362d353535353535353535353535"
+  },
+  "rng_commit": {
+    "channel_id": "11111111-2222-4333-8444-555555555555",
+    "table_id": "Table_Hearth_01",
+    "round_id": 7,
+    "seat_index": 2,
+    "salt_32b_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    "seed_32b_hex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+    "expected_hex": "cebecd2f77ff7272233f08e21910ece629b06ff3545b75a3fbd6e6eeba4c94d668ff2b243195039a52602de98a1436e0",
+    "formula": "HMAC-SHA384(key=salt_32b, msg=RNG_COMMIT_PREFIX + lower(channel_id)|table_id|round_id|seat_index| + seed_32b)"
+  },
+  "rng_round_seed": {
+    "channel_id": "11111111-2222-4333-8444-555555555555",
+    "table_id": "Table_Hearth_01",
+    "round_id": 7,
+    "seat_seeds_unordered": [
+      {
+        "seat_index": 5,
+        "seed_32b_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+      },
+      {
+        "seat_index": 0,
+        "seed_32b_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+      },
+      {
+        "seat_index": 2,
+        "seed_32b_hex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+      }
+    ],
+    "expected_hex": "d91ec145b3ef3319e53ffa4f8a1127069f787aac78b4d0e9bb08be9ebb7383096fac1575c322df01111ad94eedc9c57c",
+    "expected_u32": {
+      "0": 126999995,
+      "1": 854343685,
+      "5": 712801572
+    },
+    "formula": "HMAC-SHA384(key=RNG_SEED_PREFIX + lower(channel_id)|table_id|round_id, msg=concat(u8(seat_index) + seed_32b for seat_index asc)); u32 = be32(SHA-384(round_seed || u32_be(index))[:4])"
+  }
+}

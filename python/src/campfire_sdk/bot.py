@@ -31,6 +31,7 @@ CommandHandler = Callable[["BotContext", BotCommandInvocation], Awaitable[None]]
 MessageHandler = Callable[["BotContext", DecryptedMessage], Awaitable[None]]
 InteractionHandler = Callable[["BotContext", BotInteraction], Awaitable[None]]
 ToyEventHandler = Callable[["BotContext", DecryptedMessage, ToyEvent], Awaitable[None]]
+MigrationHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -148,6 +149,7 @@ class CampfireBot:
         self._message_handlers: list[MessageHandler] = []
         self._interaction_handlers: list[tuple[str, InteractionHandler]] = []
         self._toy_event_handlers: list[tuple[str | None, ToyEventHandler]] = []
+        self._migration_handlers: list[MigrationHandler] = []
         self._stop_event = asyncio.Event()
 
     @property
@@ -199,6 +201,11 @@ class CampfireBot:
 
         return decorator
 
+    def on_migration(self, fn: MigrationHandler) -> MigrationHandler:
+        """Register a handler notified after a verified M-of-N domain migration."""
+        self._migration_handlers.append(fn)
+        return fn
+
     def stop(self) -> None:
         self._stop_event.set()
 
@@ -238,6 +245,26 @@ class CampfireBot:
                 latest = self.client.get_latest_channel_cek(channel_id)
                 since_epoch = (latest[0] + 1) if latest is not None else 1
                 await self.client.fetch_and_unwrap_envelopes(channel_id, since_epoch=since_epoch)
+        elif event_type == "treekem_commit":
+            channel_id = payload.get("channel_id")
+            if isinstance(channel_id, str):
+                try:
+                    # Omit since_epoch so sync starts at local state.epoch + 1 (never skips).
+                    await self.client.sync_channel_treekem(channel_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to apply treekem_commit for %s: %s",
+                        channel_id,
+                        type(exc).__name__,
+                    )
+        elif event_type == "community_migration_announced":
+            try:
+                verified = self.client.verify_and_apply_domain_migration(payload)
+            except crypto.CampfireCryptoError as exc:
+                logger.warning("Rejected unverified community_migration_announced: %s", exc)
+                return
+            for handler in self._migration_handlers:
+                await handler(verified)
 
     async def _handle_message_created(self, payload: dict[str, Any]) -> None:
         author_id = str(payload.get("author_id", ""))

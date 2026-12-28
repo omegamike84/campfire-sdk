@@ -1093,7 +1093,100 @@ TypeScript (`@campfire/sdk`) provides exact 1:1 camelCase equivalents (`ringDmCa
 
 ---
 
-## 18. Troubleshooting
+## 18. Building a Human Multi-Account Client (`@campfire/sdk/browser`)
+
+In addition to bots, `campfire-sdk` supports full human desktop, pager, and WebView clients via Python `CampfireClient`, Node 24+ `CampfireClient`, and the zero-`node:*`, zero-`Buffer` `@campfire/sdk/browser` entrypoint (`CampfirePortableClient`).
+
+### Pluggable Runtime Adapters (Tauri / Browser / Electron)
+
+Import from `@campfire/sdk/browser` and inject platform adapters:
+
+- `cryptoProvider: CampfireCryptoProvider` — backs Hybrid ML-KEM-768+X25519, ML-DSA-65+Ed25519, AES-256-GCM, Argon2id, and CFP2 P2P chunk framing (for example, pure-Rust `fips203`/`fips204` commands via Tauri IPC).
+- `fetchImpl` — custom HTTP transport (essential for desktop WebViews because `campfire-server` emits zero CORS headers and LAN deployments may pin a custom CA PEM).
+- `wsFactory` — custom WebSocket transport supporting first-frame auth (`{type: "auth", token}`) without query-string tokens.
+- `pinStorage: PinStorage` — async `load()` / `save(pins)` persistence for `PortableTofuPinStore` (for example, encrypted SQLite).
+
+```ts
+import {
+  CampfirePortableClient,
+  PortableTofuPinStore,
+  generateMnemonic24,
+  pickSpotCheckIndices,
+} from "@campfire/sdk/browser";
+
+const tofuStore = new PortableTofuPinStore(myCryptoProvider, myPinStorage);
+const client = new CampfirePortableClient("https://family.example.org", {
+  cryptoProvider: myCryptoProvider,
+  fetchImpl: myTauriFetch,
+  wsFactory: myTauriWsFactory,
+  tofuStore,
+});
+```
+
+### Server Discovery & Explicit First-Contact TOFU
+
+Call `client.getInfo(false)` during onboarding so you can inspect `server_sig_fingerprint_sha384` and prompt the user before pinning via `await tofuStore.verifyServerInfo(info, serverUrl)`. Hard-block if an existing pin differs from the server's reported fingerprint.
+
+### Human Auth: Sign In (MFA + New Device), Invite-Code Register & Claim
+
+- **Sign In:** `client.login({ username, password, registerDeviceIfNew: true, totpCode, backupCode, deviceLabel })` automatically performs `loginChallenge`, Argon2id key derivation, and new-device PQ bundle submission. Catch `MfaRequiredError` / `PortableMfaRequiredError` to prompt for a 6-digit TOTP code or single-use backup code.
+- **Register (Open or Invite-Only):** Generate a 24-word BIP-39 recovery key (`generateMnemonic24()` / `bip39.generate_mnemonic_24()`), display it with Copy/Printable Backup export, enforce a 3-word spot check (`pickSpotCheckIndices(3)`), and call `client.register({ username, displayName, password, recoveryKey, inviteCode, serverPassword })`.
+- **Admin-Provisioned Claim:** Reuse the same BIP-39 backup + spot check flow with `client.claimAccount({ claimToken, password, recoveryKey })`.
+- **Multi-Account Isolation:** Key saved accounts by `(normalized_server_url, username)` — never send credentials across servers, and run one isolated client + WebSocket per enabled account (Campfire permits up to 8 concurrent WebSockets per user).
+
+### Friends, DMs, Read States & Outbound WS Control Frames
+
+- **Friends:** `listFriends`, `sendFriendRequest`, `acceptFriendRequest`, `removeFriend`, `blockUser`, `unblockUser`. Note that federated remote peers return `presence: null` — display them as *unknown* (hollow dot), never misleadingly as offline.
+- **DMs & Channels:** `listDms`, `createDm`, `createGroupDm`, `addGroupDmMember`, `removeGroupDmMember`, `updateGroupDmName` (encrypt the group name client-side before sending), `listChannels`.
+- **Read States:** `listReadStates` returns non-DM channels (DM `unread_count` and `muted` come from `listDms`), while `markChannelRead(channelId)` and `setChannelMute(channelId, muted)` work for both regular channels and DM channels.
+- **WS Control Frames:** `setPresence("online" | "idle" | "dnd")`, `reauthWs()` after proactive `refreshSession()`, and `sendWsPing()`.
+
+### User Directory, ETag Avatars & Encrypted Custom Emojis
+
+- **Users & Avatars:** `listUsers({ paginated, limit, afterId })`, `getUserAvatar(userId, { ifNoneMatch })` (returns `{ notModified: true }` on HTTP `304`), `uploadAvatar(bytes)` (PNG/WebP, 16–256 px, `<= 256 KiB`), and `deleteAvatar()`.
+- **Encrypted Custom Emojis (PROTOCOL.md §3.7):** `listCustomEmojis()` and `downloadCustomEmojiBlob(emojiId)` paired with `decryptCustomEmoji()` (Python: `crypto.decrypt_custom_emoji`). Verification of the Hybrid PQ `sender_sig` over `fek_aad || "|" || fek_nonce || wrapped_fek || "|" || sha384(blob_bytes)` **always** happens before unwrapping the FEK and decrypting the image blob (`blob_bytes[0:12]` nonce + `blob_bytes[12:]` ciphertext). Clients should also sniff PNG/WebP magic bytes before rendering.
+
+Python (`CampfireClient`) provides 1:1 snake_case equivalents for every method listed above.
+
+### Fault-Tolerant Message History, Reconnect Catch-Up & Cursor Pagination
+
+Use `listMessagesPage` / `list_messages_page` instead of assuming every historical row on a channel can be decrypted by a newly added device. By default (`skipUndecryptable: true`, `autoFetchEnvelopes: true`), one undecryptable older message (for example, from an earlier key epoch created before this device joined) never aborts the entire page:
+
+- **TypeScript (`@campfire/sdk` and `@campfire/sdk/browser`):**
+  ```ts
+  const page = await client.listMessagesPage(channelId, {
+    limit: 50, // clamped to 1..100
+    beforeId: prevPage?.next_before_id ?? undefined,
+    beforeCreatedAt: prevPage?.next_before_created_at ?? undefined,
+    skipUndecryptable: true,   // default; TOFU mismatches STILL throw hard
+    autoFetchEnvelopes: true,  // fetches /envelopes/me at most once per page
+  });
+  // page.messages (DESC newest-first), page.has_more, page.next_before_id,
+  // page.next_before_created_at, page.skipped (UndecryptableMessageEntry[]),
+  // page.missing_epochs (sorted unique epoch numbers)
+  ```
+- **Python (`campfire_sdk`):**
+  ```python
+  page = await client.list_messages_page(
+      channel_id,
+      limit=50,
+      before_id=prev_page.next_before_id if prev_page else None,
+      before_created_at=prev_page.next_before_created_at if prev_page else None,
+      skip_undecryptable=True,
+      auto_fetch_envelopes=True,
+  )
+  ```
+
+`listMessages` / `list_messages` delegate to `listMessagesPage` / `list_messages_page` and return `page.messages` for backward compatibility.
+
+**Security & zero-knowledge behavior:**
+- `TofuKeyMismatchError` / `PortableTofuMismatchError` is **never** swallowed, even when `skipUndecryptable` is `true`.
+- Messages sent while a client was disconnected (same epoch, or any epoch whose CEK was wrapped for this device) catch up automatically when the client re-syncs on WS `auth_ok` reconnect, conversation open, or `cek_envelope_available`.
+- Messages from older epochs created *before* a device was linked remain unreadable on that device until an existing logged-in device shares those historical epoch CEKs — surface a single collapsed notice using `page.skipped` and `page.missing_epochs` rather than dropping newer messages.
+
+---
+
+## 19. Troubleshooting
 
 | Symptom | Cause | Action |
 | :--- | :--- | :--- |
@@ -1107,3 +1200,4 @@ TypeScript (`@campfire/sdk`) provides exact 1:1 camelCase equivalents (`ringDmCa
 | `TofuKeyMismatchError` | Server or peer identity key changed after first pin. | Stop the bot. Confirm the key change with the server admin out of band before updating the TOFU pin file. |
 | `CampfireCryptoError` on incoming message | `sender_sig` is missing, malformed, or fails `Ed25519 + ML-DSA-65` verification. | Confirm the sender registered a valid Hybrid PQ device key with `device_self_sig`. |
 | Node.js `ERR_CRYPTO_INVALID_ARG_VALUE` | Node.js is older than 24 or lacks OpenSSL PQ support. | Upgrade to Node.js 24+ and re-run `npm test` in `ts/`. |
+| History shows only new messages after linking a device | Older rows belong to earlier key epochs this device does not hold (zero-knowledge E2EE), or a caller aborted on the first undecryptable row. | Use `listMessagesPage` / `list_messages_page` to keep decryptable messages visible, display `page.skipped` / `page.missing_epochs`, and share historical epoch CEKs from an existing device if needed. |

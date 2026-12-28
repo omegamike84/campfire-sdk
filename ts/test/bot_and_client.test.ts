@@ -68,7 +68,7 @@ test("embed envelope serialization and unknown kind fallback", () => {
     buttons: [{ custom_id: "roll_again:4d6kh3+2", label: "Roll Again", style: "primary" }],
   });
   const encoded = encodeEnvelope(env);
-  const wire = JSON.parse(encoded.toString("utf8"));
+  const wire = JSON.parse(Buffer.from(encoded).toString("utf8"));
   assert.deepEqual(wire.embed.buttons[0], {
     id: "roll_again:4d6kh3+2",
     label: "Roll Again",
@@ -457,7 +457,7 @@ test("ToyEvent validation bounds, roundtrip, and flat v0.8 fallback", () => {
 
   const env = buildToyEventEnvelope(ev);
   const encoded = encodeEnvelope(env);
-  const wire = JSON.parse(encoded.toString("utf8"));
+  const wire = JSON.parse(Buffer.from(encoded).toString("utf8"));
   assert.deepEqual(wire, {
     v: 1,
     kind: "toy_event",
