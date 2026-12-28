@@ -12,6 +12,7 @@ import pytest
 
 from campfire_sdk import (
     CampfireClient,
+    CampfireClientError,
     crypto,
     parse_message_envelope,
     parse_phase165_ws_event,
@@ -220,11 +221,40 @@ async def test_client_deniable_send_decrypt_retention_and_ack() -> None:
     client.set_channel_cek(dm_id, 1, cek)
 
     try:
+        # Phase 16.6: deniable_dm_v1 strictly requires an active SPQR ratchet session.
+        with pytest.raises(CampfireClientError, match="SPQR ratchet"):
+            await client.send_message(dm_id, "private ping", deniable=True, pad=True)
+
+        from campfire_sdk import ratchet as rmod
+
+        bob_dh_pub, bob_dh_priv = rmod._x25519_keygen()
+        from campfire_sdk.crypto import get_pqc_backend
+
+        bob_pq_pub, bob_pq_priv = get_pqc_backend().mlkem768_keygen()
+        shared = b"\x42" * 32
+        alice_r = rmod.SpqrDoubleRatchet.init_alice(
+            dm_id=dm_id,
+            shared_secret=shared,
+            remote_dh_pub=bob_dh_pub,
+            remote_pq_pub=bob_pq_pub,
+        )
+        bob_r = rmod.SpqrDoubleRatchet.init_bob(
+            dm_id=dm_id,
+            shared_secret=shared,
+            local_dh_priv=bob_dh_priv,
+            local_dh_pub=bob_dh_pub,
+            local_pq_priv=bob_pq_priv,
+            local_pq_pub=bob_pq_pub,
+        )
+        client.set_dm_ratchet(dm_id, alice_r)
         sent = await client.send_message(dm_id, "private ping", deniable=True, pad=True)
         assert sent["sender_sig"] is None
+        assert sent.get("ratchet_header") is not None
         ct_len = len(crypto.b64_decode(sent["ciphertext"])) - crypto.AES256GCM_TAG_LEN
         assert ct_len in crypto.MESSAGE_PAD_BUCKETS
 
+        # Receiver swaps to bob's ratchet session for decryption
+        client.set_dm_ratchet(dm_id, bob_r)
         # Fail-closed when allow_deniable_1to1=False
         with pytest.raises(crypto.CampfireCryptoError):
             await client.decrypt_message_payload(sent, allow_deniable_1to1=False)

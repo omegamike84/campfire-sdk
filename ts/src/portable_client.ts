@@ -19,6 +19,14 @@ import {
 } from "./bytes.ts";
 import { padMessagePayload, unpadMessagePayload } from "./privacy.ts";
 import {
+  verifyAndApplyTreekemCommitPortable,
+  verifyCommunityRootPortable,
+  verifyDomainMigrationCertPortable,
+  type PortablePinnedCommunityRoot,
+  type PortableTreeKemState,
+  type PortableVerifiedMigrationCert,
+} from "./portable_scale.ts";
+import {
   buildTextEnvelope,
   encodeEnvelope,
   parseBoothKeyEnvelope,
@@ -250,10 +258,21 @@ export class CampfirePortableClient {
   private readonly maxCekCacheSize: number;
   private readonly cekCache = new Map<string, Uint8Array>();
   private readonly deviceKeyCache = new Map<string, DeviceKey>();
+  private readonly dmRatchets = new Map<string, any>();
+  private readonly treekemStates = new Map<string, PortableTreeKemState>();
+  private pinnedCommunityRoot: PortablePinnedCommunityRoot | null = null;
   private accessToken: string | undefined;
   private refreshToken: string | undefined;
   private activeWs: WsLike | null = null;
   private cacheEvictionGen = 0;
+
+  baseUrlMutable(): string {
+    return this.baseUrl;
+  }
+
+  setBaseUrlAfterVerifiedMigration(newUrl: string): void {
+    (this as { baseUrl: string }).baseUrl = newUrl.replace(/\/+$/, "");
+  }
 
   deviceId: string;
   userId: string | undefined;
@@ -1361,6 +1380,12 @@ export class CampfirePortableClient {
     if ((!deniable && !this.sigKeypair) || !this.userId) {
       throw new PortableClientError("sigKeypair and userId required to send E2EE messages");
     }
+    const dmRatchet = this.getDmRatchet(channelId);
+    if (deniable && !dmRatchet) {
+      throw new PortableClientError(
+        "deniable_dm_v1 requires an active SPQR ratchet session for this 1:1 DM",
+      );
+    }
     const latest = this.getLatestChannelCek(channelId);
     const epoch = options.epoch ?? latest?.epoch;
     if (!epoch) throw new PortableMissingKeyError(`No CEK cached for channel ${channelId}`);
@@ -1394,36 +1419,69 @@ export class CampfirePortableClient {
     }
     const rawPlaintext = encodeEnvelope(env);
     const encPlaintext = pad ? padMessagePayload(rawPlaintext) : rawPlaintext;
-    const enc = await this.crypto.encryptMessage({
-      cek,
-      channelId,
-      objUuid: msgId,
-      authorId: this.userId,
-      epoch,
-      plaintext: encPlaintext,
-      replyToId: options.replyToId ?? null,
-    });
+    let encNonce: Uint8Array;
+    let encCiphertext: Uint8Array;
+    let encAad: Uint8Array;
+    let chainIndex: number | undefined;
+    let ratchetHeaderDict: Record<string, any> | undefined;
+    if (dmRatchet) {
+      const frame = await dmRatchet.encrypt(encPlaintext);
+      encNonce = frame.nonce;
+      encCiphertext = frame.ciphertext;
+      encAad = frame.aad;
+      chainIndex = Number(frame.header.msgIndex ?? frame.header.msg_index);
+      ratchetHeaderDict =
+        typeof frame.header.toDict === "function"
+          ? frame.header.toDict()
+          : {
+              dh_pub: b64Encode(frame.header.dhPub),
+              prev_chain_len: frame.header.prevChainLen,
+              msg_index: frame.header.msgIndex,
+              dh_turn: frame.header.dhTurn,
+              pq_epoch: frame.header.pqEpoch,
+              ...(frame.header.pqPub ? { pq_pub: b64Encode(frame.header.pqPub) } : {}),
+              ...(frame.header.pqCt ? { pq_ct: b64Encode(frame.header.pqCt) } : {}),
+            };
+    } else {
+      const enc = await this.crypto.encryptMessage({
+        cek,
+        channelId,
+        objUuid: msgId,
+        authorId: this.userId,
+        epoch,
+        plaintext: encPlaintext,
+        replyToId: options.replyToId ?? null,
+      });
+      encNonce = enc.nonce;
+      encCiphertext = enc.ciphertext;
+      encAad = enc.aad;
+    }
     const senderSigB64 = deniable
       ? null
       : b64Encode(
           await this.crypto.signMessage(
             this.sigKeypair!.privateKey,
-            enc.aad,
-            enc.nonce,
-            enc.ciphertext,
+            encAad,
+            encNonce,
+            encCiphertext,
           ),
         );
+    const msgBody: Record<string, unknown> = {
+      id: msgId,
+      sender_device_id: this.deviceId,
+      epoch,
+      reply_to_id: options.replyToId ?? null,
+      message_type: "default",
+      nonce: b64Encode(encNonce),
+      ciphertext: b64Encode(encCiphertext),
+      sender_sig: senderSigB64,
+    };
+    if (chainIndex !== undefined && ratchetHeaderDict) {
+      msgBody.chain_index = chainIndex;
+      msgBody.ratchet_header = ratchetHeaderDict;
+    }
     return this.requestJson("POST", `/api/v1/channels/${encodeURIComponent(channelId)}/messages`, {
-      body: {
-        id: msgId,
-        sender_device_id: this.deviceId,
-        epoch,
-        reply_to_id: options.replyToId ?? null,
-        message_type: "default",
-        nonce: b64Encode(enc.nonce),
-        ciphertext: b64Encode(enc.ciphertext),
-        sender_sig: senderSigB64,
-      },
+      body: msgBody,
     });
   }
 
@@ -1630,10 +1688,11 @@ export class CampfirePortableClient {
     const channelIsArchived = options.channelIsArchived ?? false;
     const channelId = String(payload.channel_id);
     const msgId = String(payload.id);
-    if (
+    const hasRatchet =
       (payload.chain_index !== null && payload.chain_index !== undefined) ||
-      (payload.ratchet_header !== null && payload.ratchet_header !== undefined)
-    ) {
+      (payload.ratchet_header !== null && payload.ratchet_header !== undefined);
+    const dmRatchet = hasRatchet ? this.getDmRatchet(channelId) : undefined;
+    if (hasRatchet && (!dmRatchet || !payload.ratchet_header || typeof payload.ratchet_header !== "object")) {
       throw new PortableClientError(
         `unsupported_ratchet_envelope: message ${msgId} uses Phase 14.5 ratchet headers`,
       );
@@ -1700,7 +1759,40 @@ export class CampfirePortableClient {
 
     let sigOk = false;
     let plaintext: Uint8Array;
-    if (payload.edited_at) {
+    if (hasRatchet && dmRatchet && payload.ratchet_header && typeof payload.ratchet_header === "object") {
+      const rh = payload.ratchet_header as Record<string, any>;
+      const header = {
+        dhPub: b64Decode(String(rh.dh_pub)),
+        prevChainLen: Number(rh.prev_chain_len),
+        msgIndex: Number(rh.msg_index),
+        dhTurn: Number(rh.dh_turn),
+        pqEpoch: Number(rh.pq_epoch),
+        pqPub: rh.pq_pub ? b64Decode(String(rh.pq_pub)) : null,
+        pqCt: rh.pq_ct ? b64Decode(String(rh.pq_ct)) : null,
+      };
+      const extra = concatBytes(
+        header.pqCt ?? new Uint8Array(0),
+        header.pqPub ?? new Uint8Array(0),
+      );
+      const digest = hexEncode(await this.crypto.sha384(extra));
+      const spqrAad = utf8Encode(
+        `campfire-dm-ratchet-aad-v1|${dmRatchet.dmId}|${hexEncode(header.dhPub)}|${header.prevChainLen}|${header.msgIndex}|${header.dhTurn}|${header.pqEpoch}|${digest}`,
+      );
+      if (dk && senderSig.length > 0) {
+        sigOk = await this.crypto.verifyMessageSignature(
+          dk.ik_sig_pub,
+          spqrAad,
+          nonce,
+          ciphertext,
+          senderSig,
+        );
+      }
+      if (requireValidSignature && !sigOk && !deniableAccepted) {
+        throw new PortableClientError(`Invalid Hybrid PQ ratchet signature for ${msgId}`);
+      }
+      const paddedPt = await dmRatchet.decrypt({ header, nonce, ciphertext, aad: spqrAad });
+      plaintext = unpadMessagePayload(paddedPt);
+    } else if (payload.edited_at) {
       const editAad = utf8Encode(
         `campfire-msg-edit-aad-v1|${channelId}|${msgId}|${authorId}|${epoch}`,
       );
@@ -2696,6 +2788,141 @@ export class CampfirePortableClient {
       auth: false,
     });
     return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 16.6 — Live Ratchet, TreeKEM Sync & Migration Auto-Follow
+  // ------------------------------------------------------------------
+
+  setDmRatchet(channelId: string, ratchet: any): void {
+    this.dmRatchets.set(channelId.trim().toLowerCase(), ratchet);
+  }
+
+  getDmRatchet(channelId: string): any | undefined {
+    return this.dmRatchets.get(channelId.trim().toLowerCase());
+  }
+
+  clearDmRatchet(channelId: string): void {
+    const key = channelId.trim().toLowerCase();
+    const r = this.dmRatchets.get(key);
+    if (r && typeof r.wipe === "function") r.wipe();
+    this.dmRatchets.delete(key);
+  }
+
+  hasDmRatchet(channelId: string): boolean {
+    return this.dmRatchets.has(channelId.trim().toLowerCase());
+  }
+
+  setTreekemState(channelId: string, state: PortableTreeKemState): void {
+    this.treekemStates.set(channelId.trim().toLowerCase(), state);
+  }
+
+  getTreekemState(channelId: string): PortableTreeKemState | undefined {
+    return this.treekemStates.get(channelId.trim().toLowerCase());
+  }
+
+  clearTreekemState(channelId: string): void {
+    this.treekemStates.delete(channelId.trim().toLowerCase());
+  }
+
+  async getChannelTreekemState(channelId: string): Promise<Record<string, any>> {
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/keys/tree`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async listChannelTreekemCommits(
+    channelId: string,
+    sinceEpoch = 1,
+  ): Promise<Record<string, any>> {
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(channelId.trim().toLowerCase())}/keys/tree/commits?since_epoch=${encodeURIComponent(String(sinceEpoch))}`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async applyTreekemCommitEvent(
+    channelId: string,
+    sinceEpoch?: number,
+  ): Promise<number> {
+    const normCid = channelId.trim().toLowerCase();
+    let state = this.treekemStates.get(normCid);
+    if (!state) return 0;
+    const startEpoch = sinceEpoch && sinceEpoch >= 1 ? sinceEpoch : state.epoch + 1;
+    const resp = await this.listChannelTreekemCommits(normCid, startEpoch);
+    const commits = Array.isArray(resp.commits) ? resp.commits : [];
+    let applied = 0;
+    for (const item of commits) {
+      if (!item || typeof item !== "object") continue;
+      const epoch = Number(item.epoch ?? 0);
+      if (epoch <= state.epoch) continue;
+      const senderDeviceId = String(item.sender_device_id ?? "").trim().toLowerCase();
+      if (!senderDeviceId) continue;
+      let senderKey = this.deviceKeyCache.get(senderDeviceId);
+      if (!senderKey) {
+        const keys = await this.getChannelKeys(normCid, true);
+        senderKey = keys.find((k) => k.device_id.toLowerCase() === senderDeviceId);
+      }
+      if (!senderKey) continue;
+      const payload: Record<string, any> = {
+        ...(item.commit_json ?? {}),
+        channel_id: normCid,
+        epoch,
+        sender_device_id: senderDeviceId,
+        leaf_count: item.leaf_count ?? item.commit_json?.leaf_count,
+        sender_sig_b64: item.commit_sig ?? item.commit_json?.sender_sig_b64,
+      };
+      const res = await verifyAndApplyTreekemCommitPortable(
+        this.crypto,
+        state,
+        payload,
+        senderKey.ik_sig_pub,
+      );
+      this.setChannelCek(normCid, epoch, res.cek);
+      state = res.nextState;
+      this.treekemStates.set(normCid, state);
+      applied += 1;
+    }
+    return applied;
+  }
+
+  async pinCommunityRoot(root: Record<string, any>): Promise<PortablePinnedCommunityRoot> {
+    const pinned = await verifyCommunityRootPortable(this.crypto, root);
+    this.pinnedCommunityRoot = pinned;
+    return pinned;
+  }
+
+  getPinnedCommunityRoot(): PortablePinnedCommunityRoot | null {
+    return this.pinnedCommunityRoot;
+  }
+
+  async verifyAndApplyDomainMigration(
+    eventOrCert: Record<string, any>,
+    options: { allowLoopbackHttp?: boolean } = {},
+  ): Promise<PortableVerifiedMigrationCert> {
+    if (!this.pinnedCommunityRoot) {
+      throw new PortableClientError("No pinned community root for migration verification");
+    }
+    const cert =
+      eventOrCert.cert && typeof eventOrCert.cert === "object"
+        ? (eventOrCert.cert as Record<string, any>)
+        : eventOrCert;
+    const verified = await verifyDomainMigrationCertPortable(
+      this.crypto,
+      cert,
+      this.pinnedCommunityRoot,
+      options,
+    );
+    this.pinnedCommunityRoot.monotonic_seq = verified.monotonic_seq;
+    this.setBaseUrlAfterVerifiedMigration(verified.new_api_base_url);
+    await this.tofu.repinKey(
+      `server:${verified.new_api_base_url.toLowerCase()}`,
+      verified.new_server_sig_fp,
+    );
+    return verified;
   }
 
   async updateCommunityQuorum(payload: Record<string, any>): Promise<Record<string, any>> {

@@ -435,6 +435,24 @@ class TofuPinStore:
             return
         self.verify_and_pin(pin_key, computed)
 
+    def forget_pin(self, key_id: str) -> bool:
+        """Remove a stored pin (e.g. after explicit user confirmation of key change)."""
+        existed = key_id in self._pins
+        if existed:
+            del self._pins[key_id]
+            self._dirty = True
+            if self._batch_depth == 0:
+                self._save()
+        return existed
+
+    def repin_key(self, key_id: str, fingerprint_sha384: str) -> None:
+        """Replace a stored pin with a newly confirmed SHA-384 fingerprint."""
+        normalized = fingerprint_sha384.strip().lower()
+        self._pins[key_id] = normalized
+        self._dirty = True
+        if self._batch_depth == 0:
+            self._save()
+
     def _save(self) -> None:
         self._dirty = False
         if self._path is None:
@@ -610,6 +628,10 @@ class CampfireClient:
         self.tofu = tofu_store or TofuPinStore()
         self._cek_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
         self._device_key_cache: OrderedDict[str, DeviceKey] = OrderedDict()
+        self._dm_ratchets: dict[str, Any] = {}
+        self._treekem_states: dict[str, Any] = {}
+        self._pinned_community_root: dict[str, Any] | None = None
+        self._migration_seq: int = 0
         self._channel_key_refresh_cooldown = channel_key_refresh_cooldown
         self._channel_key_fetch_ts: OrderedDict[str, float] = OrderedDict()
         self._channel_key_fetch_inflight: dict[str, asyncio.Task[list[DeviceKey]]] = {}
@@ -1910,18 +1932,17 @@ class CampfireClient:
                     cek = await asyncio.to_thread(_unwrap_merkle)
                 else:
                     cek = await asyncio.to_thread(
-                        lambda env=env, kem_priv=kem_priv, kem_pub=kem_pub: crypto.unwrap_cek_envelope(
-                            channel_id=env.channel_id,
-                            epoch=env.epoch,
-                            sender_device_id=env.sender_device_id,
-                            recipient_device_id=env.recipient_device_id,
-                            recipient_dk_kem_priv=kem_priv,
-                            sender_ik_sig_pub=env.sender_ik_sig_pub,
-                            kem_ciphertext=env.kem_ciphertext,
-                            wrapped_cek=env.wrapped_cek,
-                            sender_sig=env.sender_sig,
-                            recipient_dk_kem_pub=kem_pub,
-                        )
+                        crypto.unwrap_cek_envelope,
+                        channel_id=env.channel_id,
+                        epoch=env.epoch,
+                        sender_device_id=env.sender_device_id,
+                        recipient_device_id=env.recipient_device_id,
+                        recipient_dk_kem_priv=kem_priv,
+                        sender_ik_sig_pub=env.sender_ik_sig_pub,
+                        kem_ciphertext=env.kem_ciphertext,
+                        wrapped_cek=env.wrapped_cek,
+                        sender_sig=env.sender_sig,
+                        recipient_dk_kem_pub=kem_pub,
                     )
                 self.set_channel_cek(env.channel_id, env.epoch, cek)
                 unwrapped_map[env.epoch] = cek
@@ -1950,6 +1971,12 @@ class CampfireClient:
         if not self.user_id:
             await self.get_me()
         assert self.user_id is not None
+
+        dm_ratchet = self.get_dm_ratchet(channel_id)
+        if deniable and dm_ratchet is None:
+            raise CampfireClientError(
+                "deniable_dm_v1 requires an active SPQR ratchet session for this 1:1 DM"
+            )
 
         if epoch is None:
             latest = self.get_latest_channel_cek(channel_id)
@@ -2028,40 +2055,59 @@ class CampfireClient:
                 )
 
         msg_id = message_id or str(uuid4())
-        encrypted = crypto.encrypt_message(
-            cek=cek,
-            channel_id=channel_id,
-            obj_uuid=msg_id,
-            author_id=self.user_id,
-            epoch=epoch,
-            plaintext=env.to_bytes(),
-            reply_to_id=reply_to_id,
-            pad=pad,
-        )
+        chain_index: int | None = None
+        ratchet_header_dict: dict[str, Any] | None = None
+        if dm_ratchet is not None:
+            raw_pt = env.to_bytes()
+            padded_pt = crypto.pad_message_payload(raw_pt) if pad else raw_pt
+            frame = dm_ratchet.encrypt(padded_pt)
+            enc_nonce = frame.nonce
+            enc_ciphertext = frame.ciphertext
+            enc_aad = frame.aad
+            chain_index = int(frame.header.msg_index)
+            ratchet_header_dict = frame.header.to_dict()
+        else:
+            encrypted = crypto.encrypt_message(
+                cek=cek,
+                channel_id=channel_id,
+                obj_uuid=msg_id,
+                author_id=self.user_id,
+                epoch=epoch,
+                plaintext=env.to_bytes(),
+                reply_to_id=reply_to_id,
+                pad=pad,
+            )
+            enc_nonce = encrypted.nonce
+            enc_ciphertext = encrypted.ciphertext
+            enc_aad = encrypted.aad
         sender_sig_b64: str | None = None
         if not deniable:
             assert self.sig_keypair is not None
             sig = await asyncio.to_thread(
                 crypto.sign_message,
                 self.sig_keypair.private_key,
-                encrypted.aad,
-                encrypted.nonce,
-                encrypted.ciphertext,
+                enc_aad,
+                enc_nonce,
+                enc_ciphertext,
             )
             sender_sig_b64 = crypto.b64_encode(sig)
+        msg_body: dict[str, Any] = {
+            "id": msg_id,
+            "sender_device_id": self.device_id,
+            "epoch": epoch,
+            "reply_to_id": reply_to_id,
+            "message_type": message_type,
+            "nonce": crypto.b64_encode(enc_nonce),
+            "ciphertext": crypto.b64_encode(enc_ciphertext),
+            "sender_sig": sender_sig_b64,
+        }
+        if chain_index is not None and ratchet_header_dict is not None:
+            msg_body["chain_index"] = chain_index
+            msg_body["ratchet_header"] = ratchet_header_dict
         resp = await self._request(
             "POST",
             f"/api/v1/channels/{channel_id}/messages",
-            json_body={
-                "id": msg_id,
-                "sender_device_id": self.device_id,
-                "epoch": epoch,
-                "reply_to_id": reply_to_id,
-                "message_type": message_type,
-                "nonce": crypto.b64_encode(encrypted.nonce),
-                "ciphertext": crypto.b64_encode(encrypted.ciphertext),
-                "sender_sig": sender_sig_b64,
-            },
+            json_body=msg_body,
         )
         return dict(resp.json())
 
@@ -2550,7 +2596,10 @@ class CampfireClient:
                 f"No CEK available for channel {channel_id} epoch {epoch}"
             )
         msg_id = str(row["id"])
-        if row.get("chain_index") is not None or row.get("ratchet_header") is not None:
+        raw_ratchet_hdr = row.get("ratchet_header")
+        has_ratchet = row.get("chain_index") is not None or raw_ratchet_hdr is not None
+        dm_ratchet = self.get_dm_ratchet(channel_id) if has_ratchet else None
+        if has_ratchet and (dm_ratchet is None or not isinstance(raw_ratchet_hdr, Mapping)):
             raise crypto.CampfireCryptoError(
                 f"unsupported_ratchet_envelope: message {msg_id} uses Phase 14.5 ratchet headers"
             )
@@ -2604,7 +2653,30 @@ class CampfireClient:
                     "is missing or does not belong to author"
                 )
 
-        if row.get("edited_at"):
+        if has_ratchet and dm_ratchet is not None and isinstance(raw_ratchet_hdr, Mapping):
+            from campfire_sdk.ratchet import SpqrCiphertext, SpqrHeader, _build_spqr_aad
+
+            spqr_hdr = SpqrHeader.from_dict(raw_ratchet_hdr)
+            spqr_aad = _build_spqr_aad(dm_ratchet.dm_id, spqr_hdr)
+            if sender_key is not None and sender_sig:
+                sig_valid = await asyncio.to_thread(
+                    crypto.verify_message_sig,
+                    sender_key.ik_sig_pub,
+                    spqr_aad,
+                    nonce,
+                    ciphertext,
+                    sender_sig,
+                )
+            if require_valid_signature and not sig_valid and not deniable_accepted:
+                raise crypto.CampfireCryptoError(
+                    f"Message {msg_id} from device {sender_device_id} failed hybrid "
+                    "Ed25519+ML-DSA-65 ratchet signature verification"
+                )
+            padded_pt = dm_ratchet.decrypt(
+                SpqrCiphertext(header=spqr_hdr, nonce=nonce, ciphertext=ciphertext, aad=spqr_aad)
+            )
+            plaintext = crypto.unpad_message_payload(padded_pt)
+        elif row.get("edited_at"):
             edit_aad = crypto.build_message_edit_aad(channel_id, msg_id, author_id, epoch)
             if sender_key is not None and sender_sig:
                 sig_valid = await asyncio.to_thread(
@@ -5786,3 +5858,156 @@ class CampfireClient:
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}
+
+    # ------------------------------------------------------------------
+    # Phase 16.6 — Live SPQR Ratchet, TreeKEM Sync & Migration Auto-Follow
+    # ------------------------------------------------------------------
+
+    def set_dm_ratchet(self, channel_id: str, ratchet: Any) -> None:
+        """Attach an active ``SpqrDoubleRatchet`` session for a 1:1 DM."""
+        self._dm_ratchets[channel_id.strip().lower()] = ratchet
+
+    def get_dm_ratchet(self, channel_id: str) -> Any | None:
+        return self._dm_ratchets.get(channel_id.strip().lower())
+
+    def clear_dm_ratchet(self, channel_id: str) -> None:
+        r = self._dm_ratchets.pop(channel_id.strip().lower(), None)
+        if r is not None and hasattr(r, "wipe"):
+            r.wipe()
+
+    def has_dm_ratchet(self, channel_id: str) -> bool:
+        return channel_id.strip().lower() in self._dm_ratchets
+
+    def set_treekem_state(self, channel_id: str, state: Any) -> None:
+        """Cache local ``TreeKemState`` for live WS ``treekem_commit`` decryption."""
+        self._treekem_states[channel_id.strip().lower()] = state
+
+    def get_treekem_state(self, channel_id: str) -> Any | None:
+        return self._treekem_states.get(channel_id.strip().lower())
+
+    def clear_treekem_state(self, channel_id: str) -> None:
+        self._treekem_states.pop(channel_id.strip().lower(), None)
+
+    async def sync_channel_treekem(
+        self,
+        channel_id: str,
+        *,
+        since_epoch: int | None = None,
+    ) -> int:
+        """Fetch and apply pending Hybrid PQ-TreeKEM commits for ``channel_id``."""
+        from campfire_sdk import scale_pq
+
+        norm_cid = channel_id.strip().lower()
+        state = self._treekem_states.get(norm_cid)
+        if state is None:
+            return 0
+        start_epoch = since_epoch if since_epoch is not None else int(state.epoch) + 1
+        if start_epoch < 1:
+            start_epoch = 1
+        resp = await self.list_channel_treekem_commits(norm_cid, since_epoch=start_epoch)
+        commits = resp.get("commits", [])
+        if not isinstance(commits, list):
+            return 0
+        applied = 0
+        for item in commits:
+            if not isinstance(item, Mapping):
+                continue
+            epoch = int(item.get("epoch", 0))
+            if epoch <= int(state.epoch):
+                continue
+            sender_device_id = str(item.get("sender_device_id", "")).strip().lower()
+            if not sender_device_id:
+                continue
+            sender_key = self._get_cached_device_key(sender_device_id)
+            if sender_key is None:
+                await self._fetch_channel_keys_rate_limited(norm_cid, verify_tofu=True)
+                sender_key = self._get_cached_device_key(sender_device_id)
+            if sender_key is None:
+                continue
+            commit_payload = dict(item.get("commit_json") or {})
+            commit_payload.setdefault("channel_id", norm_cid)
+            commit_payload.setdefault("epoch", epoch)
+            commit_payload.setdefault("sender_device_id", sender_device_id)
+            if "leaf_count" in item:
+                commit_payload.setdefault("leaf_count", int(item["leaf_count"]))
+            if isinstance(item.get("commit_sig"), str):
+                commit_payload.setdefault("sender_sig_b64", item["commit_sig"])
+            cek, next_state = await asyncio.to_thread(
+                scale_pq.apply_treekem_commit,
+                state,
+                commit_payload,
+                sender_key.ik_sig_pub,
+            )
+            self.set_channel_cek(norm_cid, epoch, cek)
+            state = next_state
+            self._treekem_states[norm_cid] = state
+            applied += 1
+        return applied
+
+    def pin_community_root(self, root: Mapping[str, Any]) -> None:
+        """Pin an authoritative community root (id, stewards, quorum_threshold)."""
+        cid = str(root.get("community_id", "")).strip().lower()
+        threshold = int(root["quorum_threshold"])
+        stewards = list(root.get("stewards", []))
+        steward_map: dict[str, bytes] = {}
+        for s in stewards:
+            if not isinstance(s, Mapping):
+                raise ValueError("Invalid steward entry")
+            pub_raw = s.get("steward_sig_pub") or s.get("steward_sig_pub_b64")
+            if isinstance(pub_raw, (bytes, bytearray)):
+                pub_bytes = bytes(pub_raw)
+            else:
+                pub_bytes = crypto.b64_decode(str(pub_raw))
+            fp = crypto.sig_fingerprint_sha384(pub_bytes).hex()
+            steward_map[fp] = pub_bytes
+        derived = crypto.compute_community_id(threshold, list(steward_map.keys()))
+        if derived != cid:
+            raise crypto.CampfireCryptoError(
+                f"Community root community_id mismatch: got {cid!r}, derived {derived!r}"
+            )
+        self._pinned_community_root = {
+            "community_id": cid,
+            "quorum_threshold": threshold,
+            "stewards": steward_map,
+        }
+        latest_cert = root.get("latest_migration_cert")
+        if isinstance(latest_cert, Mapping) and "monotonic_seq" in latest_cert:
+            self._migration_seq = max(self._migration_seq, int(latest_cert["monotonic_seq"]))
+
+    def get_pinned_community_root(self) -> dict[str, Any] | None:
+        return dict(self._pinned_community_root) if self._pinned_community_root else None
+
+    def verify_and_apply_domain_migration(
+        self,
+        event_or_cert: Mapping[str, Any],
+        *,
+        allow_loopback_http: bool = False,
+        allowlist_http_hosts: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Strictly verify an M-of-N ``DomainMigrationCertificate`` and update ``base_url``."""
+        root = self._pinned_community_root
+        if root is None:
+            raise crypto.CampfireCryptoError("No pinned community root for migration verification")
+        cert = (
+            event_or_cert.get("cert")
+            if isinstance(event_or_cert.get("cert"), Mapping)
+            else event_or_cert
+        )
+        verified = crypto.verify_migration_cert(
+            cert,
+            root["stewards"],
+            expected_threshold=int(root["quorum_threshold"]),
+            expected_community_id=str(root["community_id"]),
+            prev_seq=self._migration_seq,
+            allow_loopback_http=allow_loopback_http,
+            allowlist_http_hosts=allowlist_http_hosts,
+        )
+        new_url = str(verified["new_api_base_url"]).rstrip("/")
+        self._migration_seq = int(verified["monotonic_seq"])
+        self.base_url = new_url
+        self._http.base_url = httpx.URL(new_url)
+        self.tofu.repin_key(
+            _normalize_server_pin_key(new_url),
+            str(verified["new_server_sig_fp"]).lower(),
+        )
+        return verified

@@ -364,6 +364,30 @@ export class PortableTofuPinStore {
     return this.pins[keyId];
   }
 
+  async forgetPin(keyId: string): Promise<boolean> {
+    await this.ensureLoaded();
+    const existed = keyId in this.pins;
+    if (existed) {
+      delete this.pins[keyId];
+      if (this.batchDepth > 0) {
+        this.dirty = true;
+      } else {
+        await this.storage.save({ ...this.pins });
+      }
+    }
+    return existed;
+  }
+
+  async repinKey(keyId: string, fingerprintSha384: string): Promise<void> {
+    await this.ensureLoaded();
+    this.pins[keyId] = fingerprintSha384.trim().toLowerCase();
+    if (this.batchDepth > 0) {
+      this.dirty = true;
+    } else {
+      await this.storage.save({ ...this.pins });
+    }
+  }
+
   async verifyAndPin(keyId: string, fingerprintSha384: string): Promise<void> {
     await this.ensureLoaded();
     const norm = fingerprintSha384.trim().toLowerCase();

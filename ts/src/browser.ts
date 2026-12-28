@@ -10,4 +10,6 @@ export * from "./privacy.ts";
 export * from "./bip39.ts";
 export * from "./models.ts";
 export * from "./provider.ts";
+export * from "./portable_scale.ts";
+export * from "./portable_ratchet.ts";
 export * from "./portable_client.ts";

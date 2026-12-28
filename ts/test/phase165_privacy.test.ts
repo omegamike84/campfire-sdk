@@ -231,11 +231,42 @@ test("CampfireClient deniable send, fail-closed decrypt, retention & ack", async
   });
   client.setChannelCek(dmId, 1, cek);
 
+  // Phase 16.6: deniable_dm_v1 strictly requires an active SPQR ratchet session.
+  await assert.rejects(
+    () => client.sendMessage(dmId, "private ping", { deniable: true, pad: true }),
+    /SPQR ratchet/,
+  );
+
+  const { SpqrDoubleRatchet } = await import("../src/ratchet.ts");
+  const bobDhKp = await globalThis.crypto.subtle.generateKey("X25519", true, ["deriveBits"]);
+  const bobDhPub = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", bobDhKp.publicKey));
+  const bobDhPkcs8 = new Uint8Array(await globalThis.crypto.subtle.exportKey("pkcs8", bobDhKp.privateKey));
+  const bobDhPriv = bobDhPkcs8.subarray(bobDhPkcs8.byteLength - 32);
+  const bobPqKp = crypto.mlkem768Keygen();
+  const shared = new Uint8Array(32).fill(0x42);
+  const aliceR = await SpqrDoubleRatchet.initAlice({
+    dmId,
+    sharedSecret: shared,
+    remoteDhPub: bobDhPub,
+    remotePqPub: bobPqKp.publicKey,
+  });
+  const bobR = SpqrDoubleRatchet.initBob({
+    dmId,
+    sharedSecret: shared,
+    localDhPriv: bobDhPriv,
+    localDhPub: bobDhPub,
+    localPqPriv: bobPqKp.privateKey,
+    localPqPub: bobPqKp.publicKey,
+  });
+  client.setDmRatchet(dmId, aliceR);
+
   const sent = await client.sendMessage(dmId, "private ping", { deniable: true, pad: true });
   assert.equal(sent.sender_sig, null);
+  assert.ok(sent.ratchet_header);
   const ptLen = crypto.b64Decode(String(sent.ciphertext)).length - crypto.AES256GCM_TAG_LEN;
   assert.ok(MESSAGE_PAD_BUCKETS.includes(ptLen));
 
+  client.setDmRatchet(dmId, bobR);
   await assert.rejects(() => client.decryptMessagePayload(sent, { allowDeniable1to1: false }));
   const dec = await client.decryptMessagePayload(
     { ...sent, requires_delivery_ack: true },
