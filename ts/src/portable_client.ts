@@ -17,6 +17,7 @@ import {
   utf8Decode,
   utf8Encode,
 } from "./bytes.ts";
+import { padMessagePayload, unpadMessagePayload } from "./privacy.ts";
 import {
   buildTextEnvelope,
   encodeEnvelope,
@@ -1058,6 +1059,8 @@ export class CampfirePortableClient {
       name_ciphertext_b64: r.name_ciphertext_b64 ?? null,
       name_nonce_b64: r.name_nonce_b64 ?? null,
       participants,
+      disappearing_ttl_seconds: r.disappearing_ttl_seconds ?? null,
+      retention_mode: typeof r.retention_mode === "string" && r.retention_mode ? r.retention_mode : "archive",
     };
   }
 
@@ -1255,9 +1258,13 @@ export class CampfirePortableClient {
       messageId?: string;
       bridgedAuthor?: BridgedAuthor | null;
       attachments?: Record<string, unknown>[] | null;
+      deniable?: boolean;
+      pad?: boolean;
     } = {},
   ): Promise<Record<string, any>> {
-    if (!this.sigKeypair || !this.userId) {
+    const deniable = options.deniable ?? false;
+    const pad = options.pad ?? true;
+    if ((!deniable && !this.sigKeypair) || !this.userId) {
       throw new PortableClientError("sigKeypair and userId required to send E2EE messages");
     }
     const latest = this.getLatestChannelCek(channelId);
@@ -1291,21 +1298,27 @@ export class CampfirePortableClient {
           : {}),
       };
     }
+    const rawPlaintext = encodeEnvelope(env);
+    const encPlaintext = pad ? padMessagePayload(rawPlaintext) : rawPlaintext;
     const enc = await this.crypto.encryptMessage({
       cek,
       channelId,
       objUuid: msgId,
       authorId: this.userId,
       epoch,
-      plaintext: encodeEnvelope(env),
+      plaintext: encPlaintext,
       replyToId: options.replyToId ?? null,
     });
-    const sig = await this.crypto.signMessage(
-      this.sigKeypair.privateKey,
-      enc.aad,
-      enc.nonce,
-      enc.ciphertext,
-    );
+    const senderSigB64 = deniable
+      ? null
+      : b64Encode(
+          await this.crypto.signMessage(
+            this.sigKeypair!.privateKey,
+            enc.aad,
+            enc.nonce,
+            enc.ciphertext,
+          ),
+        );
     return this.requestJson("POST", `/api/v1/channels/${encodeURIComponent(channelId)}/messages`, {
       body: {
         id: msgId,
@@ -1315,7 +1328,7 @@ export class CampfirePortableClient {
         message_type: "default",
         nonce: b64Encode(enc.nonce),
         ciphertext: b64Encode(enc.ciphertext),
-        sender_sig: b64Encode(sig),
+        sender_sig: senderSigB64,
       },
     });
   }
@@ -1416,8 +1429,11 @@ export class CampfirePortableClient {
     messageId: string,
     bodyOrEnvelope: string | MessageEnvelope,
     epoch: number,
+    options: { deniable?: boolean; pad?: boolean } = {},
   ): Promise<Record<string, any>> {
-    if (!this.sigKeypair || !this.userId) {
+    const deniable = options.deniable ?? false;
+    const pad = options.pad ?? true;
+    if ((!deniable && !this.sigKeypair) || !this.userId) {
       throw new PortableClientError("sigKeypair and userId required to edit E2EE messages");
     }
     const cek = this.getChannelCek(channelId, epoch);
@@ -1431,14 +1447,19 @@ export class CampfirePortableClient {
     const aad = utf8Encode(
       `campfire-msg-edit-aad-v1|${channelId}|${messageId}|${this.userId}|${epoch}`,
     );
-    const ciphertext = await this.crypto.aeadEncrypt(kObj, nonce, encodeEnvelope(env), aad);
+    const rawPlaintext = encodeEnvelope(env);
+    const encPlaintext = pad ? padMessagePayload(rawPlaintext) : rawPlaintext;
+    const ciphertext = await this.crypto.aeadEncrypt(kObj, nonce, encPlaintext, aad);
     kObj.fill(0);
-    const sigPayload = concatBytes(aad, utf8Encode("|"), nonce, ciphertext);
-    const sig = await this.crypto.hybridSign(
-      this.sigKeypair.privateKey,
-      utf8Encode("campfire-msg-edit-sig-v1|"),
-      sigPayload,
-    );
+    const senderSigB64 = deniable
+      ? null
+      : b64Encode(
+          await this.crypto.hybridSign(
+            this.sigKeypair!.privateKey,
+            utf8Encode("campfire-msg-edit-sig-v1|"),
+            concatBytes(aad, utf8Encode("|"), nonce, ciphertext),
+          ),
+        );
     return this.requestJson(
       "PATCH",
       `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
@@ -1448,7 +1469,7 @@ export class CampfirePortableClient {
           epoch,
           nonce: b64Encode(nonce),
           ciphertext: b64Encode(ciphertext),
-          sender_sig: b64Encode(sig),
+          sender_sig: senderSigB64,
         },
       },
     );
@@ -1465,6 +1486,7 @@ export class CampfirePortableClient {
     payload: Record<string, any>,
     options: {
       requireValidSignature?: boolean;
+      allowDeniable1to1?: boolean;
       channelIsArchived?: boolean;
       activeBridges?: readonly BridgeBadge[];
       knownCampfireHandles?: Iterable<string>;
@@ -1472,6 +1494,7 @@ export class CampfirePortableClient {
     } = {},
   ): Promise<DecryptedMessage> {
     const requireValidSignature = options.requireValidSignature ?? true;
+    const allowDeniable1to1 = options.allowDeniable1to1 ?? false;
     const channelIsArchived = options.channelIsArchived ?? false;
     const channelId = String(payload.channel_id);
     const msgId = String(payload.id);
@@ -1484,21 +1507,47 @@ export class CampfirePortableClient {
       throw new PortableMissingKeyError(`No CEK cached for ${channelId} epoch ${epoch}`);
     }
 
-    let dk = this.deviceKeyCache.get(senderDeviceId.toLowerCase());
-    if (!dk) {
+    const nonce = b64Decode(String(payload.nonce));
+    const ciphertext = b64Decode(String(payload.ciphertext));
+    let hasSig = false;
+    let senderSig: Uint8Array = new Uint8Array(0);
+    if (payload.sender_sig === null || payload.sender_sig === undefined) {
+      hasSig = false;
+    } else if (typeof payload.sender_sig === "string" && payload.sender_sig.length > 0) {
+      hasSig = true;
+      try {
+        if (
+          !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+            payload.sender_sig,
+          )
+        ) {
+          throw new Error("Invalid base64 encoding");
+        }
+        senderSig = b64Decode(payload.sender_sig);
+      } catch {
+        if (requireValidSignature) {
+          throw new PortableClientError(`Malformed sender_sig on message ${msgId}`);
+        }
+        senderSig = new Uint8Array(0);
+      }
+    } else {
+      hasSig = true;
+      if (requireValidSignature) {
+        throw new PortableClientError(`Malformed sender_sig on message ${msgId}`);
+      }
+    }
+    const msgType = String(payload.message_type ?? "default");
+    const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
+
+    let dk = hasSig ? this.deviceKeyCache.get(senderDeviceId.toLowerCase()) : undefined;
+    if (hasSig && !dk) {
       const keys = await this.getChannelKeys(channelId, true);
       dk = keys.find((k) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
     }
-    if (!dk && requireValidSignature) {
+    if (hasSig && !dk && requireValidSignature) {
       throw new PortableClientError(`Unknown sender device ${senderDeviceId}`);
     }
 
-    const nonce = b64Decode(String(payload.nonce));
-    const ciphertext = b64Decode(String(payload.ciphertext));
-    const senderSig =
-      typeof payload.sender_sig === "string" && payload.sender_sig.length > 0
-        ? b64Decode(payload.sender_sig)
-        : new Uint8Array(0);
     let sigOk = false;
     let plaintext: Uint8Array;
     if (payload.edited_at) {
@@ -1514,11 +1563,11 @@ export class CampfirePortableClient {
           senderSig,
         );
       }
-      if (requireValidSignature && !sigOk) {
+      if (requireValidSignature && !sigOk && !deniableAccepted) {
         throw new PortableClientError(`Invalid Hybrid PQ edit signature for ${msgId}`);
       }
       const kObj = await deriveObjectKeyPortable(cek, nonce, msgId);
-      plaintext = await this.crypto.aeadDecrypt(kObj, nonce, ciphertext, editAad);
+      plaintext = unpadMessagePayload(await this.crypto.aeadDecrypt(kObj, nonce, ciphertext, editAad));
       kObj.fill(0);
     } else {
       const aadPrefix = utf8Encode(
@@ -1533,21 +1582,23 @@ export class CampfirePortableClient {
           senderSig,
         );
       }
-      if (requireValidSignature && !sigOk) {
+      if (requireValidSignature && !sigOk && !deniableAccepted) {
         throw new PortableClientError(`Invalid Hybrid PQ message signature for ${msgId}`);
       }
-      plaintext = await this.crypto.decryptMessage({
-        cek,
-        channelId,
-        objUuid: msgId,
-        authorId,
-        epoch,
-        nonce,
-        ciphertext,
-        replyToId,
-      });
+      plaintext = unpadMessagePayload(
+        await this.crypto.decryptMessage({
+          cek,
+          channelId,
+          objUuid: msgId,
+          authorId,
+          epoch,
+          nonce,
+          ciphertext,
+          replyToId,
+        }),
+      );
     }
-    const env = parseMessageEnvelope(plaintext);
+    const env = parseMessageEnvelope(plaintext, { unpad: false });
     return {
       id: msgId,
       channel_id: channelId,
@@ -1566,6 +1617,8 @@ export class CampfirePortableClient {
         knownCampfireHandles: options.knownCampfireHandles,
         localHomeDomain: options.localHomeDomain,
       }),
+      deniable: deniableAccepted,
+      requires_delivery_ack: Boolean(payload.requires_delivery_ack),
     };
   }
 
@@ -1577,6 +1630,7 @@ export class CampfirePortableClient {
     const requireValidSignature = options.requireValidSignature ?? true;
     const skipUndecryptable = options.skipUndecryptable ?? true;
     const autoFetchEnvelopes = options.autoFetchEnvelopes ?? true;
+    const allowDeniable1to1 = options.allowDeniable1to1 ?? false;
     const channelIsArchived = options.channelIsArchived ?? false;
 
     const params = new URLSearchParams();
@@ -1624,6 +1678,7 @@ export class CampfirePortableClient {
         out.push(
           await this.decryptMessagePayload(r, {
             requireValidSignature,
+            allowDeniable1to1,
             channelIsArchived,
             activeBridges: options.activeBridges,
             knownCampfireHandles: options.knownCampfireHandles,
@@ -2803,6 +2858,65 @@ export class CampfirePortableClient {
           sender_sig_b64: sigRaw.trim(),
         },
       },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async setDmRetention(
+    dmId: string,
+    disappearingTtlSeconds: number | null,
+    retentionMode?: "archive" | "disappearing" | "delete_on_delivery",
+  ): Promise<Record<string, any>> {
+    const normDm = dmId.trim().toLowerCase();
+    if (!normDm) throw new Error("dmId must be non-empty");
+    if (
+      retentionMode !== undefined &&
+      retentionMode !== "archive" &&
+      retentionMode !== "disappearing" &&
+      retentionMode !== "delete_on_delivery"
+    ) {
+      throw new Error(`Invalid retentionMode: ${String(retentionMode)}`);
+    }
+    if (
+      disappearingTtlSeconds !== null &&
+      (typeof disappearingTtlSeconds !== "number" ||
+        !Number.isInteger(disappearingTtlSeconds) ||
+        disappearingTtlSeconds < 300 ||
+        disappearingTtlSeconds > 2_592_000)
+    ) {
+      throw new RangeError(
+        `disappearingTtlSeconds must be null or an integer in [300, 2592000], got ${String(disappearingTtlSeconds)}`,
+      );
+    }
+    const body: Record<string, any> = { disappearing_ttl_seconds: disappearingTtlSeconds };
+    if (retentionMode !== undefined) {
+      body.retention_mode = retentionMode;
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "PUT",
+      `/api/v1/dms/${encodeURIComponent(normDm)}/retention`,
+      { body },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : body;
+  }
+
+  async ackDmMessages(
+    dmId: string,
+    messageIds: string[],
+    deviceId?: string,
+  ): Promise<Record<string, any>> {
+    const normDm = dmId.trim().toLowerCase();
+    if (!normDm) throw new Error("dmId must be non-empty");
+    const dev = (deviceId ?? this.deviceId ?? "").trim().toLowerCase();
+    if (!dev) throw new Error("deviceId is required to acknowledge DM delivery");
+    const ids = messageIds.map((m) => String(m).trim().toLowerCase()).filter(Boolean);
+    if (!ids.length || ids.length > 100) {
+      throw new RangeError(`ackDmMessages requires 1..100 messageIds, got ${ids.length}`);
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(normDm)}/acks`,
+      { body: { device_id: dev, message_ids: ids } },
     );
     return raw && typeof raw === "object" ? { ...raw } : {};
   }

@@ -885,6 +885,8 @@ class MessageEnvelope:
     toy: ToyEvent | None = None
     archived_origin: ArchivedOrigin | None = None
     bridged_author: BridgedAuthor | None = None
+    deniable: bool = False
+    requires_delivery_ack: bool = False
     attachments: tuple[dict[str, Any], ...] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -988,9 +990,15 @@ def build_toy_event_envelope(toy_event: ToyEvent) -> MessageEnvelope:
     )
 
 
-def parse_message_envelope(plaintext: bytes) -> MessageEnvelope:
-    """Parse a decrypted message JSON envelope with plain-``body`` fallback."""
-    text = plaintext.decode("utf-8", errors="replace")
+def parse_message_envelope(plaintext: bytes, *, unpad: bool = True) -> MessageEnvelope:
+    """Parse a decrypted message JSON envelope with ``cf_pad_v1`` unpadding and plain-``body`` fallback."""
+    if unpad:
+        from campfire_sdk.crypto import unpad_message_payload
+
+        unpadded = unpad_message_payload(plaintext)
+    else:
+        unpadded = plaintext
+    text = unpadded.decode("utf-8", errors="replace")
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
@@ -1275,6 +1283,8 @@ class DecryptedMessage:
     edited_at: str | None = None
     archived_origin: ArchivedOrigin | None = None
     bridged_author: BridgedAuthor | None = None
+    deniable: bool = False
+    requires_delivery_ack: bool = False
 
 
 def resolve_archived_origin(
@@ -1347,6 +1357,8 @@ class DmThread:
     name_ciphertext_b64: str | None = None
     name_nonce_b64: str | None = None
     participants: tuple[DmParticipant, ...] = ()
+    disappearing_ttl_seconds: int | None = None
+    retention_mode: str = "archive"
 
 
 @dataclass(frozen=True, slots=True)
@@ -3389,8 +3401,33 @@ def parse_phase14_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
 Phase145WsEventType = Literal["retention_updated", "messages_expired"]
 PHASE145_WS_EVENTS: tuple[str, ...] = ("retention_updated", "messages_expired")
 
-RetentionMode = Literal["persistent", "disappearing"]
-VALID_RETENTION_MODES: frozenset[str] = frozenset({"persistent", "disappearing"})
+Phase165WsEventType = Literal["dm_server_purged"]
+PHASE165_WS_EVENTS: tuple[str, ...] = ("dm_server_purged",)
+
+RetentionMode = Literal["persistent", "archive", "disappearing", "delete_on_delivery"]
+VALID_RETENTION_MODES: frozenset[str] = frozenset(
+    {"persistent", "archive", "disappearing", "delete_on_delivery"}
+)
+
+
+def parse_phase165_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Parse Phase 16.5 ``dm_server_purged`` WebSocket frames, or return ``None``."""
+    event_type = frame.get("type")
+    if event_type != "dm_server_purged":
+        return None
+    raw_payload = frame.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else frame
+    raw_ids = payload.get("message_ids")
+    message_ids = [str(m).strip().lower() for m in raw_ids] if isinstance(raw_ids, list) else []
+    result: dict[str, Any] = {
+        "type": "dm_server_purged",
+        "message_ids": message_ids,
+    }
+    if payload.get("channel_id") is not None:
+        result["channel_id"] = str(payload["channel_id"]).strip().lower()
+    if payload.get("dm_id") is not None:
+        result["dm_id"] = str(payload["dm_id"]).strip().lower()
+    return result
 
 
 def parse_phase145_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:

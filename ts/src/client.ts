@@ -540,12 +540,15 @@ export function createNodeCryptoProvider(): CampfireCryptoProvider {
         isPreview: params.isPreview,
         fileKey: params.fileKey,
         nonce: params.nonce,
+        pad: params.pad,
+        maxPlaintextBytes: params.maxPlaintextBytes,
       });
       return {
         fileKey: res.fileKey,
         nonce: res.nonce,
         ciphertext: res.ciphertext,
         sha384Hex: res.sha384,
+        padV: res.padV,
       };
     },
     async decryptAttachmentBlob(params) {
@@ -557,6 +560,8 @@ export function createNodeCryptoProvider(): CampfireCryptoProvider {
         nonce: params.nonce,
         isPreview: params.isPreview,
         expectedSha384: params.expectedSha384Hex,
+        padV: params.padV,
+        maxPlaintextBytes: params.maxPlaintextBytes,
       });
     },
     async encryptP2pSignal(params) {
@@ -1776,6 +1781,8 @@ export class CampfireClient {
       name_ciphertext_b64: r.name_ciphertext_b64 ?? null,
       name_nonce_b64: r.name_nonce_b64 ?? null,
       participants,
+      disappearing_ttl_seconds: r.disappearing_ttl_seconds ?? null,
+      retention_mode: typeof r.retention_mode === "string" && r.retention_mode ? r.retention_mode : "archive",
     };
   }
 
@@ -2632,9 +2639,13 @@ export class CampfireClient {
       messageId?: string;
       bridgedAuthor?: BridgedAuthor | null;
       attachments?: Record<string, unknown>[] | null;
+      deniable?: boolean;
+      pad?: boolean;
     } = {},
   ): Promise<Record<string, unknown>> {
-    if (!this.sigKeypair) {
+    const deniable = options.deniable ?? false;
+    const pad = options.pad ?? true;
+    if (!deniable && !this.sigKeypair) {
       throw new CampfireClientError("sigKeypair is required to sign messages");
     }
     if (!this.userId) await this.getMe();
@@ -2688,13 +2699,18 @@ export class CampfireClient {
       epoch,
       plaintext: encodeEnvelope(env),
       replyToId: options.replyToId,
+      pad,
     });
-    const sig = crypto.signMessage(
-      this.sigKeypair.privateKey,
-      encrypted.aad,
-      encrypted.nonce,
-      encrypted.ciphertext,
-    );
+    const senderSigB64 = deniable
+      ? null
+      : crypto.b64Encode(
+          crypto.signMessage(
+            this.sigKeypair!.privateKey,
+            encrypted.aad,
+            encrypted.nonce,
+            encrypted.ciphertext,
+          ),
+        );
     return this.request<Record<string, unknown>>("POST", `/api/v1/channels/${channelId}/messages`, {
       body: {
         id: msgId,
@@ -2704,7 +2720,7 @@ export class CampfireClient {
         message_type: "default",
         nonce: crypto.b64Encode(encrypted.nonce),
         ciphertext: crypto.b64Encode(encrypted.ciphertext),
-        sender_sig: crypto.b64Encode(sig),
+        sender_sig: senderSigB64,
       },
     });
   }
@@ -2817,9 +2833,11 @@ export class CampfireClient {
     channelId: string,
     messageId: string,
     content: string | Embed | MessageEnvelope,
-    epochOrOptions?: number | { epoch?: number },
+    epochOrOptions?: number | { epoch?: number; deniable?: boolean; pad?: boolean },
   ): Promise<Record<string, unknown>> {
-    if (!this.sigKeypair) {
+    const deniable = typeof epochOrOptions === "object" ? (epochOrOptions?.deniable ?? false) : false;
+    const pad = typeof epochOrOptions === "object" ? (epochOrOptions?.pad ?? true) : true;
+    if (!deniable && !this.sigKeypair) {
       throw new CampfireClientError("sigKeypair is required to sign message edits");
     }
     if (!this.userId) await this.getMe();
@@ -2851,13 +2869,18 @@ export class CampfireClient {
       authorId: this.userId!,
       epoch,
       plaintext: encodeEnvelope(env),
+      pad,
     });
-    const sig = crypto.signMessageEdit(
-      this.sigKeypair.privateKey,
-      encrypted.aad,
-      encrypted.nonce,
-      encrypted.ciphertext,
-    );
+    const senderSigB64 = deniable
+      ? null
+      : crypto.b64Encode(
+          crypto.signMessageEdit(
+            this.sigKeypair!.privateKey,
+            encrypted.aad,
+            encrypted.nonce,
+            encrypted.ciphertext,
+          ),
+        );
     return this.request<Record<string, unknown>>(
       "PATCH",
       `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
@@ -2867,7 +2890,7 @@ export class CampfireClient {
           epoch,
           nonce: crypto.b64Encode(encrypted.nonce),
           ciphertext: crypto.b64Encode(encrypted.ciphertext),
-          sender_sig: crypto.b64Encode(sig),
+          sender_sig: senderSigB64,
         },
       },
     );
@@ -2884,6 +2907,7 @@ export class CampfireClient {
     row: Record<string, any>,
     options: {
       requireValidSignature?: boolean;
+      allowDeniable1to1?: boolean;
       channelIsArchived?: boolean;
       activeBridges?: readonly BridgeBadge[];
       knownCampfireHandles?: Iterable<string>;
@@ -2891,6 +2915,7 @@ export class CampfireClient {
     } = {},
   ): Promise<DecryptedMessage> {
     const requireValidSignature = options.requireValidSignature ?? true;
+    const allowDeniable1to1 = options.allowDeniable1to1 ?? false;
     const channelIsArchived = options.channelIsArchived ?? false;
     const channelId = String(row.channel_id);
     const epoch = Number(row.epoch);
@@ -2910,8 +2935,12 @@ export class CampfireClient {
     const replyToId = row.reply_to_id ? String(row.reply_to_id) : null;
     const nonce = crypto.b64Decode(String(row.nonce));
     const ciphertext = crypto.b64Decode(String(row.ciphertext));
+    let hasSig = false;
     let senderSig = Buffer.alloc(0);
-    if (typeof row.sender_sig === "string" && row.sender_sig.length > 0) {
+    if (row.sender_sig === null || row.sender_sig === undefined) {
+      hasSig = false;
+    } else if (typeof row.sender_sig === "string" && row.sender_sig.length > 0) {
+      hasSig = true;
       try {
         if (
           !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
@@ -2927,9 +2956,16 @@ export class CampfireClient {
         }
         senderSig = Buffer.alloc(0);
       }
+    } else {
+      hasSig = true;
+      if (requireValidSignature) {
+        throw new crypto.CampfireCryptoError(`Malformed sender_sig on message ${msgId}`);
+      }
     }
-    let senderKey = this.getCachedDeviceKey(senderDeviceId);
-    if (!senderKey) {
+    const msgType = String(row.message_type ?? "default");
+    const deniableAccepted = allowDeniable1to1 && !hasSig && msgType === "default";
+    let senderKey = hasSig ? this.getCachedDeviceKey(senderDeviceId) : undefined;
+    if (hasSig && !senderKey) {
       await this.fetchChannelKeysRateLimited(channelId, true);
       senderKey = this.getCachedDeviceKey(senderDeviceId);
     }
@@ -2946,13 +2982,15 @@ export class CampfireClient {
           crypto.MSG_EDIT_SIG_DOMAIN,
         );
       }
-      if (requireValidSignature && !sigValid) {
+      if (requireValidSignature && !sigValid && !deniableAccepted) {
         throw new crypto.CampfireCryptoError(
           `Message ${msgId} from device ${senderDeviceId} failed hybrid Ed25519+ML-DSA-65 edit signature verification`,
         );
       }
       const kObj = crypto.deriveObjectKey(cek, nonce, msgId);
-      plaintext = crypto.aeadDecrypt(kObj, nonce, ciphertext, editAad);
+      plaintext = Buffer.from(
+        crypto.unpadMessagePayload(crypto.aeadDecrypt(kObj, nonce, ciphertext, editAad)),
+      );
       kObj.fill(0);
     } else {
       const aad = crypto.buildMessageAad(channelId, msgId, authorId, epoch, replyToId);
@@ -2960,7 +2998,7 @@ export class CampfireClient {
         senderKey && senderSig.length > 0
           ? crypto.verifyMessageSig(senderKey.ik_sig_pub, aad, nonce, ciphertext, senderSig)
           : false;
-      if (requireValidSignature && !sigValid) {
+      if (requireValidSignature && !sigValid && !deniableAccepted) {
         throw new crypto.CampfireCryptoError(
           `Message ${msgId} from device ${senderDeviceId} failed hybrid Ed25519+ML-DSA-65 signature verification`,
         );
@@ -2976,7 +3014,7 @@ export class CampfireClient {
         replyToId,
       });
     }
-    const env = parseMessageEnvelope(plaintext);
+    const env = parseMessageEnvelope(plaintext, { unpad: false });
     return {
       id: msgId,
       channel_id: channelId,
@@ -2995,6 +3033,8 @@ export class CampfireClient {
         knownCampfireHandles: options.knownCampfireHandles,
         localHomeDomain: options.localHomeDomain,
       }),
+      deniable: deniableAccepted,
+      requires_delivery_ack: Boolean(row.requires_delivery_ack),
     };
   }
 
@@ -3006,6 +3046,7 @@ export class CampfireClient {
     const requireValidSignature = options.requireValidSignature ?? true;
     const skipUndecryptable = options.skipUndecryptable ?? true;
     const autoFetchEnvelopes = options.autoFetchEnvelopes ?? true;
+    const allowDeniable1to1 = options.allowDeniable1to1 ?? false;
     const channelIsArchived = options.channelIsArchived ?? false;
 
     const params = new URLSearchParams();
@@ -3073,6 +3114,7 @@ export class CampfireClient {
         out.push(
           await this.decryptMessagePayload(r, {
             requireValidSignature,
+            allowDeniable1to1,
             channelIsArchived,
             activeBridges: options.activeBridges,
             knownCampfireHandles: options.knownCampfireHandles,
@@ -5183,9 +5225,18 @@ export class CampfireClient {
   async setDmRetention(
     dmId: string,
     disappearingTtlSeconds: number | null,
+    retentionMode?: "archive" | "disappearing" | "delete_on_delivery",
   ): Promise<Record<string, any>> {
     const normDm = dmId.trim().toLowerCase();
     if (!normDm) throw new Error("dmId must be non-empty");
+    if (
+      retentionMode !== undefined &&
+      retentionMode !== "archive" &&
+      retentionMode !== "disappearing" &&
+      retentionMode !== "delete_on_delivery"
+    ) {
+      throw new Error(`Invalid retentionMode: ${String(retentionMode)}`);
+    }
     if (
       disappearingTtlSeconds !== null &&
       (typeof disappearingTtlSeconds !== "number" ||
@@ -5197,13 +5248,37 @@ export class CampfireClient {
         `disappearingTtlSeconds must be null or an integer in [300, 2592000], got ${String(disappearingTtlSeconds)}`,
       );
     }
-    const body = { disappearing_ttl_seconds: disappearingTtlSeconds };
+    const body: Record<string, any> = { disappearing_ttl_seconds: disappearingTtlSeconds };
+    if (retentionMode !== undefined) {
+      body.retention_mode = retentionMode;
+    }
     const raw = await this.request<Record<string, any>>(
       "PUT",
       `/api/v1/dms/${encodeURIComponent(normDm)}/retention`,
       { body },
     );
     return raw && typeof raw === "object" ? { ...raw } : body;
+  }
+
+  async ackDmMessages(
+    dmId: string,
+    messageIds: string[],
+    deviceId?: string,
+  ): Promise<Record<string, any>> {
+    const normDm = dmId.trim().toLowerCase();
+    if (!normDm) throw new Error("dmId must be non-empty");
+    const dev = (deviceId ?? this.deviceId ?? "").trim().toLowerCase();
+    if (!dev) throw new Error("deviceId is required to acknowledge DM delivery");
+    const ids = messageIds.map((m) => String(m).trim().toLowerCase()).filter(Boolean);
+    if (!ids.length || ids.length > 100) {
+      throw new RangeError(`ackDmMessages requires 1..100 messageIds, got ${ids.length}`);
+    }
+    const raw = await this.request<Record<string, any>>(
+      "POST",
+      `/api/v1/dms/${encodeURIComponent(normDm)}/acks`,
+      { body: { device_id: dev, message_ids: ids } },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
   }
 
   // ------------------------------------------------------------------

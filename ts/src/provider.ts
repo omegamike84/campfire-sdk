@@ -62,6 +62,7 @@ export interface PortableEncryptedAttachment {
   nonce: Uint8Array;
   ciphertext: Uint8Array;
   sha384Hex: string;
+  padV?: number;
 }
 
 export interface PortableEncryptedP2pSignal {
@@ -206,6 +207,8 @@ export interface CampfireCryptoProvider {
     isPreview?: boolean;
     fileKey?: Uint8Array;
     nonce?: Uint8Array;
+    pad?: boolean;
+    maxPlaintextBytes?: number;
   }): Promise<PortableEncryptedAttachment>;
 
   decryptAttachmentBlob(params: {
@@ -216,6 +219,8 @@ export interface CampfireCryptoProvider {
     nonce: Uint8Array;
     isPreview?: boolean;
     expectedSha384Hex?: string;
+    padV?: number;
+    maxPlaintextBytes?: number;
   }): Promise<Uint8Array>;
 
   encryptP2pSignal(params: {

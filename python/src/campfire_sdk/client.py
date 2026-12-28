@@ -1871,8 +1871,10 @@ class CampfireClient:
         message_type: str = "default",
         bridged_author: BridgedAuthor | Mapping[str, Any] | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
+        deniable: bool = False,
+        pad: bool = True,
     ) -> dict[str, Any]:
-        if self.sig_keypair is None:
+        if not deniable and self.sig_keypair is None:
             raise CampfireClientError("sig_keypair is required to sign messages")
         if not self.user_id:
             await self.get_me()
@@ -1963,14 +1965,19 @@ class CampfireClient:
             epoch=epoch,
             plaintext=env.to_bytes(),
             reply_to_id=reply_to_id,
+            pad=pad,
         )
-        sig = await asyncio.to_thread(
-            crypto.sign_message,
-            self.sig_keypair.private_key,
-            encrypted.aad,
-            encrypted.nonce,
-            encrypted.ciphertext,
-        )
+        sender_sig_b64: str | None = None
+        if not deniable:
+            assert self.sig_keypair is not None
+            sig = await asyncio.to_thread(
+                crypto.sign_message,
+                self.sig_keypair.private_key,
+                encrypted.aad,
+                encrypted.nonce,
+                encrypted.ciphertext,
+            )
+            sender_sig_b64 = crypto.b64_encode(sig)
         resp = await self._request(
             "POST",
             f"/api/v1/channels/{channel_id}/messages",
@@ -1982,7 +1989,7 @@ class CampfireClient:
                 "message_type": message_type,
                 "nonce": crypto.b64_encode(encrypted.nonce),
                 "ciphertext": crypto.b64_encode(encrypted.ciphertext),
-                "sender_sig": crypto.b64_encode(sig),
+                "sender_sig": sender_sig_b64,
             },
         )
         return dict(resp.json())
@@ -2125,8 +2132,10 @@ class CampfireClient:
         content: str | MessageEnvelope | Embed,
         *,
         epoch: int | None = None,
+        deniable: bool = False,
+        pad: bool = True,
     ) -> dict[str, Any]:
-        if self.sig_keypair is None:
+        if not deniable and self.sig_keypair is None:
             raise CampfireClientError("sig_keypair is required to sign message edits")
         if not self.user_id:
             await self.get_me()
@@ -2159,14 +2168,19 @@ class CampfireClient:
             author_id=self.user_id,
             epoch=epoch,
             plaintext=env.to_bytes(),
+            pad=pad,
         )
-        sig = await asyncio.to_thread(
-            crypto.sign_message_edit,
-            self.sig_keypair.private_key,
-            encrypted.aad,
-            encrypted.nonce,
-            encrypted.ciphertext,
-        )
+        sender_sig_b64: str | None = None
+        if not deniable:
+            assert self.sig_keypair is not None
+            sig = await asyncio.to_thread(
+                crypto.sign_message_edit,
+                self.sig_keypair.private_key,
+                encrypted.aad,
+                encrypted.nonce,
+                encrypted.ciphertext,
+            )
+            sender_sig_b64 = crypto.b64_encode(sig)
         resp = await self._request(
             "PATCH",
             f"/api/v1/channels/{channel_id}/messages/{message_id}",
@@ -2175,7 +2189,7 @@ class CampfireClient:
                 "epoch": epoch,
                 "nonce": crypto.b64_encode(encrypted.nonce),
                 "ciphertext": crypto.b64_encode(encrypted.ciphertext),
-                "sender_sig": crypto.b64_encode(sig),
+                "sender_sig": sender_sig_b64,
             },
         )
         return dict(resp.json())
@@ -2192,6 +2206,7 @@ class CampfireClient:
         before_id: str | None = None,
         before_created_at: str | None = None,
         require_valid_signature: bool = True,
+        allow_deniable_1to1: bool = False,
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
         channel_is_archived: bool = False,
@@ -2269,6 +2284,7 @@ class CampfireClient:
                     await self.decrypt_message_payload(
                         r,
                         require_valid_signature=require_valid_signature,
+                        allow_deniable_1to1=allow_deniable_1to1,
                         channel_is_archived=channel_is_archived,
                         active_bridges=active_bridges,
                         known_campfire_handles=known_campfire_handles,
@@ -2323,6 +2339,7 @@ class CampfireClient:
         before_created_at: str | None = None,
         limit: int = 50,
         require_valid_signature: bool = True,
+        allow_deniable_1to1: bool = False,
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
         channel_is_archived: bool = False,
@@ -2337,6 +2354,7 @@ class CampfireClient:
             before_id=before_id,
             before_created_at=before_created_at,
             require_valid_signature=require_valid_signature,
+            allow_deniable_1to1=allow_deniable_1to1,
             skip_undecryptable=skip_undecryptable,
             auto_fetch_envelopes=auto_fetch_envelopes,
             channel_is_archived=channel_is_archived,
@@ -2353,6 +2371,7 @@ class CampfireClient:
         page_size: int = 50,
         max_messages: int | None = None,
         require_valid_signature: bool = True,
+        allow_deniable_1to1: bool = False,
         skip_undecryptable: bool = True,
         auto_fetch_envelopes: bool = True,
         channel_is_archived: bool = False,
@@ -2378,6 +2397,7 @@ class CampfireClient:
                 before_id=before_id,
                 before_created_at=before_created_at,
                 require_valid_signature=require_valid_signature,
+                allow_deniable_1to1=allow_deniable_1to1,
                 skip_undecryptable=skip_undecryptable,
                 auto_fetch_envelopes=auto_fetch_envelopes,
                 channel_is_archived=channel_is_archived,
@@ -2406,6 +2426,7 @@ class CampfireClient:
         row: Mapping[str, Any],
         *,
         require_valid_signature: bool = True,
+        allow_deniable_1to1: bool = False,
         channel_is_archived: bool = False,
         active_bridges: Sequence[BridgeBadge | Mapping[str, Any]] = (),
         known_campfire_handles: Sequence[str] | set[str] | frozenset[str] = (),
@@ -2430,7 +2451,11 @@ class CampfireClient:
         nonce = crypto.b64_decode(str(row["nonce"]))
         ciphertext = crypto.b64_decode(str(row["ciphertext"]))
         raw_sig = row.get("sender_sig")
-        if isinstance(raw_sig, str) and raw_sig:
+        if raw_sig is None:
+            has_sig = False
+            sender_sig = b""
+        elif isinstance(raw_sig, str) and len(raw_sig) > 0:
+            has_sig = True
             try:
                 sender_sig = crypto.b64_decode(raw_sig)
             except Exception as exc:
@@ -2440,41 +2465,72 @@ class CampfireClient:
                     ) from exc
                 sender_sig = b""
         else:
+            if require_valid_signature:
+                raise crypto.CampfireCryptoError(f"Malformed sender_sig on message {msg_id}")
+            has_sig = True
             sender_sig = b""
-        aad = crypto.build_message_aad(channel_id, msg_id, author_id, epoch, reply_to_id)
-
+        msg_type = str(row.get("message_type", "default"))
+        deniable_accepted = allow_deniable_1to1 and not has_sig and msg_type == "default"
         sig_valid = False
-        sender_key = self._get_cached_device_key(sender_device_id)
-        if sender_key is None:
-            await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
+        sender_key = None
+        if has_sig:
             sender_key = self._get_cached_device_key(sender_device_id)
-        if sender_key is not None and sender_sig:
-            sig_valid = await asyncio.to_thread(
-                crypto.verify_message_sig,
-                sender_key.ik_sig_pub,
-                aad,
-                nonce,
-                ciphertext,
-                sender_sig,
-            )
+            if sender_key is None:
+                await self._fetch_channel_keys_rate_limited(channel_id, verify_tofu=True)
+                sender_key = self._get_cached_device_key(sender_device_id)
 
-        if require_valid_signature and not sig_valid:
-            raise crypto.CampfireCryptoError(
-                f"Message {msg_id} from device {sender_device_id} failed hybrid "
-                "Ed25519+ML-DSA-65 signature verification"
+        if row.get("edited_at"):
+            edit_aad = crypto.build_message_edit_aad(channel_id, msg_id, author_id, epoch)
+            if sender_key is not None and sender_sig:
+                sig_valid = await asyncio.to_thread(
+                    crypto.verify_message_edit_sig,
+                    sender_key.ik_sig_pub,
+                    edit_aad,
+                    nonce,
+                    ciphertext,
+                    sender_sig,
+                )
+            if require_valid_signature and not sig_valid and not deniable_accepted:
+                raise crypto.CampfireCryptoError(
+                    f"Message {msg_id} from device {sender_device_id} failed hybrid "
+                    "Ed25519+ML-DSA-65 edit signature verification"
+                )
+            plaintext = crypto.decrypt_message_edit(
+                cek=cek,
+                channel_id=channel_id,
+                message_id=msg_id,
+                author_id=author_id,
+                epoch=epoch,
+                nonce=nonce,
+                ciphertext=ciphertext,
             )
-
-        plaintext = crypto.decrypt_message(
-            cek=cek,
-            channel_id=channel_id,
-            obj_uuid=msg_id,
-            author_id=author_id,
-            epoch=epoch,
-            nonce=nonce,
-            ciphertext=ciphertext,
-            reply_to_id=reply_to_id,
-        )
-        env = parse_message_envelope(plaintext)
+        else:
+            aad = crypto.build_message_aad(channel_id, msg_id, author_id, epoch, reply_to_id)
+            if sender_key is not None and sender_sig:
+                sig_valid = await asyncio.to_thread(
+                    crypto.verify_message_sig,
+                    sender_key.ik_sig_pub,
+                    aad,
+                    nonce,
+                    ciphertext,
+                    sender_sig,
+                )
+            if require_valid_signature and not sig_valid and not deniable_accepted:
+                raise crypto.CampfireCryptoError(
+                    f"Message {msg_id} from device {sender_device_id} failed hybrid "
+                    "Ed25519+ML-DSA-65 signature verification"
+                )
+            plaintext = crypto.decrypt_message(
+                cek=cek,
+                channel_id=channel_id,
+                obj_uuid=msg_id,
+                author_id=author_id,
+                epoch=epoch,
+                nonce=nonce,
+                ciphertext=ciphertext,
+                reply_to_id=reply_to_id,
+            )
+        env = parse_message_envelope(plaintext, unpad=False)
         return DecryptedMessage(
             id=msg_id,
             channel_id=channel_id,
@@ -2497,6 +2553,8 @@ class CampfireClient:
                 known_campfire_handles=known_campfire_handles,
                 local_home_domain=local_home_domain,
             ),
+            deniable=deniable_accepted,
+            requires_delivery_ack=bool(row.get("requires_delivery_ack", False)),
         )
 
     # ------------------------------------------------------------------
@@ -2536,6 +2594,8 @@ class CampfireClient:
             name_ciphertext_b64=r.get("name_ciphertext_b64"),
             name_nonce_b64=r.get("name_nonce_b64"),
             participants=participants,
+            disappearing_ttl_seconds=r.get("disappearing_ttl_seconds"),
+            retention_mode=str(r.get("retention_mode") or "archive"),
         )
 
     async def list_dms(self) -> list[DmThread]:
@@ -5121,11 +5181,22 @@ class CampfireClient:
         self,
         dm_id: str,
         disappearing_ttl_seconds: int | None,
+        *,
+        retention_mode: str | None = None,
     ) -> dict[str, Any]:
-        """Set or disable disappearing message TTL for a DM thread (participant)."""
+        """Set or disable retention policy / disappearing TTL for a DM thread (participant)."""
         norm_dm = dm_id.strip().lower()
         if not norm_dm:
             raise ValueError("dm_id must be non-empty")
+        if retention_mode is not None and retention_mode not in (
+            "archive",
+            "disappearing",
+            "delete_on_delivery",
+        ):
+            raise ValueError(
+                f"Invalid retention_mode: {retention_mode!r}; expected "
+                "'archive', 'disappearing', or 'delete_on_delivery'"
+            )
         if disappearing_ttl_seconds is not None and (
             isinstance(disappearing_ttl_seconds, bool)
             or not isinstance(disappearing_ttl_seconds, int)
@@ -5136,6 +5207,8 @@ class CampfireClient:
                 f"got {disappearing_ttl_seconds!r}"
             )
         body: dict[str, Any] = {"disappearing_ttl_seconds": disappearing_ttl_seconds}
+        if retention_mode is not None:
+            body["retention_mode"] = retention_mode
         resp = await self._request(
             "PUT",
             f"/api/v1/dms/{quote(norm_dm, safe='')}/retention",
@@ -5143,6 +5216,31 @@ class CampfireClient:
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else body
+
+    async def ack_dm_messages(
+        self,
+        dm_id: str,
+        message_ids: Sequence[str],
+        *,
+        device_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Acknowledge local delivery of queued ``delete_on_delivery`` 1:1 DM messages."""
+        norm_dm = dm_id.strip().lower()
+        if not norm_dm:
+            raise ValueError("dm_id must be non-empty")
+        dev = (device_id or self.device_id or "").strip().lower()
+        if not dev:
+            raise ValueError("device_id is required to acknowledge DM delivery")
+        ids = [str(mid).strip().lower() for mid in message_ids if str(mid).strip()]
+        if not ids or len(ids) > 100:
+            raise ValueError(f"ack_dm_messages requires 1..100 message_ids, got {len(ids)}")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/dms/{quote(norm_dm, safe='')}/acks",
+            json_body={"device_id": dev, "message_ids": ids},
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
 
     # ------------------------------------------------------------------
     # Phase 15 — Immortal Communities & Hearth Keepers

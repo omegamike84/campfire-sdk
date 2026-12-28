@@ -6,6 +6,7 @@
  */
 
 export * from "./bytes.ts";
+export * from "./privacy.ts";
 export * from "./bip39.ts";
 export * from "./models.ts";
 export * from "./provider.ts";

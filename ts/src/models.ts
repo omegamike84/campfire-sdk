@@ -1090,6 +1090,8 @@ export interface DecryptedMessage {
   edited_at: string | null;
   archived_origin?: ArchivedOrigin | null;
   bridged_author?: BridgedAuthor | null;
+  deniable?: boolean;
+  requires_delivery_ack?: boolean;
 }
 
 /**
@@ -1146,6 +1148,8 @@ export interface ListMessagesOptions {
   skipUndecryptable?: boolean;
   /** Default true: attempt one fetchAndUnwrapEnvelopes(channelId, 1) on first missing-epoch row. */
   autoFetchEnvelopes?: boolean;
+  /** Default false: allow omitted `sender_sig` strictly for 1:1 direct messages (`deniable_dm_v1`). */
+  allowDeniable1to1?: boolean;
   /** Default false: anti-spoofing gate — only surface `archived_origin` when the channel is archived. */
   channelIsArchived?: boolean;
   /** Authorized bridge bots for the channel (anti-spoofing gate for `bridged_author`). */
@@ -1155,6 +1159,8 @@ export interface ListMessagesOptions {
   /** Local home domain rejected when used as `@<home>` or `:<home>` suffix on bridged authors. */
   localHomeDomain?: string | null;
 }
+
+import { unpadMessagePayload } from "./privacy.ts";
 
 export interface DmParticipant {
   id: string;
@@ -1182,6 +1188,8 @@ export interface DmThread {
   name_ciphertext_b64: string | null;
   name_nonce_b64: string | null;
   participants: DmParticipant[];
+  disappearing_ttl_seconds?: number | null;
+  retention_mode?: string;
 }
 
 export interface BotCommandInvocation {
@@ -1378,8 +1386,12 @@ function parseButtonArray(raw: unknown): CanonicalActionButton[] {
   return out;
 }
 
-export function parseMessageEnvelope(plaintext: Uint8Array): MessageEnvelope {
-  const text = utf8Decode(plaintext);
+export function parseMessageEnvelope(
+  plaintext: Uint8Array,
+  options: { unpad?: boolean } = {},
+): MessageEnvelope {
+  const unpad = options.unpad ?? true;
+  const text = utf8Decode(unpad ? unpadMessagePayload(plaintext) : plaintext);
   try {
     const parsed = JSON.parse(text) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -2993,11 +3005,47 @@ export function parsePhase14WsEvent(
 export const PHASE145_WS_EVENTS = ["retention_updated", "messages_expired"] as const;
 export type Phase145WsEventType = (typeof PHASE145_WS_EVENTS)[number];
 
-export type RetentionMode = "persistent" | "disappearing";
+export const PHASE165_WS_EVENTS = ["dm_server_purged"] as const;
+export type Phase165WsEventType = (typeof PHASE165_WS_EVENTS)[number];
+
+export type RetentionMode = "persistent" | "archive" | "disappearing" | "delete_on_delivery";
 export const VALID_RETENTION_MODES: ReadonlySet<string> = new Set([
   "persistent",
+  "archive",
   "disappearing",
+  "delete_on_delivery",
 ]);
+
+export type ParsedPhase165WsEvent = {
+  type: "dm_server_purged";
+  message_ids: string[];
+  channel_id?: string;
+  dm_id?: string;
+};
+
+export function parsePhase165WsEvent(
+  frame: Record<string, any>,
+): ParsedPhase165WsEvent | null {
+  if (frame?.type !== "dm_server_purged") return null;
+  const payload =
+    frame.payload && typeof frame.payload === "object"
+      ? (frame.payload as Record<string, any>)
+      : frame;
+  const messageIds = Array.isArray(payload.message_ids)
+    ? payload.message_ids.map((m: unknown) => String(m).trim().toLowerCase())
+    : [];
+  const result: ParsedPhase165WsEvent = {
+    type: "dm_server_purged",
+    message_ids: messageIds,
+  };
+  if (payload.channel_id !== undefined && payload.channel_id !== null) {
+    result.channel_id = String(payload.channel_id).trim().toLowerCase();
+  }
+  if (payload.dm_id !== undefined && payload.dm_id !== null) {
+    result.dm_id = String(payload.dm_id).trim().toLowerCase();
+  }
+  return result;
+}
 
 export type ParsedPhase145WsEvent =
   | {

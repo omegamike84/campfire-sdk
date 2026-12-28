@@ -104,6 +104,29 @@ ARGON2_SALT_LEN: Final[int] = 16
 
 _ZERO_X25519_BYTES: Final[bytes] = b"\x00" * X25519_SS_LEN
 
+# Phase 16.5 — Bucketed Ciphertext Padding (cf_pad_v1) & Deniable 1:1 DMs
+CF_PAD_MAGIC: Final[bytes] = b"CFP1"
+CF_PAD_HEADER_LEN: Final[int] = 8  # 4B magic + 4B big-endian uint32 payload_len
+CF_PAD_VERSION: Final[int] = 1
+MESSAGE_PAD_BUCKETS: Final[tuple[int, ...]] = (
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65520,
+)
+MAX_MESSAGE_PAD_PLAINTEXT: Final[int] = 65520 - CF_PAD_HEADER_LEN  # 65512 B (<= 65536 w/ tag)
+ATTACHMENT_SMALL_BUCKETS: Final[tuple[int, ...]] = (4096, 16384, 65536)
+ATTACHMENT_BLOCK_SIZE: Final[int] = 65536
+
+CAPABILITY_DENIABLE_DM: Final[str] = "deniable_dm_v1"
+CAPABILITY_CF_PAD: Final[str] = "cf_pad_v1"
+CAPABILITY_DM_DELETE_ON_DELIVERY: Final[str] = "dm_delete_on_delivery"
+
 # Domain Separation Labels
 KEM_HKDF_SALT: Final[bytes] = b"campfire-hybrid-kem-v1"
 OBJ_KEY_INFO_PREFIX: Final[bytes] = b"campfire-obj-key-v1:"
@@ -1521,6 +1544,138 @@ def aead_decrypt(key: bytes, nonce: bytes, ciphertext: bytes, aad: bytes = b"") 
         raise DecryptionError("AES-256-GCM authentication failed") from exc
 
 
+def has_cf_pad_magic(data: bytes | bytearray) -> bool:
+    """Return True if ``data`` starts with the 4-byte ``CFP1`` padding magic."""
+    return len(data) >= len(CF_PAD_MAGIC) and bytes(data[:4]) == CF_PAD_MAGIC
+
+
+def select_message_pad_bucket(payload_len: int) -> int:
+    """Pick the smallest ``cf_pad_v1`` message bucket holding header + payload."""
+    if isinstance(payload_len, bool) or not isinstance(payload_len, int) or payload_len < 0:
+        raise ValueError(f"payload_len must be a non-negative integer, got {payload_len!r}")
+    needed = CF_PAD_HEADER_LEN + payload_len
+    for bucket in MESSAGE_PAD_BUCKETS:
+        if needed <= bucket:
+            return bucket
+    raise ValueError(
+        f"Message payload ({payload_len} B) exceeds cf_pad_v1 max plaintext "
+        f"({MAX_MESSAGE_PAD_PLAINTEXT} B)"
+    )
+
+
+def pad_message_payload(raw: bytes | bytearray) -> bytes:
+    """Pad raw message plaintext into a ``cf_pad_v1`` power-of-two bucket."""
+    raw_bytes = bytes(raw)
+    bucket = select_message_pad_bucket(len(raw_bytes))
+    pad_len = bucket - CF_PAD_HEADER_LEN - len(raw_bytes)
+    return CF_PAD_MAGIC + struct.pack(">I", len(raw_bytes)) + raw_bytes + (b"\x00" * pad_len)
+
+
+def unpad_message_payload(data: bytes | bytearray) -> bytes:
+    """Unpad a ``cf_pad_v1`` message payload; pass legacy non-CFP1 bytes through unchanged."""
+    raw = bytes(data)
+    if not has_cf_pad_magic(raw):
+        return raw
+    if len(raw) < CF_PAD_HEADER_LEN:
+        raise DecryptionError("Truncated cf_pad_v1 message header")
+    if len(raw) not in MESSAGE_PAD_BUCKETS:
+        raise DecryptionError(f"Invalid cf_pad_v1 message bucket size: {len(raw)}")
+    payload_len = struct.unpack(">I", raw[4:8])[0]
+    if CF_PAD_HEADER_LEN + payload_len > len(raw):
+        raise DecryptionError(
+            f"cf_pad_v1 message payload_len ({payload_len}) exceeds bucket ({len(raw)})"
+        )
+    expected_bucket = select_message_pad_bucket(payload_len)
+    if len(raw) != expected_bucket:
+        raise DecryptionError(
+            f"Non-minimal cf_pad_v1 message bucket: got {len(raw)}, "
+            f"expected {expected_bucket} for payload_len {payload_len}"
+        )
+    pad_or = 0
+    for b in raw[CF_PAD_HEADER_LEN + payload_len :]:
+        pad_or |= b
+    if pad_or != 0:
+        raise DecryptionError("Non-zero padding byte detected in cf_pad_v1 message")
+    return raw[CF_PAD_HEADER_LEN : CF_PAD_HEADER_LEN + payload_len]
+
+
+def select_attachment_pad_bucket(
+    payload_len: int,
+    max_plaintext_bytes: int | None = None,
+) -> int:
+    """Pick the smallest ``cf_pad_v1`` attachment/preview bucket."""
+    if isinstance(payload_len, bool) or not isinstance(payload_len, int) or payload_len < 0:
+        raise ValueError(f"payload_len must be a non-negative integer, got {payload_len!r}")
+    needed = CF_PAD_HEADER_LEN + payload_len
+    if max_plaintext_bytes is not None:
+        if (
+            isinstance(max_plaintext_bytes, bool)
+            or not isinstance(max_plaintext_bytes, int)
+            or max_plaintext_bytes < CF_PAD_HEADER_LEN
+        ):
+            raise ValueError(f"Invalid max_plaintext_bytes: {max_plaintext_bytes!r}")
+        if needed > max_plaintext_bytes:
+            raise ValueError(
+                f"Attachment payload ({payload_len} B + {CF_PAD_HEADER_LEN} B header) "
+                f"exceeds max_plaintext_bytes ({max_plaintext_bytes})"
+            )
+    bucket: int | None = None
+    for small in ATTACHMENT_SMALL_BUCKETS:
+        if needed <= small:
+            bucket = small
+            break
+    if bucket is None:
+        blocks = (needed + ATTACHMENT_BLOCK_SIZE - 1) // ATTACHMENT_BLOCK_SIZE
+        bucket = blocks * ATTACHMENT_BLOCK_SIZE
+    if max_plaintext_bytes is not None and bucket > max_plaintext_bytes:
+        bucket = max_plaintext_bytes
+    return bucket
+
+
+def pad_attachment_payload(
+    raw: bytes | bytearray,
+    *,
+    max_plaintext_bytes: int | None = None,
+) -> bytes:
+    """Pad raw attachment/preview bytes into a ``cf_pad_v1`` bucket."""
+    raw_bytes = bytes(raw)
+    bucket = select_attachment_pad_bucket(len(raw_bytes), max_plaintext_bytes=max_plaintext_bytes)
+    pad_len = bucket - CF_PAD_HEADER_LEN - len(raw_bytes)
+    return CF_PAD_MAGIC + struct.pack(">I", len(raw_bytes)) + raw_bytes + (b"\x00" * pad_len)
+
+
+def unpad_attachment_payload(
+    data: bytes | bytearray,
+    *,
+    max_plaintext_bytes: int | None = None,
+) -> bytes:
+    """Strictly unpad a ``cf_pad_v1`` attachment/preview frame (fail-closed)."""
+    raw = bytes(data)
+    if len(raw) < CF_PAD_HEADER_LEN:
+        raise DecryptionError("Truncated cf_pad_v1 attachment header")
+    if not hmac.compare_digest(raw[:4], CF_PAD_MAGIC):
+        raise DecryptionError("Invalid cf_pad_v1 attachment magic")
+    payload_len = struct.unpack(">I", raw[4:8])[0]
+    if CF_PAD_HEADER_LEN + payload_len > len(raw):
+        raise DecryptionError(
+            f"cf_pad_v1 attachment payload_len ({payload_len}) exceeds frame ({len(raw)})"
+        )
+    expected_bucket = select_attachment_pad_bucket(
+        payload_len, max_plaintext_bytes=max_plaintext_bytes
+    )
+    if len(raw) != expected_bucket:
+        raise DecryptionError(
+            f"Non-minimal cf_pad_v1 attachment bucket: got {len(raw)}, "
+            f"expected {expected_bucket} for payload_len {payload_len}"
+        )
+    pad_or = 0
+    for b in raw[CF_PAD_HEADER_LEN + payload_len :]:
+        pad_or |= b
+    if pad_or != 0:
+        raise DecryptionError("Non-zero padding byte detected in cf_pad_v1 attachment")
+    return raw[CF_PAD_HEADER_LEN : CF_PAD_HEADER_LEN + payload_len]
+
+
 def encrypt_message(
     *,
     cek: bytes,
@@ -1531,12 +1686,14 @@ def encrypt_message(
     plaintext: bytes,
     reply_to_id: str | bytes | None = None,
     nonce: bytes | None = None,
+    pad: bool = False,
 ) -> EncryptedMessage:
     """Encrypt a message payload using per-object HKDF key and canonical message AAD."""
     actual_nonce = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
     k_obj = derive_object_key(cek, actual_nonce, obj_uuid)
     aad = build_message_aad(channel_id, obj_uuid, author_id, epoch, reply_to_id)
-    ct = aead_encrypt(k_obj, actual_nonce, plaintext, aad)
+    pt_bytes = pad_message_payload(plaintext) if pad else plaintext
+    ct = aead_encrypt(k_obj, actual_nonce, pt_bytes, aad)
     return EncryptedMessage(nonce=actual_nonce, ciphertext=ct, aad=aad)
 
 
@@ -1554,7 +1711,7 @@ def decrypt_message(
     """Decrypt a message payload using per-object HKDF key and canonical message AAD."""
     k_obj = derive_object_key(cek, nonce, obj_uuid)
     aad = build_message_aad(channel_id, obj_uuid, author_id, epoch, reply_to_id)
-    return aead_decrypt(k_obj, nonce, ciphertext, aad)
+    return unpad_message_payload(aead_decrypt(k_obj, nonce, ciphertext, aad))
 
 
 def sign_message(ik_sig_priv: bytes, aad: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
@@ -1580,12 +1737,14 @@ def encrypt_message_edit(
     epoch: int,
     plaintext: bytes,
     nonce: bytes | None = None,
+    pad: bool = False,
 ) -> EncryptedMessage:
     """Encrypt an edited message payload using canonical edit AAD."""
     actual_nonce = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
     k_obj = derive_object_key(cek, actual_nonce, message_id)
     aad = build_message_edit_aad(channel_id, message_id, author_id, epoch)
-    ct = aead_encrypt(k_obj, actual_nonce, plaintext, aad)
+    pt_bytes = pad_message_payload(plaintext) if pad else plaintext
+    ct = aead_encrypt(k_obj, actual_nonce, pt_bytes, aad)
     return EncryptedMessage(nonce=actual_nonce, ciphertext=ct, aad=aad)
 
 
@@ -1602,7 +1761,7 @@ def decrypt_message_edit(
     """Decrypt an edited message payload using canonical edit AAD."""
     k_obj = derive_object_key(cek, nonce, message_id)
     aad = build_message_edit_aad(channel_id, message_id, author_id, epoch)
-    return aead_decrypt(k_obj, nonce, ciphertext, aad)
+    return unpad_message_payload(aead_decrypt(k_obj, nonce, ciphertext, aad))
 
 
 def sign_message_edit(ik_sig_priv: bytes, aad: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
@@ -2651,6 +2810,7 @@ class EncryptedAttachment:
     nonce: bytes
     sha384: str
     aad: bytes
+    pad_v: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -3143,8 +3303,14 @@ def encrypt_attachment_blob(
     file_key: bytes | None = None,
     nonce: bytes | None = None,
     is_preview: bool = False,
+    pad: bool = False,
+    max_plaintext_bytes: int | None = None,
 ) -> EncryptedAttachment:
-    """Encrypt an attachment or preview blob with AES-256-GCM + SHA-384 digest."""
+    """Encrypt an attachment or preview blob with AES-256-GCM + SHA-384 digest.
+
+    When ``pad=True``, computes ``sha384`` over the raw unpadded bytes, pads with
+    ``cf_pad_v1``, and records ``pad_v=1`` on the returned object.
+    """
     key = file_key if file_key is not None else os.urandom(AES256GCM_KEY_LEN)
     iv = nonce if nonce is not None else os.urandom(AES256GCM_NONCE_LEN)
     if len(key) != AES256GCM_KEY_LEN:
@@ -3152,14 +3318,20 @@ def encrypt_attachment_blob(
     if len(iv) != AES256GCM_NONCE_LEN:
         raise ValueError(f"nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(iv)}")
     aad = build_attachment_aad(channel_id, attachment_id, is_preview=is_preview)
-    ct = aead_encrypt(key, iv, plaintext, aad)
     digest_hex = hashlib.sha384(plaintext).hexdigest()
+    to_encrypt = (
+        pad_attachment_payload(plaintext, max_plaintext_bytes=max_plaintext_bytes)
+        if pad
+        else plaintext
+    )
+    ct = aead_encrypt(key, iv, to_encrypt, aad)
     return EncryptedAttachment(
         ciphertext=ct,
         file_key=key,
         nonce=iv,
         sha384=digest_hex,
         aad=aad,
+        pad_v=CF_PAD_VERSION if pad else 0,
     )
 
 
@@ -3172,6 +3344,8 @@ def decrypt_attachment_blob(
     nonce: bytes,
     expected_sha384: str | None = None,
     is_preview: bool = False,
+    pad_v: int = 0,
+    max_plaintext_bytes: int | None = None,
 ) -> bytes:
     """Decrypt an attachment blob and verify its constant-time SHA-384 digest."""
     if len(ciphertext) < AES256GCM_TAG_LEN:
@@ -3180,8 +3354,15 @@ def decrypt_attachment_blob(
         raise DecryptionError(f"file_key must be {AES256GCM_KEY_LEN} bytes")
     if len(nonce) != AES256GCM_NONCE_LEN:
         raise DecryptionError(f"nonce must be {AES256GCM_NONCE_LEN} bytes")
+    if pad_v not in (0, CF_PAD_VERSION):
+        raise DecryptionError(f"Unsupported attachment pad_v: {pad_v!r}")
     aad = build_attachment_aad(channel_id, attachment_id, is_preview=is_preview)
-    plaintext = aead_decrypt(file_key, nonce, ciphertext, aad)
+    decrypted = aead_decrypt(file_key, nonce, ciphertext, aad)
+    plaintext = (
+        unpad_attachment_payload(decrypted, max_plaintext_bytes=max_plaintext_bytes)
+        if pad_v == CF_PAD_VERSION
+        else decrypted
+    )
     if expected_sha384 is not None:
         exp = expected_sha384.strip().lower()
         if not _HEX_SHA384_LOWER_RE.fullmatch(exp):

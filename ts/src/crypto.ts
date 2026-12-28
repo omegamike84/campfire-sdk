@@ -152,6 +152,44 @@ export const RECOVERY_RESET_SIG_DOMAIN_V2 = Buffer.from("campfire-recovery-reset
 export const CEK_ENVELOPE_AAD_PREFIX = Buffer.from("campfire-cek-env-aad-v1|", "utf8");
 export const CEK_ENVELOPE_SIG_DOMAIN = Buffer.from("campfire-cek-env-sig-v1|", "utf8");
 import type { ServerCard, VerifiedServerCard } from "./models.ts";
+import {
+  ATTACHMENT_BLOCK_SIZE,
+  ATTACHMENT_SMALL_BUCKETS,
+  CAPABILITY_CF_PAD,
+  CAPABILITY_DENIABLE_DM,
+  CAPABILITY_DM_DELETE_ON_DELIVERY,
+  CF_PAD_HEADER_LEN,
+  CF_PAD_MAGIC,
+  CF_PAD_VERSION,
+  MAX_MESSAGE_PAD_PLAINTEXT,
+  MESSAGE_PAD_BUCKETS,
+  hasCfPadMagic,
+  padAttachmentPayload,
+  padMessagePayload,
+  selectAttachmentPadBucket,
+  selectMessagePadBucket,
+  unpadAttachmentPayload,
+  unpadMessagePayload,
+} from "./privacy.ts";
+export {
+  ATTACHMENT_BLOCK_SIZE,
+  ATTACHMENT_SMALL_BUCKETS,
+  CAPABILITY_CF_PAD,
+  CAPABILITY_DENIABLE_DM,
+  CAPABILITY_DM_DELETE_ON_DELIVERY,
+  CF_PAD_HEADER_LEN,
+  CF_PAD_MAGIC,
+  CF_PAD_VERSION,
+  MAX_MESSAGE_PAD_PLAINTEXT,
+  MESSAGE_PAD_BUCKETS,
+  hasCfPadMagic,
+  padAttachmentPayload,
+  padMessagePayload,
+  selectAttachmentPadBucket,
+  selectMessagePadBucket,
+  unpadAttachmentPayload,
+  unpadMessagePayload,
+};
 
 export const FED_S2S_SIG_DOMAIN = Buffer.from("campfire-fed-s2s-v1|", "utf8");
 export const GUEST_PASSPORT_SIG_DOMAIN = Buffer.from("campfire-guest-passport-v1|", "utf8");
@@ -893,6 +931,7 @@ export function encryptMessage(params: {
   plaintext: Uint8Array;
   replyToId?: string | null;
   nonce?: Uint8Array;
+  pad?: boolean;
 }): EncryptedMessage {
   const actualNonce = params.nonce
     ? Buffer.from(params.nonce)
@@ -905,7 +944,8 @@ export function encryptMessage(params: {
     params.epoch,
     params.replyToId,
   );
-  const ciphertext = aeadEncrypt(kObj, actualNonce, params.plaintext, aad);
+  const ptBytes = params.pad ? padMessagePayload(params.plaintext) : params.plaintext;
+  const ciphertext = aeadEncrypt(kObj, actualNonce, ptBytes, aad);
   return { nonce: actualNonce, ciphertext, aad };
 }
 
@@ -927,7 +967,7 @@ export function decryptMessage(params: {
     params.epoch,
     params.replyToId,
   );
-  return aeadDecrypt(kObj, params.nonce, params.ciphertext, aad);
+  return Buffer.from(unpadMessagePayload(aeadDecrypt(kObj, params.nonce, params.ciphertext, aad)));
 }
 
 export function signMessage(
@@ -962,6 +1002,7 @@ export function encryptMessageEdit(params: {
   epoch: number;
   plaintext: Uint8Array;
   nonce?: Uint8Array;
+  pad?: boolean;
 }): EncryptedMessage {
   const actualNonce = params.nonce
     ? Buffer.from(params.nonce)
@@ -973,7 +1014,8 @@ export function encryptMessageEdit(params: {
     params.authorId,
     params.epoch,
   );
-  const ciphertext = aeadEncrypt(kObj, actualNonce, params.plaintext, aad);
+  const ptBytes = params.pad ? padMessagePayload(params.plaintext) : params.plaintext;
+  const ciphertext = aeadEncrypt(kObj, actualNonce, ptBytes, aad);
   return { nonce: actualNonce, ciphertext, aad };
 }
 
@@ -2180,6 +2222,7 @@ export interface EncryptedAttachment {
   nonce: Buffer;
   sha384: string;
   aad: Buffer;
+  padV?: number;
 }
 
 export interface EncryptedP2pSignal {
@@ -2812,6 +2855,8 @@ export function encryptAttachmentBlob(params: {
   fileKey?: Uint8Array;
   nonce?: Uint8Array;
   isPreview?: boolean;
+  pad?: boolean;
+  maxPlaintextBytes?: number | null;
 }): EncryptedAttachment {
   const key = params.fileKey
     ? Buffer.from(params.fileKey)
@@ -2826,9 +2871,12 @@ export function encryptAttachmentBlob(params: {
     throw new Error(`nonce must be ${AES256GCM_NONCE_LEN} bytes, got ${nonce.length}`);
   }
   const aad = buildAttachmentAad(params.channelId, params.attachmentId, params.isPreview ?? false);
-  const ciphertext = aeadEncrypt(key, nonce, params.plaintext, aad);
   const sha384 = nodeCrypto.createHash("sha384").update(params.plaintext).digest("hex");
-  return { ciphertext, fileKey: key, nonce, sha384, aad };
+  const toEncrypt = params.pad
+    ? padAttachmentPayload(params.plaintext, params.maxPlaintextBytes)
+    : params.plaintext;
+  const ciphertext = aeadEncrypt(key, nonce, toEncrypt, aad);
+  return { ciphertext, fileKey: key, nonce, sha384, aad, padV: params.pad ? CF_PAD_VERSION : 0 };
 }
 
 export function decryptAttachmentBlob(params: {
@@ -2839,6 +2887,8 @@ export function decryptAttachmentBlob(params: {
   nonce: Uint8Array;
   expectedSha384?: string | null;
   isPreview?: boolean;
+  padV?: number;
+  maxPlaintextBytes?: number | null;
 }): Buffer {
   if (params.ciphertext.length < AES256GCM_TAG_LEN) {
     throw new DecryptionError("Encrypted attachment shorter than 16-byte GCM tag");
@@ -2849,8 +2899,16 @@ export function decryptAttachmentBlob(params: {
   if (params.nonce.length !== AES256GCM_NONCE_LEN) {
     throw new DecryptionError(`nonce must be ${AES256GCM_NONCE_LEN} bytes`);
   }
+  const padV = params.padV ?? 0;
+  if (padV !== 0 && padV !== CF_PAD_VERSION) {
+    throw new DecryptionError(`Unsupported attachment padV: ${String(padV)}`);
+  }
   const aad = buildAttachmentAad(params.channelId, params.attachmentId, params.isPreview ?? false);
-  const plaintext = aeadDecrypt(params.fileKey, params.nonce, params.ciphertext, aad);
+  const decrypted = aeadDecrypt(params.fileKey, params.nonce, params.ciphertext, aad);
+  const plaintext =
+    padV === CF_PAD_VERSION
+      ? Buffer.from(unpadAttachmentPayload(decrypted, params.maxPlaintextBytes))
+      : decrypted;
   if (params.expectedSha384 !== undefined && params.expectedSha384 !== null) {
     const exp = params.expectedSha384.trim().toLowerCase();
     if (!HEX_SHA384_LOWER_RE.test(exp)) {
