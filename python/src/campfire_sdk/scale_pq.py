@@ -48,6 +48,7 @@ from campfire_sdk.crypto import (
     HYBRID_SIG_PUB_LEN,
     CampfireCryptoError,
     DecryptionError,
+    _zero_bytearray,
     aead_decrypt,
     aead_encrypt,
     b64_decode,
@@ -701,6 +702,10 @@ def create_treekem_commit(
             raise ValueError(f"leaf_secret must be {AES256GCM_KEY_LEN} bytes")
         curr_secret = bytes(leaf_secret)
 
+    # Note: CPython `bytes` returned by underlying crypto primitives are immutable
+    # and cannot be overwritten in-place; we mirror intermediate secrets into mutable
+    # `bytearray` buffers and zeroize those before returning or on error.
+    curr_secret_buf = bytearray(curr_secret)
     dirty = _dirty_nodes_for_removals(sorted(removed_set), leaf_count)
 
     updated_nodes: list[dict[str, Any]] = []
@@ -708,59 +713,78 @@ def create_treekem_commit(
     new_node_pubs: dict[int, bytes] = {}
     new_node_privs: dict[int, bytes] = {}
 
-    child = updater_node_idx
-    while child > 0:
-        u = treekem_parent(child)
-        sib = treekem_sibling(child)
+    try:
+        child = updater_node_idx
+        while child > 0:
+            u = treekem_parent(child)
+            sib = treekem_sibling(child)
 
-        curr_secret = _derive_path_secret(curr_secret, ch_norm, epoch, u)
+            next_secret = _derive_path_secret(bytes(curr_secret_buf), ch_norm, epoch, u)
+            _zero_bytearray(curr_secret_buf)
+            curr_secret_buf = bytearray(next_secret)
 
-        # Generate fresh Hybrid X25519 + ML-KEM-768 keypair for ancestor node u.
-        kp = kem_keygen()
-        new_node_pubs[u] = kp.public_key
-        new_node_privs[u] = kp.private_key
+            # Generate fresh Hybrid X25519 + ML-KEM-768 keypair for ancestor node u.
+            kp = kem_keygen()
+            new_node_pubs[u] = kp.public_key
+            new_node_privs[u] = kp.private_key
 
-        enc_key = _derive_node_priv_key(curr_secret)
-        nonce = os.urandom(AES256GCM_NONCE_LEN)
-        enc_priv = nonce + aead_encrypt(
-            enc_key, nonce, kp.private_key, _node_priv_aad(ch_norm, epoch, u)
-        )
-        updated_nodes.append(
-            {
-                "node_idx": u,
-                "node_pub_b64": b64_encode(kp.public_key),
-                "encrypted_node_priv_b64": b64_encode(enc_priv),
-            }
-        )
-
-        targets = resolve_copath_node(
-            sib, leaf_count=leaf_count, node_pubs=state.node_pubs, dirty_nodes=dirty
-        )
-        for target in targets:
-            target_pub = state.node_pubs[target]
-            kem_ct, kem_ss = kem_encapsulate(target_pub)
-            wrap_key = hkdf_sha384(
-                ikm=kem_ss, salt=b"", info=TREEKEM_WRAP_INFO, length=AES256GCM_KEY_LEN
-            )
-            wrap_nonce = os.urandom(AES256GCM_NONCE_LEN)
-            wrapped_secret = wrap_nonce + aead_encrypt(
-                wrap_key,
-                wrap_nonce,
-                curr_secret,
-                _wrap_aad(ch_norm, epoch, u, target),
-            )
-            copath_ciphertexts.append(
+            enc_key_buf = bytearray(_derive_node_priv_key(bytes(curr_secret_buf)))
+            try:
+                nonce = os.urandom(AES256GCM_NONCE_LEN)
+                enc_priv = nonce + aead_encrypt(
+                    bytes(enc_key_buf), nonce, kp.private_key, _node_priv_aad(ch_norm, epoch, u)
+                )
+            finally:
+                _zero_bytearray(enc_key_buf)
+            updated_nodes.append(
                 {
                     "node_idx": u,
-                    "target_node_idx": target,
-                    "kem_ciphertext_b64": b64_encode(kem_ct),
-                    "wrapped_path_secret_b64": b64_encode(wrapped_secret),
+                    "node_pub_b64": b64_encode(kp.public_key),
+                    "encrypted_node_priv_b64": b64_encode(enc_priv),
                 }
             )
 
-        child = u
+            targets = resolve_copath_node(
+                sib, leaf_count=leaf_count, node_pubs=state.node_pubs, dirty_nodes=dirty
+            )
+            for target in targets:
+                target_pub = state.node_pubs[target]
+                kem_ct, kem_ss = kem_encapsulate(target_pub)
+                kem_ss_buf = bytearray(kem_ss)
+                wrap_key_buf = bytearray()
+                try:
+                    wrap_key_buf = bytearray(
+                        hkdf_sha384(
+                            ikm=bytes(kem_ss_buf),
+                            salt=b"",
+                            info=TREEKEM_WRAP_INFO,
+                            length=AES256GCM_KEY_LEN,
+                        )
+                    )
+                    wrap_nonce = os.urandom(AES256GCM_NONCE_LEN)
+                    wrapped_secret = wrap_nonce + aead_encrypt(
+                        bytes(wrap_key_buf),
+                        wrap_nonce,
+                        bytes(curr_secret_buf),
+                        _wrap_aad(ch_norm, epoch, u, target),
+                    )
+                finally:
+                    _zero_bytearray(kem_ss_buf)
+                    _zero_bytearray(wrap_key_buf)
+                copath_ciphertexts.append(
+                    {
+                        "node_idx": u,
+                        "target_node_idx": target,
+                        "kem_ciphertext_b64": b64_encode(kem_ct),
+                        "wrapped_path_secret_b64": b64_encode(wrapped_secret),
+                    }
+                )
 
-    cek = _derive_treekem_cek(curr_secret, ch_norm, epoch)
+            child = u
+
+        cek = _derive_treekem_cek(bytes(curr_secret_buf), ch_norm, epoch)
+    finally:
+        _zero_bytearray(curr_secret_buf)
 
     updated_nodes.sort(key=lambda item: item["node_idx"])
     copath_ciphertexts.sort(key=lambda item: (item["node_idx"], item["target_node_idx"]))
@@ -801,7 +825,26 @@ def create_treekem_commit(
     return commit_payload, cek, new_state
 
 
-def _validate_commit_structure(commit_payload: Mapping[str, Any]) -> bool:
+def _find_reinserted_removed_leaf_node(
+    removed_leaf_indices: Sequence[int],
+    updated_nodes: Sequence[Mapping[str, Any]],
+    leaf_count: int,
+) -> int | None:
+    """Return first leaf node index in both ``removed_leaf_indices`` and ``updated_nodes``."""
+    if not removed_leaf_indices:
+        return None
+    capacity = treekem_capacity(leaf_count)
+    removed_nodes = {(capacity - 1) + r for r in removed_leaf_indices}
+    for item in updated_nodes:
+        n_idx = item.get("node_idx")
+        if _is_strict_int(n_idx) and n_idx in removed_nodes:
+            return n_idx
+    return None
+
+
+def _validate_commit_structure(
+    commit_payload: Mapping[str, Any], *, check_removed_updates: bool = True
+) -> bool:
     if not isinstance(commit_payload, Mapping):
         return False
     ch = commit_payload.get("channel_id")
@@ -876,17 +919,23 @@ def _validate_commit_structure(commit_payload: Mapping[str, Any]) -> bool:
             ct.get("wrapped_path_secret_b64"), str
         ):
             return False
-    return True
+    return not (
+        check_removed_updates
+        and _find_reinserted_removed_leaf_node(removed, updated, leaf_count) is not None
+    )
 
 
-def verify_treekem_commit_sig(
+def _verify_treekem_commit_sig_internal(
     commit_payload: Mapping[str, Any],
     sender_ik_sig_pub: bytes,
+    *,
+    check_removed_updates: bool,
 ) -> bool:
-    """Verify a TreeKEM commit's structural invariants and single Hybrid signature."""
     if len(sender_ik_sig_pub) != HYBRID_SIG_PUB_LEN:
         return False
-    if not _validate_commit_structure(commit_payload):
+    if not _validate_commit_structure(
+        commit_payload, check_removed_updates=check_removed_updates
+    ):
         return False
     try:
         sig = b64_decode(commit_payload["sender_sig_b64"])
@@ -910,6 +959,16 @@ def verify_treekem_commit_sig(
     )
 
 
+def verify_treekem_commit_sig(
+    commit_payload: Mapping[str, Any],
+    sender_ik_sig_pub: bytes,
+) -> bool:
+    """Verify a TreeKEM commit's structural invariants and single Hybrid signature."""
+    return _verify_treekem_commit_sig_internal(
+        commit_payload, sender_ik_sig_pub, check_removed_updates=True
+    )
+
+
 def apply_treekem_commit(
     state: TreeKemState,
     commit_payload: Mapping[str, Any],
@@ -918,13 +977,19 @@ def apply_treekem_commit(
     verify_node_pub_binding: bool = True,
 ) -> tuple[bytes, TreeKemState]:
     """Verify and apply a TreeKEM commit for a remaining member, returning ``(cek, new_state)``."""
-    if not verify_treekem_commit_sig(commit_payload, sender_ik_sig_pub):
+    if not _verify_treekem_commit_sig_internal(
+        commit_payload, sender_ik_sig_pub, check_removed_updates=False
+    ):
         raise DecryptionError("TreeKEM commit signature verification failed")
 
     ch_norm = str(commit_payload["channel_id"]).strip().lower()
     if ch_norm != state.channel_id.strip().lower():
         raise DecryptionError("TreeKEM commit channel_id mismatch")
     epoch = int(commit_payload["epoch"])
+    if epoch <= state.epoch:
+        raise DecryptionError(
+            f"TreeKEM commit epoch {epoch} must be greater than current epoch {state.epoch}"
+        )
     leaf_count = int(commit_payload["leaf_count"])
     removed_list = [int(i) for i in commit_payload["removed_leaf_indices"]]
 
@@ -932,6 +997,14 @@ def apply_treekem_commit(
         raise DecryptionError("TreeKemState.own_leaf_idx is required to apply commit")
     if state.own_leaf_idx in removed_list:
         raise DecryptionError(f"Leaf {state.own_leaf_idx} was removed in epoch {epoch}")
+
+    reinserted_node = _find_reinserted_removed_leaf_node(
+        removed_list, commit_payload["updated_nodes"], leaf_count
+    )
+    if reinserted_node is not None:
+        raise DecryptionError(
+            f"TreeKEM commit cannot re-insert removed leaf node {reinserted_node}"
+        )
 
     updated_by_idx: dict[int, tuple[bytes, bytes]] = {}
     updated_pubs: dict[int, bytes] = {}
@@ -979,42 +1052,71 @@ def apply_treekem_commit(
         raise DecryptionError("Invalid TreeKEM wrapped_path_secret length")
 
     # Single O(1) Hybrid-KEM decapsulation + AES-GCM decrypt.
+    # Mirror intermediate secrets into mutable bytearrays and zeroize on exit
+    # (note: CPython immutable `bytes` returned by crypto primitives cannot be wiped in-place).
     target_priv = state.node_privs[target]
     target_pub = state.node_pubs.get(target)
-    kem_ss = kem_decapsulate(target_priv, kem_ct, target_pub)
-    wrap_key = hkdf_sha384(ikm=kem_ss, salt=b"", info=TREEKEM_WRAP_INFO, length=AES256GCM_KEY_LEN)
-    w_nonce = wrapped_secret[:AES256GCM_NONCE_LEN]
-    w_ct = wrapped_secret[AES256GCM_NONCE_LEN:]
-    curr_secret = aead_decrypt(wrap_key, w_nonce, w_ct, _wrap_aad(ch_norm, epoch, u, target))
-    if len(curr_secret) != AES256GCM_KEY_LEN:
-        raise DecryptionError(f"Unexpected TreeKEM path_secret length: {len(curr_secret)}")
+    kem_ss_buf = bytearray(kem_decapsulate(target_priv, kem_ct, target_pub))
+    wrap_key_buf = bytearray()
+    curr_secret_buf = bytearray()
+    try:
+        wrap_key_buf = bytearray(
+            hkdf_sha384(
+                ikm=bytes(kem_ss_buf),
+                salt=b"",
+                info=TREEKEM_WRAP_INFO,
+                length=AES256GCM_KEY_LEN,
+            )
+        )
+        w_nonce = wrapped_secret[:AES256GCM_NONCE_LEN]
+        w_ct = wrapped_secret[AES256GCM_NONCE_LEN:]
+        curr_secret_buf = bytearray(
+            aead_decrypt(bytes(wrap_key_buf), w_nonce, w_ct, _wrap_aad(ch_norm, epoch, u, target))
+        )
+    finally:
+        _zero_bytearray(kem_ss_buf)
+        _zero_bytearray(wrap_key_buf)
+
+    if len(curr_secret_buf) != AES256GCM_KEY_LEN:
+        _zero_bytearray(curr_secret_buf)
+        raise DecryptionError(f"Unexpected TreeKEM path_secret length: {len(curr_secret_buf)}")
 
     # Advance O(log D) HKDF steps from u up to root 0 and decrypt ancestor node privkeys.
     new_node_privs: dict[int, bytes] = {}
-    curr = u
-    while True:
-        if curr in updated_by_idx:
-            pub, enc_priv = updated_by_idx[curr]
-            enc_key = _derive_node_priv_key(curr_secret)
-            p_nonce = enc_priv[:AES256GCM_NONCE_LEN]
-            p_ct = enc_priv[AES256GCM_NONCE_LEN:]
-            node_priv = aead_decrypt(
-                enc_key, p_nonce, p_ct, _node_priv_aad(ch_norm, epoch, curr)
-            )
-            if len(node_priv) != HYBRID_KEM_PRIV_LEN:
-                raise DecryptionError(f"Invalid decrypted node_priv length at node {curr}")
-            if verify_node_pub_binding and not hmac.compare_digest(
-                kem_public_from_private(node_priv), pub
-            ):
-                raise DecryptionError(f"Decrypted node_priv does not match node_pub at node {curr}")
-            new_node_privs[curr] = node_priv
+    try:
+        curr = u
+        while True:
+            if curr in updated_by_idx:
+                pub, enc_priv = updated_by_idx[curr]
+                enc_key_buf = bytearray(_derive_node_priv_key(bytes(curr_secret_buf)))
+                try:
+                    p_nonce = enc_priv[:AES256GCM_NONCE_LEN]
+                    p_ct = enc_priv[AES256GCM_NONCE_LEN:]
+                    node_priv = aead_decrypt(
+                        bytes(enc_key_buf), p_nonce, p_ct, _node_priv_aad(ch_norm, epoch, curr)
+                    )
+                finally:
+                    _zero_bytearray(enc_key_buf)
+                if len(node_priv) != HYBRID_KEM_PRIV_LEN:
+                    raise DecryptionError(f"Invalid decrypted node_priv length at node {curr}")
+                if verify_node_pub_binding and not hmac.compare_digest(
+                    kem_public_from_private(node_priv), pub
+                ):
+                    raise DecryptionError(
+                        f"Decrypted node_priv does not match node_pub at node {curr}"
+                    )
+                new_node_privs[curr] = node_priv
 
-        if curr == 0:
-            break
-        curr = treekem_parent(curr)
-        curr_secret = _derive_path_secret(curr_secret, ch_norm, epoch, curr)
+            if curr == 0:
+                break
+            curr = treekem_parent(curr)
+            next_secret = _derive_path_secret(bytes(curr_secret_buf), ch_norm, epoch, curr)
+            _zero_bytearray(curr_secret_buf)
+            curr_secret_buf = bytearray(next_secret)
 
-    cek = _derive_treekem_cek(curr_secret, ch_norm, epoch)
+        cek = _derive_treekem_cek(bytes(curr_secret_buf), ch_norm, epoch)
+    finally:
+        _zero_bytearray(curr_secret_buf)
 
     new_state = _apply_blanking_and_updates(
         state,

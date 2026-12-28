@@ -833,50 +833,69 @@ export function createTreekemCommit(
   const newNodePubs = new Map<number, Buffer>();
   const newNodePrivs = new Map<number, Buffer>();
 
-  let child = updaterNodeIdx;
-  while (child > 0) {
-    const u = treekemParent(child);
-    const sib = treekemSibling(child);
+  let cek: Buffer;
+  try {
+    let child = updaterNodeIdx;
+    while (child > 0) {
+      const u = treekemParent(child);
+      const sib = treekemSibling(child);
 
-    currSecret = derivePathSecret(currSecret, chNorm, params.epoch, u);
-    const kp = kemKeygen();
-    newNodePubs.set(u, Buffer.from(kp.publicKey));
-    newNodePrivs.set(u, Buffer.from(kp.privateKey));
+      const nextSecret = derivePathSecret(currSecret, chNorm, params.epoch, u);
+      currSecret.fill(0);
+      currSecret = nextSecret;
+      const kp = kemKeygen();
+      newNodePubs.set(u, Buffer.from(kp.publicKey));
+      newNodePrivs.set(u, Buffer.from(kp.privateKey));
 
-    const encKey = deriveNodePrivKey(currSecret);
-    const nonce = nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
-    const encPriv = Buffer.concat([
-      nonce,
-      aeadEncrypt(encKey, nonce, kp.privateKey, nodePrivAad(chNorm, params.epoch, u)),
-    ]);
-    updatedNodes.push({
-      node_idx: u,
-      node_pub_b64: b64Encode(kp.publicKey),
-      encrypted_node_priv_b64: b64Encode(encPriv),
-    });
-
-    const targets = resolveCopathNode(sib, leafCount, state.nodePubs, dirty);
-    for (const target of targets) {
-      const targetPub = state.nodePubs.get(target)!;
-      const { kemCiphertext, sharedSecret } = kemEncapsulate(targetPub);
-      const wrapKey = hkdfSha384(sharedSecret, Buffer.alloc(0), TREEKEM_WRAP_INFO, AES256GCM_KEY_LEN);
-      const wrapNonce = nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
-      const wrappedSecret = Buffer.concat([
-        wrapNonce,
-        aeadEncrypt(wrapKey, wrapNonce, currSecret, wrapAad(chNorm, params.epoch, u, target)),
-      ]);
-      copathCiphertexts.push({
+      const encKey = deriveNodePrivKey(currSecret);
+      let encPriv: Buffer;
+      try {
+        const nonce = nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+        encPriv = Buffer.concat([
+          nonce,
+          aeadEncrypt(encKey, nonce, kp.privateKey, nodePrivAad(chNorm, params.epoch, u)),
+        ]);
+      } finally {
+        encKey.fill(0);
+      }
+      updatedNodes.push({
         node_idx: u,
-        target_node_idx: target,
-        kem_ciphertext_b64: b64Encode(kemCiphertext),
-        wrapped_path_secret_b64: b64Encode(wrappedSecret),
+        node_pub_b64: b64Encode(kp.publicKey),
+        encrypted_node_priv_b64: b64Encode(encPriv),
       });
+
+      const targets = resolveCopathNode(sib, leafCount, state.nodePubs, dirty);
+      for (const target of targets) {
+        const targetPub = state.nodePubs.get(target)!;
+        const { kemCiphertext, sharedSecret } = kemEncapsulate(targetPub);
+        let wrapKey: Buffer | undefined;
+        let wrappedSecret: Buffer;
+        try {
+          wrapKey = hkdfSha384(sharedSecret, Buffer.alloc(0), TREEKEM_WRAP_INFO, AES256GCM_KEY_LEN);
+          const wrapNonce = nodeCrypto.randomBytes(AES256GCM_NONCE_LEN);
+          wrappedSecret = Buffer.concat([
+            wrapNonce,
+            aeadEncrypt(wrapKey, wrapNonce, currSecret, wrapAad(chNorm, params.epoch, u, target)),
+          ]);
+        } finally {
+          sharedSecret.fill(0);
+          wrapKey?.fill(0);
+        }
+        copathCiphertexts.push({
+          node_idx: u,
+          target_node_idx: target,
+          kem_ciphertext_b64: b64Encode(kemCiphertext),
+          wrapped_path_secret_b64: b64Encode(wrappedSecret),
+        });
+      }
+
+      child = u;
     }
 
-    child = u;
+    cek = deriveTreekemCek(currSecret, chNorm, params.epoch);
+  } finally {
+    currSecret.fill(0);
   }
-
-  const cek = deriveTreekemCek(currSecret, chNorm, params.epoch);
   updatedNodes.sort((a, b) => a.node_idx - b.node_idx);
   copathCiphertexts.sort((a, b) => a.node_idx - b.node_idx || a.target_node_idx - b.target_node_idx);
 
@@ -911,7 +930,26 @@ export function createTreekemCommit(
   return { commitPayload, cek, newState };
 }
 
-function validateCommitStructure(commitPayload: unknown): commitPayload is TreeKemCommitPayload {
+function findReinsertedRemovedLeafNode(
+  removedLeafIndices: number[],
+  updatedNodes: TreeKemUpdatedNode[],
+  leafCount: number,
+): number | null {
+  if (!removedLeafIndices.length) return null;
+  const capacity = treekemCapacity(leafCount);
+  const removedNodes = new Set<number>(removedLeafIndices.map((r) => capacity - 1 + r));
+  for (const item of updatedNodes) {
+    if (isStrictInt(item.node_idx) && removedNodes.has(item.node_idx)) {
+      return item.node_idx;
+    }
+  }
+  return null;
+}
+
+function validateCommitStructure(
+  commitPayload: unknown,
+  checkRemovedUpdates = true,
+): commitPayload is TreeKemCommitPayload {
   if (!commitPayload || typeof commitPayload !== "object" || Array.isArray(commitPayload)) {
     return false;
   }
@@ -970,15 +1008,26 @@ function validateCommitStructure(commitPayload: unknown): commitPayload is TreeK
       return false;
     }
   }
+  if (
+    checkRemovedUpdates &&
+    findReinsertedRemovedLeafNode(
+      c.removed_leaf_indices as number[],
+      c.updated_nodes as TreeKemUpdatedNode[],
+      c.leaf_count as number,
+    ) !== null
+  ) {
+    return false;
+  }
   return true;
 }
 
-export function verifyTreekemCommitSig(
+function verifyTreekemCommitSigInternal(
   commitPayload: unknown,
   senderIkSigPub: Uint8Array,
+  checkRemovedUpdates: boolean,
 ): boolean {
   if (senderIkSigPub.byteLength !== HYBRID_SIG_PUB_LEN) return false;
-  if (!validateCommitStructure(commitPayload)) return false;
+  if (!validateCommitStructure(commitPayload, checkRemovedUpdates)) return false;
   let sig: Buffer;
   try {
     sig = b64Decode(commitPayload.sender_sig_b64);
@@ -1000,6 +1049,13 @@ export function verifyTreekemCommitSig(
   return sigVerify(senderIkSigPub, sigPayload, sig, TREEKEM_COMMIT_SIG_DOMAIN);
 }
 
+export function verifyTreekemCommitSig(
+  commitPayload: unknown,
+  senderIkSigPub: Uint8Array,
+): boolean {
+  return verifyTreekemCommitSigInternal(commitPayload, senderIkSigPub, true);
+}
+
 export function applyTreekemCommit(
   state: TreeKemState,
   commitPayload: TreeKemCommitPayload,
@@ -1007,7 +1063,7 @@ export function applyTreekemCommit(
   options: { verifyNodePubBinding?: boolean } = {},
 ): { cek: Buffer; newState: TreeKemState } {
   const verifyBinding = options.verifyNodePubBinding ?? true;
-  if (!verifyTreekemCommitSig(commitPayload, senderIkSigPub)) {
+  if (!verifyTreekemCommitSigInternal(commitPayload, senderIkSigPub, false)) {
     throw new DecryptionError("TreeKEM commit signature verification failed");
   }
   const chNorm = commitPayload.channel_id.trim().toLowerCase();
@@ -1015,6 +1071,11 @@ export function applyTreekemCommit(
     throw new DecryptionError("TreeKEM commit channel_id mismatch");
   }
   const epoch = commitPayload.epoch;
+  if (epoch <= state.epoch) {
+    throw new DecryptionError(
+      `TreeKEM commit epoch ${epoch} must be greater than current epoch ${state.epoch}`,
+    );
+  }
   const leafCount = commitPayload.leaf_count;
   const removedList = commitPayload.removed_leaf_indices;
 
@@ -1023,6 +1084,16 @@ export function applyTreekemCommit(
   }
   if (removedList.includes(state.ownLeafIdx)) {
     throw new DecryptionError(`Leaf ${state.ownLeafIdx} was removed in epoch ${epoch}`);
+  }
+  const reinsertedNode = findReinsertedRemovedLeafNode(
+    removedList,
+    commitPayload.updated_nodes,
+    leafCount,
+  );
+  if (reinsertedNode !== null) {
+    throw new DecryptionError(
+      `TreeKEM commit cannot re-insert removed leaf node ${reinsertedNode}`,
+    );
   }
 
   const updatedByIdx = new Map<number, { pub: Buffer; encPriv: Buffer }>();
@@ -1082,46 +1153,68 @@ export function applyTreekemCommit(
   const targetPriv = state.nodePrivs.get(target)!;
   const targetPub = state.nodePubs.get(target);
   const kemSs = kemDecapsulate(targetPriv, kemCt, targetPub);
-  const wrapKey = hkdfSha384(kemSs, Buffer.alloc(0), TREEKEM_WRAP_INFO, AES256GCM_KEY_LEN);
-  const wNonce = wrappedSecret.subarray(0, AES256GCM_NONCE_LEN);
-  const wCt = wrappedSecret.subarray(AES256GCM_NONCE_LEN);
-  let currSecret = aeadDecrypt(wrapKey, wNonce, wCt, wrapAad(chNorm, epoch, u, target));
+  let wrapKey: Buffer | undefined;
+  let currSecret: Buffer;
+  try {
+    wrapKey = hkdfSha384(kemSs, Buffer.alloc(0), TREEKEM_WRAP_INFO, AES256GCM_KEY_LEN);
+    const wNonce = wrappedSecret.subarray(0, AES256GCM_NONCE_LEN);
+    const wCt = wrappedSecret.subarray(AES256GCM_NONCE_LEN);
+    currSecret = aeadDecrypt(wrapKey, wNonce, wCt, wrapAad(chNorm, epoch, u, target));
+  } finally {
+    kemSs.fill(0);
+    wrapKey?.fill(0);
+  }
   if (currSecret.byteLength !== AES256GCM_KEY_LEN) {
+    currSecret.fill(0);
     throw new DecryptionError(`Unexpected TreeKEM path_secret length: ${currSecret.byteLength}`);
   }
 
   const newNodePrivs = new Map<number, Buffer>();
-  let curr = u;
-  while (true) {
-    const upd = updatedByIdx.get(curr);
-    if (upd) {
-      const encKey = deriveNodePrivKey(currSecret);
-      const pNonce = upd.encPriv.subarray(0, AES256GCM_NONCE_LEN);
-      const pCt = upd.encPriv.subarray(AES256GCM_NONCE_LEN);
-      const nodePriv = aeadDecrypt(encKey, pNonce, pCt, nodePrivAad(chNorm, epoch, curr));
-      if (
-        nodePriv.byteLength !== HYBRID_KEM_PRIV_LEN &&
-        nodePriv.byteLength !== HYBRID_KEM_SEED_PRIV_LEN
-      ) {
-        throw new DecryptionError(`Invalid decrypted node_priv length at node ${curr}`);
-      }
-      if (verifyBinding) {
-        const derivedPub = kemPublicFromPrivate(nodePriv);
-        if (!nodeCrypto.timingSafeEqual(derivedPub, upd.pub)) {
-          throw new DecryptionError(
-            `Decrypted node_priv does not match node_pub at node ${curr}`,
-          );
+  let cek: Buffer;
+  try {
+    let curr = u;
+    while (true) {
+      const upd = updatedByIdx.get(curr);
+      if (upd) {
+        const encKey = deriveNodePrivKey(currSecret);
+        let nodePriv: Buffer;
+        try {
+          const pNonce = upd.encPriv.subarray(0, AES256GCM_NONCE_LEN);
+          const pCt = upd.encPriv.subarray(AES256GCM_NONCE_LEN);
+          nodePriv = aeadDecrypt(encKey, pNonce, pCt, nodePrivAad(chNorm, epoch, curr));
+        } finally {
+          encKey.fill(0);
         }
+        if (
+          nodePriv.byteLength !== HYBRID_KEM_PRIV_LEN &&
+          nodePriv.byteLength !== HYBRID_KEM_SEED_PRIV_LEN
+        ) {
+          nodePriv.fill(0);
+          throw new DecryptionError(`Invalid decrypted node_priv length at node ${curr}`);
+        }
+        if (verifyBinding) {
+          const derivedPub = kemPublicFromPrivate(nodePriv);
+          if (!nodeCrypto.timingSafeEqual(derivedPub, upd.pub)) {
+            nodePriv.fill(0);
+            throw new DecryptionError(
+              `Decrypted node_priv does not match node_pub at node ${curr}`,
+            );
+          }
+        }
+        newNodePrivs.set(curr, nodePriv);
       }
-      newNodePrivs.set(curr, nodePriv);
+
+      if (curr === 0) break;
+      curr = treekemParent(curr);
+      const nextSecret = derivePathSecret(currSecret, chNorm, epoch, curr);
+      currSecret.fill(0);
+      currSecret = nextSecret;
     }
 
-    if (curr === 0) break;
-    curr = treekemParent(curr);
-    currSecret = derivePathSecret(currSecret, chNorm, epoch, curr);
+    cek = deriveTreekemCek(currSecret, chNorm, epoch);
+  } finally {
+    currSecret.fill(0);
   }
-
-  const cek = deriveTreekemCek(currSecret, chNorm, epoch);
   const newState = applyBlankingAndUpdates(state, epoch, leafCount, removedList, updatedPubs);
   for (const [k, v] of newNodePrivs.entries()) {
     newState.nodePrivs.set(k, v);

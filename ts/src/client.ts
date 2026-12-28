@@ -5347,12 +5347,78 @@ export class CampfireClient {
     if (!envelopes.length) {
       throw new Error("envelopes must be non-empty");
     }
-    const merkleRootHex =
-      merkleRoot instanceof Uint8Array
-        ? Buffer.from(merkleRoot).toString("hex")
-        : merkleRoot.trim().toLowerCase();
-    const batchSigB64 =
-      batchSig instanceof Uint8Array ? crypto.b64Encode(batchSig) : batchSig.trim();
+
+    let rootBytes: Buffer;
+    if (merkleRoot instanceof Uint8Array) {
+      rootBytes = Buffer.from(merkleRoot);
+    } else if (typeof merkleRoot === "string") {
+      const cleaned = merkleRoot.trim();
+      rootBytes = /^[0-9a-fA-F]{96}$/.test(cleaned)
+        ? Buffer.from(cleaned, "hex")
+        : crypto.b64Decode(cleaned);
+    } else {
+      throw new TypeError("merkleRoot must be a 48-byte Uint8Array, 96-char hex string, or base64 string");
+    }
+    if (rootBytes.byteLength !== 48) {
+      throw new Error(`merkleRoot must decode to 48 bytes, got ${rootBytes.byteLength}`);
+    }
+    const wireMerkleRoot = crypto.b64Encode(rootBytes);
+
+    let wireBatchSig: string;
+    if (batchSig instanceof Uint8Array) {
+      wireBatchSig = crypto.b64Encode(batchSig);
+    } else if (typeof batchSig === "string") {
+      wireBatchSig = batchSig.trim();
+      if (!wireBatchSig) throw new Error("batchSig must be non-empty");
+    } else {
+      throw new TypeError("batchSig must be a Uint8Array or base64 string");
+    }
+
+    const wireEnvelopes = envelopes.map((env) => {
+      if (typeof env.recipient_device_id !== "string" || !env.recipient_device_id.trim()) {
+        throw new Error("Envelope missing non-empty recipient_device_id");
+      }
+      const kemRaw = env.kem_ciphertext ?? env.kem_ciphertext_b64;
+      if (kemRaw === undefined || kemRaw === null) {
+        throw new Error("Envelope missing kem_ciphertext / kem_ciphertext_b64");
+      }
+      const wrappedRaw = env.wrapped_cek ?? env.wrapped_cek_b64;
+      if (wrappedRaw === undefined || wrappedRaw === null) {
+        throw new Error("Envelope missing wrapped_cek / wrapped_cek_b64");
+      }
+      const wireKem =
+        kemRaw instanceof Uint8Array ? crypto.b64Encode(kemRaw) : String(kemRaw).trim();
+      const wireWrapped =
+        wrappedRaw instanceof Uint8Array ? crypto.b64Encode(wrappedRaw) : String(wrappedRaw).trim();
+      if (!wireKem || !wireWrapped) {
+        throw new Error("Envelope kem_ciphertext and wrapped_cek must be non-empty");
+      }
+      const item: Record<string, any> = {
+        recipient_device_id: env.recipient_device_id.trim().toLowerCase(),
+        kem_ciphertext: wireKem,
+        wrapped_cek: wireWrapped,
+      };
+      if (env.merkle_proof !== undefined && env.merkle_proof !== null) {
+        if (!Array.isArray(env.merkle_proof)) {
+          throw new Error("Envelope merkle_proof must be an array");
+        }
+        item.merkle_proof = env.merkle_proof.map((step: any) => {
+          if (!step || typeof step !== "object") {
+            throw new Error("Each merkle_proof step must be an object");
+          }
+          const hash = typeof step.hash === "string" ? step.hash.trim().toLowerCase() : "";
+          if (!/^[0-9a-f]{96}$/.test(hash)) {
+            throw new Error("merkle_proof step hash must be 96 hex characters");
+          }
+          if (step.side !== "L" && step.side !== "R") {
+            throw new Error(`merkle_proof step side must be 'L' or 'R', got ${String(step.side)}`);
+          }
+          return { hash, side: step.side };
+        });
+      }
+      return item;
+    });
+
     const raw = await this.request<Record<string, any>>(
       "POST",
       `/api/v1/channels/${encodeURIComponent(normCid)}/keys/envelopes`,
@@ -5361,10 +5427,10 @@ export class CampfireClient {
           mode: "merkle_batch",
           epoch,
           sender_device_id: normSender,
-          merkle_root_hex: merkleRootHex,
-          batch_sig_b64: batchSigB64,
+          merkle_root: wireMerkleRoot,
+          batch_sig: wireBatchSig,
           leaf_count: leafCount,
-          envelopes: envelopes.map((env) => ({ ...env })),
+          envelopes: wireEnvelopes,
         },
       },
     );
@@ -5390,10 +5456,104 @@ export class CampfireClient {
     if (!commitPayload || typeof commitPayload !== "object") {
       throw new Error("commitPayload must be an object");
     }
+    const epoch = commitPayload.epoch;
+    if (!Number.isInteger(epoch) || epoch < 1) {
+      throw new RangeError(`epoch must be an integer >= 1, got ${String(epoch)}`);
+    }
+    const senderRaw = commitPayload.sender_device_id;
+    if (typeof senderRaw !== "string" || !senderRaw.trim()) {
+      throw new Error("commitPayload missing non-empty sender_device_id");
+    }
+    const leafCount = commitPayload.leaf_count;
+    if (!Number.isInteger(leafCount) || leafCount < 1) {
+      throw new RangeError(`leaf_count must be an integer >= 1, got ${String(leafCount)}`);
+    }
+    const sigRaw = commitPayload.sender_sig_b64;
+    if (typeof sigRaw !== "string" || !sigRaw.trim()) {
+      throw new Error("commitPayload missing non-empty sender_sig_b64");
+    }
+    const rawRemoved = commitPayload.removed_leaf_indices ?? [];
+    if (!Array.isArray(rawRemoved)) {
+      throw new Error("removed_leaf_indices must be an array");
+    }
+    const removedLeafIndices = rawRemoved.map((idx) => {
+      if (!Number.isInteger(idx) || idx < 0) {
+        throw new RangeError(`Invalid removed_leaf_indices entry: ${String(idx)}`);
+      }
+      return idx as number;
+    });
+    const rawUpdated = commitPayload.updated_nodes ?? [];
+    if (!Array.isArray(rawUpdated)) {
+      throw new Error("updated_nodes must be an array");
+    }
+    const updatedNodes = rawUpdated.map((node: any) => {
+      if (!node || typeof node !== "object") {
+        throw new Error("Each updated_nodes entry must be an object");
+      }
+      if (!Number.isInteger(node.node_idx) || node.node_idx < 0) {
+        throw new RangeError(`Invalid updated_nodes node_idx: ${String(node.node_idx)}`);
+      }
+      if (typeof node.node_pub_b64 !== "string" || !node.node_pub_b64.trim()) {
+        throw new Error("updated_nodes entry missing non-empty node_pub_b64");
+      }
+      if (typeof node.encrypted_node_priv_b64 !== "string" || !node.encrypted_node_priv_b64.trim()) {
+        throw new Error("updated_nodes entry missing non-empty encrypted_node_priv_b64");
+      }
+      const wireNode: Record<string, any> = {
+        node_idx: node.node_idx,
+        node_pub_b64: node.node_pub_b64.trim(),
+        encrypted_node_priv_b64: node.encrypted_node_priv_b64.trim(),
+      };
+      if (node.device_id !== undefined && node.device_id !== null) {
+        const devRaw = String(node.device_id).trim().toLowerCase();
+        if (devRaw) wireNode.device_id = devRaw;
+      }
+      return wireNode;
+    });
+    const rawCopath = commitPayload.copath_ciphertexts ?? [];
+    if (!Array.isArray(rawCopath)) {
+      throw new Error("copath_ciphertexts must be an array");
+    }
+    const copathCiphertexts = rawCopath.map((ct: any) => {
+      if (!ct || typeof ct !== "object") {
+        throw new Error("Each copath_ciphertexts entry must be an object");
+      }
+      if (!Number.isInteger(ct.node_idx) || ct.node_idx < 0) {
+        throw new RangeError(`Invalid copath_ciphertexts node_idx: ${String(ct.node_idx)}`);
+      }
+      if (!Number.isInteger(ct.target_node_idx) || ct.target_node_idx < 0) {
+        throw new RangeError(
+          `Invalid copath_ciphertexts target_node_idx: ${String(ct.target_node_idx)}`,
+        );
+      }
+      if (typeof ct.kem_ciphertext_b64 !== "string" || !ct.kem_ciphertext_b64.trim()) {
+        throw new Error("copath_ciphertexts entry missing non-empty kem_ciphertext_b64");
+      }
+      if (typeof ct.wrapped_path_secret_b64 !== "string" || !ct.wrapped_path_secret_b64.trim()) {
+        throw new Error("copath_ciphertexts entry missing non-empty wrapped_path_secret_b64");
+      }
+      return {
+        node_idx: ct.node_idx,
+        target_node_idx: ct.target_node_idx,
+        kem_ciphertext_b64: ct.kem_ciphertext_b64.trim(),
+        wrapped_path_secret_b64: ct.wrapped_path_secret_b64.trim(),
+      };
+    });
+
     const raw = await this.request<Record<string, any>>(
       "POST",
       `/api/v1/channels/${encodeURIComponent(normCid)}/keys/tree/commit`,
-      { body: { ...commitPayload } },
+      {
+        body: {
+          epoch,
+          sender_device_id: senderRaw.trim().toLowerCase(),
+          leaf_count: leafCount,
+          removed_leaf_indices: removedLeafIndices,
+          updated_nodes: updatedNodes,
+          copath_ciphertexts: copathCiphertexts,
+          sender_sig_b64: sigRaw.trim(),
+        },
+      },
     );
     return raw && typeof raw === "object" ? { ...raw } : {};
   }

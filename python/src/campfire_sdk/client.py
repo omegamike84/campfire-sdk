@@ -5284,9 +5284,12 @@ class CampfireClient:
         epoch: int,
         sender_device_id: str,
         envelopes: Sequence[Mapping[str, Any]],
-        merkle_root: bytes | str,
-        batch_sig: bytes | str,
-        leaf_count: int,
+        merkle_root: bytes | str | None = None,
+        batch_sig: bytes | str | None = None,
+        leaf_count: int | None = None,
+        *,
+        merkle_root_hex: str | None = None,
+        batch_sig_b64: str | None = None,
     ) -> dict[str, Any]:
         """Upload a ``pqc_merkle_batch_v1`` CEK envelope batch to a channel."""
         norm_cid = channel_id.strip().lower()
@@ -5295,26 +5298,117 @@ class CampfireClient:
             raise ValueError("channel_id and sender_device_id must be non-empty")
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
             raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
-        if isinstance(leaf_count, bool) or not isinstance(leaf_count, int) or leaf_count < 1:
+        if (
+            leaf_count is None
+            or isinstance(leaf_count, bool)
+            or not isinstance(leaf_count, int)
+            or leaf_count < 1
+        ):
             raise ValueError(f"leaf_count must be an integer >= 1, got {leaf_count!r}")
         if not envelopes:
             raise ValueError("envelopes must be non-empty")
-        if isinstance(merkle_root, (bytes, bytearray)):
-            merkle_root_hex = bytes(merkle_root).hex()
+
+        if merkle_root is not None and merkle_root_hex is not None:
+            raise ValueError("Pass only one of merkle_root or merkle_root_hex")
+        root_in = merkle_root if merkle_root is not None else merkle_root_hex
+        if root_in is None:
+            raise ValueError("merkle_root (or merkle_root_hex) is required")
+        if isinstance(root_in, (bytes, bytearray)):
+            root_bytes = bytes(root_in)
+        elif isinstance(root_in, str):
+            root_str = root_in.strip()
+            if len(root_str) == 96 and all(c in "0123456789abcdefABCDEF" for c in root_str):
+                root_bytes = bytes.fromhex(root_str)
+            else:
+                root_bytes = crypto.b64_decode(root_str)
         else:
-            merkle_root_hex = merkle_root.strip().lower()
-        if isinstance(batch_sig, (bytes, bytearray)):
-            batch_sig_b64 = crypto.b64_encode(bytes(batch_sig))
+            raise TypeError("merkle_root must be 48-byte bytes, 96-char hex str, or base64 str")
+        if len(root_bytes) != 48:
+            raise ValueError(f"merkle_root must decode to 48 bytes, got {len(root_bytes)}")
+        wire_merkle_root = crypto.b64_encode(root_bytes)
+
+        if batch_sig is not None and batch_sig_b64 is not None:
+            raise ValueError("Pass only one of batch_sig or batch_sig_b64")
+        sig_in = batch_sig if batch_sig is not None else batch_sig_b64
+        if sig_in is None:
+            raise ValueError("batch_sig (or batch_sig_b64) is required")
+        if isinstance(sig_in, (bytes, bytearray)):
+            wire_batch_sig = crypto.b64_encode(bytes(sig_in))
+        elif isinstance(sig_in, str):
+            wire_batch_sig = sig_in.strip()
+            if not wire_batch_sig:
+                raise ValueError("batch_sig must be non-empty")
         else:
-            batch_sig_b64 = batch_sig.strip()
+            raise TypeError("batch_sig must be bytes or base64 str")
+
+        wire_envelopes: list[dict[str, Any]] = []
+        for env in envelopes:
+            rec_raw = env.get("recipient_device_id")
+            if not isinstance(rec_raw, str) or not rec_raw.strip():
+                raise ValueError("Envelope missing non-empty recipient_device_id")
+            kem_raw = (
+                env["kem_ciphertext"]
+                if env.get("kem_ciphertext") is not None
+                else env.get("kem_ciphertext_b64")
+            )
+            if kem_raw is None:
+                raise ValueError("Envelope missing kem_ciphertext / kem_ciphertext_b64")
+            wrapped_raw = (
+                env["wrapped_cek"]
+                if env.get("wrapped_cek") is not None
+                else env.get("wrapped_cek_b64")
+            )
+            if wrapped_raw is None:
+                raise ValueError("Envelope missing wrapped_cek / wrapped_cek_b64")
+
+            wire_kem = (
+                crypto.b64_encode(bytes(kem_raw))
+                if isinstance(kem_raw, (bytes, bytearray))
+                else str(kem_raw).strip()
+            )
+            wire_wrapped = (
+                crypto.b64_encode(bytes(wrapped_raw))
+                if isinstance(wrapped_raw, (bytes, bytearray))
+                else str(wrapped_raw).strip()
+            )
+            if not wire_kem or not wire_wrapped:
+                raise ValueError("Envelope kem_ciphertext and wrapped_cek must be non-empty")
+
+            item: dict[str, Any] = {
+                "recipient_device_id": rec_raw.strip().lower(),
+                "kem_ciphertext": wire_kem,
+                "wrapped_cek": wire_wrapped,
+            }
+            proof = env.get("merkle_proof")
+            if proof is not None:
+                if not isinstance(proof, Sequence) or isinstance(proof, (str, bytes, bytearray)):
+                    raise ValueError("Envelope merkle_proof must be a sequence")
+                norm_proof: list[dict[str, str]] = []
+                for step in proof:
+                    if not isinstance(step, Mapping):
+                        raise ValueError("Each merkle_proof step must be a mapping")
+                    h_raw = step.get("hash")
+                    side = step.get("side")
+                    if (
+                        not isinstance(h_raw, str)
+                        or len(h_raw.strip()) != 96
+                        or not all(c in "0123456789abcdefABCDEF" for c in h_raw.strip())
+                    ):
+                        raise ValueError("merkle_proof step hash must be 96 hex characters")
+                    if side not in ("L", "R"):
+                        raise ValueError(f"merkle_proof step side must be 'L' or 'R', got {side!r}")
+                    norm_proof.append({"hash": h_raw.strip().lower(), "side": side})
+                item["merkle_proof"] = norm_proof
+            wire_envelopes.append(item)
+
         body: dict[str, Any] = {
             "mode": "merkle_batch",
             "epoch": epoch,
             "sender_device_id": norm_sender,
-            "merkle_root_hex": merkle_root_hex,
-            "batch_sig_b64": batch_sig_b64,
+            "merkle_root": wire_merkle_root,
+            "batch_sig": wire_batch_sig,
             "leaf_count": leaf_count,
-            "envelopes": [dict(env) for env in envelopes],
+            "envelopes": wire_envelopes,
         }
         resp = await self._request(
             "POST",
@@ -5347,10 +5441,105 @@ class CampfireClient:
             raise ValueError("channel_id must be non-empty")
         if not isinstance(commit_payload, Mapping):
             raise ValueError("commit_payload must be a mapping")
+
+        epoch = commit_payload.get("epoch")
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+            raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
+        sender_raw = commit_payload.get("sender_device_id")
+        if not isinstance(sender_raw, str) or not sender_raw.strip():
+            raise ValueError("commit_payload missing non-empty sender_device_id")
+        leaf_count = commit_payload.get("leaf_count")
+        if isinstance(leaf_count, bool) or not isinstance(leaf_count, int) or leaf_count < 1:
+            raise ValueError(f"leaf_count must be an integer >= 1, got {leaf_count!r}")
+        sig_raw = commit_payload.get("sender_sig_b64")
+        if not isinstance(sig_raw, str) or not sig_raw.strip():
+            raise ValueError("commit_payload missing non-empty sender_sig_b64")
+
+        raw_removed = commit_payload.get("removed_leaf_indices", ())
+        if (
+            not isinstance(raw_removed, Sequence)
+            or isinstance(raw_removed, (str, bytes, bytearray))
+        ):
+            raise ValueError("removed_leaf_indices must be a sequence of integers")
+        removed_leaf_indices: list[int] = []
+        for idx in raw_removed:
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise ValueError(f"Invalid removed_leaf_indices entry: {idx!r}")
+            removed_leaf_indices.append(idx)
+
+        raw_updated = commit_payload.get("updated_nodes", ())
+        if (
+            not isinstance(raw_updated, Sequence)
+            or isinstance(raw_updated, (str, bytes, bytearray))
+        ):
+            raise ValueError("updated_nodes must be a sequence of mappings")
+        updated_nodes: list[dict[str, Any]] = []
+        for node in raw_updated:
+            if not isinstance(node, Mapping):
+                raise ValueError("Each updated_nodes entry must be a mapping")
+            n_idx = node.get("node_idx")
+            if isinstance(n_idx, bool) or not isinstance(n_idx, int) or n_idx < 0:
+                raise ValueError(f"Invalid updated_nodes node_idx: {n_idx!r}")
+            pub_b64 = node.get("node_pub_b64")
+            enc_priv_b64 = node.get("encrypted_node_priv_b64")
+            if not isinstance(pub_b64, str) or not pub_b64.strip():
+                raise ValueError("updated_nodes entry missing non-empty node_pub_b64")
+            if not isinstance(enc_priv_b64, str) or not enc_priv_b64.strip():
+                raise ValueError("updated_nodes entry missing non-empty encrypted_node_priv_b64")
+            wire_node: dict[str, Any] = {
+                "node_idx": n_idx,
+                "node_pub_b64": pub_b64.strip(),
+                "encrypted_node_priv_b64": enc_priv_b64.strip(),
+            }
+            if node.get("device_id") is not None:
+                dev_raw = str(node["device_id"]).strip().lower()
+                if dev_raw:
+                    wire_node["device_id"] = dev_raw
+            updated_nodes.append(wire_node)
+
+        raw_copath = commit_payload.get("copath_ciphertexts", ())
+        if not isinstance(raw_copath, Sequence) or isinstance(raw_copath, (str, bytes, bytearray)):
+            raise ValueError("copath_ciphertexts must be a sequence of mappings")
+        copath_ciphertexts: list[dict[str, Any]] = []
+        for ct in raw_copath:
+            if not isinstance(ct, Mapping):
+                raise ValueError("Each copath_ciphertexts entry must be a mapping")
+            n_idx = ct.get("node_idx")
+            t_idx = ct.get("target_node_idx")
+            if isinstance(n_idx, bool) or not isinstance(n_idx, int) or n_idx < 0:
+                raise ValueError(f"Invalid copath_ciphertexts node_idx: {n_idx!r}")
+            if isinstance(t_idx, bool) or not isinstance(t_idx, int) or t_idx < 0:
+                raise ValueError(f"Invalid copath_ciphertexts target_node_idx: {t_idx!r}")
+            kem_ct_b64 = ct.get("kem_ciphertext_b64")
+            wrapped_ps_b64 = ct.get("wrapped_path_secret_b64")
+            if not isinstance(kem_ct_b64, str) or not kem_ct_b64.strip():
+                raise ValueError("copath_ciphertexts entry missing non-empty kem_ciphertext_b64")
+            if not isinstance(wrapped_ps_b64, str) or not wrapped_ps_b64.strip():
+                raise ValueError(
+                    "copath_ciphertexts entry missing non-empty wrapped_path_secret_b64"
+                )
+            copath_ciphertexts.append(
+                {
+                    "node_idx": n_idx,
+                    "target_node_idx": t_idx,
+                    "kem_ciphertext_b64": kem_ct_b64.strip(),
+                    "wrapped_path_secret_b64": wrapped_ps_b64.strip(),
+                }
+            )
+
+        body: dict[str, Any] = {
+            "epoch": epoch,
+            "sender_device_id": sender_raw.strip().lower(),
+            "leaf_count": leaf_count,
+            "removed_leaf_indices": removed_leaf_indices,
+            "updated_nodes": updated_nodes,
+            "copath_ciphertexts": copath_ciphertexts,
+            "sender_sig_b64": sig_raw.strip(),
+        }
         resp = await self._request(
             "POST",
             f"/api/v1/channels/{quote(norm_cid, safe='')}/keys/tree/commit",
-            json_body=dict(commit_payload),
+            json_body=body,
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}

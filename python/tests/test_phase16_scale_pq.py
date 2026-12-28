@@ -48,6 +48,7 @@ from campfire_sdk.crypto import (
     b64_encode,
     kem_keygen,
     sig_keygen,
+    sig_sign,
     sig_verify,
     wrap_cek_envelope,
 )
@@ -393,42 +394,270 @@ async def test_phase16_rest_client_helpers() -> None:
     ch = "11111111-2222-4333-8444-555555555555"
     sender = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
     root = bytes([0xAB] * 48)
+    root_b64 = b64_encode(root)
     sig = bytes([0xCD] * HYBRID_SIG_LEN)
+    sig_b64 = b64_encode(sig)
+    proof_hash_upper = "AA" * 48
     envs = [
         {
-            "recipient_device_id": sender,
+            "recipient_device_id": sender.upper(),
             "kem_ciphertext_b64": "AA==",
             "wrapped_cek_b64": "BB==",
+            "leaf_hash_hex": "ff" * 48,
+            "merkle_proof": [{"hash": proof_hash_upper, "side": "L"}],
         }
     ]
+    commit_with_extras = {
+        "pqc_suite_version": PQC_SUITE_TREEKEM_V2,
+        "channel_id": ch,
+        "epoch": 2,
+        "sender_device_id": sender.upper(),
+        "leaf_count": 4,
+        "removed_leaf_indices": [2],
+        "updated_nodes": [
+            {
+                "node_idx": 1,
+                "node_pub_b64": "CC==",
+                "encrypted_node_priv_b64": "DD==",
+                "device_id": sender.upper(),
+                "extra_node_field": "drop-me",
+            }
+        ],
+        "copath_ciphertexts": [
+            {
+                "node_idx": 1,
+                "target_node_idx": 4,
+                "kem_ciphertext_b64": "EE==",
+                "wrapped_path_secret_b64": "FF==",
+                "extra_ct_field": "drop-me",
+            }
+        ],
+        "sender_sig_b64": sig_b64,
+        "unexpected_extra": True,
+    }
 
     try:
         res1 = await client.upload_envelopes_merkle(ch, 5, sender, envs, root, sig, 1)
         assert res1["ok"] is True
+        res1_hex = await client.upload_envelopes_merkle(
+            ch,
+            5,
+            sender,
+            envs,
+            leaf_count=1,
+            merkle_root_hex=root.hex(),
+            batch_sig_b64=sig_b64,
+        )
+        assert res1_hex["ok"] is True
         res2 = await client.get_channel_treekem_state(ch)
         assert res2["ok"] is True
-        res3 = await client.commit_channel_treekem(ch, {"epoch": 2, "leaf_count": 4})
+        res3 = await client.commit_channel_treekem(ch, commit_with_extras)
         assert res3["ok"] is True
         res4 = await client.list_channel_treekem_commits(ch, since_epoch=3)
         assert res4["ok"] is True
     finally:
         await client.close()
 
+    expected_upload_body = {
+        "mode": "merkle_batch",
+        "epoch": 5,
+        "sender_device_id": sender,
+        "merkle_root": root_b64,
+        "batch_sig": sig_b64,
+        "leaf_count": 1,
+        "envelopes": [
+            {
+                "recipient_device_id": sender,
+                "kem_ciphertext": "AA==",
+                "wrapped_cek": "BB==",
+                "merkle_proof": [{"hash": proof_hash_upper.lower(), "side": "L"}],
+            }
+        ],
+    }
     assert calls[0][0] == "POST"
     assert calls[0][1] == f"/api/v1/channels/{ch}/keys/envelopes"
-    assert calls[0][2]["mode"] == "merkle_batch"
-    assert calls[0][2]["epoch"] == 5
-    assert calls[0][2]["leaf_count"] == 1
-    assert calls[0][2]["merkle_root_hex"] == root.hex()
-    assert calls[0][2]["batch_sig_b64"] == b64_encode(sig)
+    assert calls[0][2] == expected_upload_body
+    assert set(calls[0][2].keys()) == {
+        "mode",
+        "epoch",
+        "sender_device_id",
+        "merkle_root",
+        "batch_sig",
+        "leaf_count",
+        "envelopes",
+    }
+    assert set(calls[0][2]["envelopes"][0].keys()) == {
+        "recipient_device_id",
+        "kem_ciphertext",
+        "wrapped_cek",
+        "merkle_proof",
+    }
+    assert calls[1][2] == expected_upload_body
 
-    assert calls[1] == ("GET", f"/api/v1/channels/{ch}/keys/tree", None)
-    assert calls[2] == (
-        "POST",
-        f"/api/v1/channels/{ch}/keys/tree/commit",
-        {"epoch": 2, "leaf_count": 4},
+    assert calls[2] == ("GET", f"/api/v1/channels/{ch}/keys/tree", None)
+    assert calls[3][0] == "POST"
+    assert calls[3][1] == f"/api/v1/channels/{ch}/keys/tree/commit"
+    assert calls[3][2] == {
+        "epoch": 2,
+        "sender_device_id": sender,
+        "leaf_count": 4,
+        "removed_leaf_indices": [2],
+        "updated_nodes": [
+            {
+                "node_idx": 1,
+                "node_pub_b64": "CC==",
+                "encrypted_node_priv_b64": "DD==",
+                "device_id": sender,
+            }
+        ],
+        "copath_ciphertexts": [
+            {
+                "node_idx": 1,
+                "target_node_idx": 4,
+                "kem_ciphertext_b64": "EE==",
+                "wrapped_path_secret_b64": "FF==",
+            }
+        ],
+        "sender_sig_b64": sig_b64,
+    }
+    assert "pqc_suite_version" not in calls[3][2]
+    assert "channel_id" not in calls[3][2]
+    assert calls[4] == ("GET", f"/api/v1/channels/{ch}/keys/tree/commits?since_epoch=3", None)
+
+
+def test_treekem_epoch_rollback_and_removed_leaf_reinsertion_rejected() -> None:
+    vec = _load_vectors()["treekem_v2"]
+    sender_pub = b64_decode(vec["sender_ik_sig_pub_b64"])
+    commit = vec["commit_payload"]
+    node_pubs = {int(k): b64_decode(v) for k, v in vec["initial_node_pubs_b64"].items()}
+    node_privs = {int(k): b64_decode(v) for k, v in vec["initial_node_privs_b64"].items()}
+
+    # Epoch equal to or less than current state.epoch must be rejected.
+    for current_epoch in (commit["epoch"], commit["epoch"] + 2):
+        stale_state = TreeKemState(
+            channel_id=vec["channel_id"],
+            epoch=current_epoch,
+            leaf_count=vec["leaf_count"],
+            node_pubs=node_pubs,
+            own_leaf_idx=1,
+            node_privs=_member_privs_for_leaf(node_privs, 1, vec["leaf_count"]),
+        )
+        with pytest.raises(DecryptionError, match="epoch"):
+            apply_treekem_commit(stale_state, commit, sender_pub)
+
+    # Signed commit that re-inserts a removed leaf node in updated_nodes must be rejected.
+    channel_id = "44444444-5555-4666-8777-888888888888"
+    sender_id = "aaaaaaaa-0000-4000-8000-000000000001"
+    sig_kp = sig_keygen()
+    leaf_count = 4
+    kps = {i: kem_keygen() for i in range(leaf_count)}
+    leaf_pubs = {treekem_leaf_node_index(i, leaf_count): kps[i].public_key for i in range(4)}
+    state0 = TreeKemState(
+        channel_id=channel_id,
+        epoch=0,
+        leaf_count=leaf_count,
+        node_pubs=leaf_pubs,
+        own_leaf_idx=0,
+        node_privs={treekem_leaf_node_index(0, leaf_count): kps[0].private_key},
     )
-    assert calls[3] == ("GET", f"/api/v1/channels/{ch}/keys/tree/commits?since_epoch=3", None)
+    bad_commit, _, _ = create_treekem_commit(
+        state0,
+        updater_leaf_idx=0,
+        epoch=1,
+        sender_device_id=sender_id,
+        sender_ik_sig_priv=sig_kp.private_key,
+        removed_leaf_indices=[2],
+    )
+    # Leaf 2 maps to node index (4 - 1) + 2 = 5.
+    removed_node_idx = treekem_leaf_node_index(2, leaf_count)
+    assert removed_node_idx == 5
+    bad_commit["updated_nodes"].append(
+        {
+            "node_idx": removed_node_idx,
+            "node_pub_b64": b64_encode(kps[2].public_key),
+            "encrypted_node_priv_b64": b64_encode(b"\x00" * 40),
+        }
+    )
+    bad_payload = build_treekem_commit_sig_payload(
+        channel_id=bad_commit["channel_id"],
+        epoch=bad_commit["epoch"],
+        leaf_count=bad_commit["leaf_count"],
+        sender_device_id=bad_commit["sender_device_id"],
+        removed_leaf_indices=bad_commit["removed_leaf_indices"],
+        updated_nodes=bad_commit["updated_nodes"],
+        copath_ciphertexts=bad_commit["copath_ciphertexts"],
+    )
+    bad_commit["sender_sig_b64"] = b64_encode(
+        sig_sign(sig_kp.private_key, bad_payload, domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN)
+    )
+
+    assert not verify_treekem_commit_sig(bad_commit, sig_kp.public_key)
+    state1 = TreeKemState(
+        channel_id=channel_id,
+        epoch=0,
+        leaf_count=leaf_count,
+        node_pubs=leaf_pubs,
+        own_leaf_idx=1,
+        node_privs={treekem_leaf_node_index(1, leaf_count): kps[1].private_key},
+    )
+    with pytest.raises(DecryptionError, match="re-insert"):
+        apply_treekem_commit(state1, bad_commit, sig_kp.public_key)
+
+
+@pytest.mark.parametrize("leaf_count", [1, 3, 5])
+def test_treekem_single_and_non_power_of_two_leaf_counts(leaf_count: int) -> None:
+    channel_id = "55555555-6666-4777-8888-999999999999"
+    sender_id = "bbbbbbbb-0000-4000-8000-000000000001"
+    sig_kp = sig_keygen()
+    kps = {i: kem_keygen() for i in range(leaf_count)}
+    leaf_pubs = {
+        treekem_leaf_node_index(i, leaf_count): kps[i].public_key for i in range(leaf_count)
+    }
+
+    updater = TreeKemState(
+        channel_id=channel_id,
+        epoch=0,
+        leaf_count=leaf_count,
+        node_pubs=leaf_pubs,
+        own_leaf_idx=0,
+        node_privs={treekem_leaf_node_index(0, leaf_count): kps[0].private_key},
+    )
+    removed = [leaf_count - 1] if leaf_count >= 3 else []
+    commit, cek, new_updater = create_treekem_commit(
+        updater,
+        updater_leaf_idx=0,
+        epoch=1,
+        sender_device_id=sender_id,
+        sender_ik_sig_priv=sig_kp.private_key,
+        removed_leaf_indices=removed,
+    )
+    assert len(cek) == AES256GCM_KEY_LEN
+    assert verify_treekem_commit_sig(commit, sig_kp.public_key)
+    assert new_updater.epoch == 1
+
+    if leaf_count == 1:
+        assert commit["updated_nodes"] == []
+        assert commit["copath_ciphertexts"] == []
+        return
+
+    for leaf_idx in range(1, leaf_count):
+        member = TreeKemState(
+            channel_id=channel_id,
+            epoch=0,
+            leaf_count=leaf_count,
+            node_pubs=leaf_pubs,
+            own_leaf_idx=leaf_idx,
+            node_privs={treekem_leaf_node_index(leaf_idx, leaf_count): kps[leaf_idx].private_key},
+        )
+        if leaf_idx in removed:
+            with pytest.raises(DecryptionError, match="removed"):
+                apply_treekem_commit(member, commit, sig_kp.public_key)
+        else:
+            derived, next_member = apply_treekem_commit(member, commit, sig_kp.public_key)
+            assert derived == cek
+            assert next_member.epoch == 1
+            for r in removed:
+                assert treekem_leaf_node_index(r, leaf_count) not in next_member.node_pubs
 
 
 # ---------------------------------------------------------------------------

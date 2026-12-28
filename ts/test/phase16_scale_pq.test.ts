@@ -355,12 +355,213 @@ test("Phase 16 PQ-TreeKEM v2 TS create/apply round-trip", () => {
   assert.equal(derived1.equals(cek), true);
 });
 
+test("Phase 16 PQ-TreeKEM v2 rejects epoch rollback and removed-leaf re-insertion", () => {
+  const vec = loadVectors().treekem_v2;
+  const senderPub = crypto.b64Decode(vec.sender_ik_sig_pub_b64);
+  const commit = vec.commit_payload;
+  const nodePubs = new Map<number, Buffer>();
+  for (const [k, v] of Object.entries(vec.initial_node_pubs_b64)) {
+    nodePubs.set(Number(k), crypto.b64Decode(v as string));
+  }
+  const nodePrivs = new Map<number, Buffer>();
+  for (const [k, v] of Object.entries(vec.initial_node_privs_b64)) {
+    nodePrivs.set(Number(k), crypto.b64Decode(v as string));
+  }
+
+  for (const currentEpoch of [commit.epoch, commit.epoch + 2]) {
+    const staleState = new TreeKemState({
+      channelId: vec.channel_id,
+      epoch: currentEpoch,
+      leafCount: vec.leaf_count,
+      nodePubs,
+      ownLeafIdx: 1,
+      nodePrivs: memberPrivsForLeaf(nodePrivs, 1, vec.leaf_count),
+    });
+    assert.throws(() => applyTreekemCommit(staleState, commit, senderPub), /epoch/i);
+  }
+
+  const channelId = "44444444-5555-4666-8777-888888888888";
+  const senderId = "aaaaaaaa-0000-4000-8000-000000000001";
+  const sigKp = crypto.sigKeygen();
+  const leafCount = 4;
+  const kps = [0, 1, 2, 3].map(() => crypto.kemKeygen());
+  const leafPubs = new Map<number, Buffer>();
+  for (let i = 0; i < leafCount; i++) {
+    leafPubs.set(treekemLeafNodeIndex(i, leafCount), kps[i].publicKey);
+  }
+  const state0 = new TreeKemState({
+    channelId,
+    epoch: 0,
+    leafCount,
+    nodePubs: leafPubs,
+    ownLeafIdx: 0,
+    nodePrivs: new Map([[treekemLeafNodeIndex(0, leafCount), kps[0].privateKey]]),
+  });
+  const { commitPayload: badCommit } = createTreekemCommit(state0, {
+    updaterLeafIdx: 0,
+    epoch: 1,
+    senderDeviceId: senderId,
+    senderIkSigPriv: sigKp.privateKey,
+    removedLeafIndices: [2],
+  });
+  const removedNodeIdx = treekemLeafNodeIndex(2, leafCount);
+  assert.equal(removedNodeIdx, 5);
+  badCommit.updated_nodes.push({
+    node_idx: removedNodeIdx,
+    node_pub_b64: crypto.b64Encode(kps[2].publicKey),
+    encrypted_node_priv_b64: crypto.b64Encode(Buffer.alloc(40, 0)),
+  });
+  const badSigPayload = buildTreekemCommitSigPayload({
+    channelId: badCommit.channel_id,
+    epoch: badCommit.epoch,
+    leafCount: badCommit.leaf_count,
+    senderDeviceId: badCommit.sender_device_id,
+    removedLeafIndices: badCommit.removed_leaf_indices,
+    updatedNodes: badCommit.updated_nodes,
+    copathCiphertexts: badCommit.copath_ciphertexts,
+  });
+  badCommit.sender_sig_b64 = crypto.b64Encode(
+    crypto.sigSign(sigKp.privateKey, badSigPayload, TREEKEM_COMMIT_SIG_DOMAIN),
+  );
+
+  assert.equal(verifyTreekemCommitSig(badCommit, sigKp.publicKey), false);
+  const state1 = new TreeKemState({
+    channelId,
+    epoch: 0,
+    leafCount,
+    nodePubs: leafPubs,
+    ownLeafIdx: 1,
+    nodePrivs: new Map([[treekemLeafNodeIndex(1, leafCount), kps[1].privateKey]]),
+  });
+  assert.throws(() => applyTreekemCommit(state1, badCommit, sigKp.publicKey), /re-insert/i);
+});
+
+test("Phase 16 PQ-TreeKEM v2 supports leaf_count=1 and non-power-of-two (3, 5)", () => {
+  const channelId = "55555555-6666-4777-8888-999999999999";
+  const senderId = "bbbbbbbb-0000-4000-8000-000000000001";
+  const sigKp = crypto.sigKeygen();
+
+  for (const leafCount of [1, 3, 5]) {
+    const kps = Array.from({ length: leafCount }, () => crypto.kemKeygen());
+    const leafPubs = new Map<number, Buffer>();
+    for (let i = 0; i < leafCount; i++) {
+      leafPubs.set(treekemLeafNodeIndex(i, leafCount), kps[i].publicKey);
+    }
+    const updater = new TreeKemState({
+      channelId,
+      epoch: 0,
+      leafCount,
+      nodePubs: leafPubs,
+      ownLeafIdx: 0,
+      nodePrivs: new Map([[treekemLeafNodeIndex(0, leafCount), kps[0].privateKey]]),
+    });
+    const removed = leafCount >= 3 ? [leafCount - 1] : [];
+    const { commitPayload, cek, newState } = createTreekemCommit(updater, {
+      updaterLeafIdx: 0,
+      epoch: 1,
+      senderDeviceId: senderId,
+      senderIkSigPriv: sigKp.privateKey,
+      removedLeafIndices: removed,
+    });
+    assert.equal(cek.byteLength, 32);
+    assert.equal(verifyTreekemCommitSig(commitPayload, sigKp.publicKey), true);
+    assert.equal(newState.epoch, 1);
+
+    if (leafCount === 1) {
+      assert.deepEqual(commitPayload.updated_nodes, []);
+      assert.deepEqual(commitPayload.copath_ciphertexts, []);
+      continue;
+    }
+
+    for (let leafIdx = 1; leafIdx < leafCount; leafIdx++) {
+      const member = new TreeKemState({
+        channelId,
+        epoch: 0,
+        leafCount,
+        nodePubs: leafPubs,
+        ownLeafIdx: leafIdx,
+        nodePrivs: new Map([[treekemLeafNodeIndex(leafIdx, leafCount), kps[leafIdx].privateKey]]),
+      });
+      if (removed.includes(leafIdx)) {
+        assert.throws(() => applyTreekemCommit(member, commitPayload, sigKp.publicKey), /removed/i);
+      } else {
+        const { cek: derived, newState: nextMember } = applyTreekemCommit(
+          member,
+          commitPayload,
+          sigKp.publicKey,
+        );
+        assert.equal(derived.equals(cek), true);
+        assert.equal(nextMember.epoch, 1);
+        for (const r of removed) {
+          assert.equal(nextMember.nodePubs.has(treekemLeafNodeIndex(r, leafCount)), false);
+        }
+      }
+    }
+  }
+});
+
 test("Phase 16 REST client helpers on CampfireClient and CampfirePortableClient", async () => {
   const ch = "11111111-2222-4333-8444-555555555555";
   const sender = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
   const root = Buffer.alloc(48, 0xab);
+  const rootB64 = crypto.b64Encode(root);
   const sig = Buffer.alloc(crypto.HYBRID_SIG_LEN, 0xcd);
-  const envs = [{ recipient_device_id: sender, kem_ciphertext_b64: "AA==", wrapped_cek_b64: "BB==" }];
+  const sigB64 = crypto.b64Encode(sig);
+  const proofHashUpper = "AA".repeat(48);
+  const envs = [
+    {
+      recipient_device_id: sender.toUpperCase(),
+      kem_ciphertext_b64: "AA==",
+      wrapped_cek_b64: "BB==",
+      leaf_hash_hex: "ff".repeat(48),
+      merkle_proof: [{ hash: proofHashUpper, side: "R" }],
+    },
+  ];
+  const commitWithExtras = {
+    pqc_suite_version: PQC_SUITE_TREEKEM_V2,
+    channel_id: ch,
+    epoch: 2,
+    sender_device_id: sender.toUpperCase(),
+    leaf_count: 4,
+    removed_leaf_indices: [2],
+    updated_nodes: [
+      {
+        node_idx: 1,
+        node_pub_b64: "CC==",
+        encrypted_node_priv_b64: "DD==",
+        device_id: sender.toUpperCase(),
+        extra_node_field: "drop-me",
+      },
+    ],
+    copath_ciphertexts: [
+      {
+        node_idx: 1,
+        target_node_idx: 4,
+        kem_ciphertext_b64: "EE==",
+        wrapped_path_secret_b64: "FF==",
+        extra_ct_field: "drop-me",
+      },
+    ],
+    sender_sig_b64: sigB64,
+    unexpected_extra: true,
+  };
+
+  const expectedUploadBody = {
+    mode: "merkle_batch",
+    epoch: 5,
+    sender_device_id: sender,
+    merkle_root: rootB64,
+    batch_sig: sigB64,
+    leaf_count: 1,
+    envelopes: [
+      {
+        recipient_device_id: sender,
+        kem_ciphertext: "AA==",
+        wrapped_cek: "BB==",
+        merkle_proof: [{ hash: proofHashUpper.toLowerCase(), side: "R" }],
+      },
+    ],
+  };
 
   for (const kind of ["node", "portable"] as const) {
     const calls: { method: string; url: string; body: any }[] = [];
@@ -379,29 +580,72 @@ test("Phase 16 REST client helpers on CampfireClient and CampfirePortableClient"
         ? new CampfireClient("https://cf.example", { accessToken: "tok", fetchImpl: mockFetch })
         : new CampfirePortableClient("https://cf.example", {
             accessToken: "tok",
-            crypto: {} as any,
+            cryptoProvider: {} as any,
             fetchImpl: mockFetch,
           });
 
     assert.equal((await client.uploadEnvelopesMerkle(ch, 5, sender, envs, root, sig, 1)).ok, true);
+    assert.equal(
+      (await client.uploadEnvelopesMerkle(ch, 5, sender, envs, root.toString("hex"), sigB64, 1)).ok,
+      true,
+    );
     assert.equal((await client.getChannelTreekemState(ch)).ok, true);
-    assert.equal((await client.commitChannelTreekem(ch, { epoch: 2, leaf_count: 4 })).ok, true);
+    assert.equal((await client.commitChannelTreekem(ch, commitWithExtras)).ok, true);
     assert.equal((await client.listChannelTreekemCommits(ch, 3)).ok, true);
 
     assert.equal(calls[0].method, "POST");
     assert.equal(calls[0].url, `https://cf.example/api/v1/channels/${ch}/keys/envelopes`);
-    assert.equal(calls[0].body.mode, "merkle_batch");
-    assert.equal(calls[0].body.merkle_root_hex, root.toString("hex"));
-    assert.equal(calls[0].body.leaf_count, 1);
+    assert.deepEqual(calls[0].body, expectedUploadBody);
+    assert.deepEqual(
+      Object.keys(calls[0].body).sort(),
+      [
+        "batch_sig",
+        "envelopes",
+        "epoch",
+        "leaf_count",
+        "merkle_root",
+        "mode",
+        "sender_device_id",
+      ],
+    );
+    assert.deepEqual(
+      Object.keys(calls[0].body.envelopes[0]).sort(),
+      ["kem_ciphertext", "merkle_proof", "recipient_device_id", "wrapped_cek"],
+    );
+    assert.deepEqual(calls[1].body, expectedUploadBody);
 
-    assert.equal(calls[1].method, "GET");
-    assert.equal(calls[1].url, `https://cf.example/api/v1/channels/${ch}/keys/tree`);
+    assert.equal(calls[2].method, "GET");
+    assert.equal(calls[2].url, `https://cf.example/api/v1/channels/${ch}/keys/tree`);
 
-    assert.equal(calls[2].method, "POST");
-    assert.equal(calls[2].url, `https://cf.example/api/v1/channels/${ch}/keys/tree/commit`);
-    assert.deepEqual(calls[2].body, { epoch: 2, leaf_count: 4 });
+    assert.equal(calls[3].method, "POST");
+    assert.equal(calls[3].url, `https://cf.example/api/v1/channels/${ch}/keys/tree/commit`);
+    assert.deepEqual(calls[3].body, {
+      epoch: 2,
+      sender_device_id: sender,
+      leaf_count: 4,
+      removed_leaf_indices: [2],
+      updated_nodes: [
+        {
+          node_idx: 1,
+          node_pub_b64: "CC==",
+          encrypted_node_priv_b64: "DD==",
+          device_id: sender,
+        },
+      ],
+      copath_ciphertexts: [
+        {
+          node_idx: 1,
+          target_node_idx: 4,
+          kem_ciphertext_b64: "EE==",
+          wrapped_path_secret_b64: "FF==",
+        },
+      ],
+      sender_sig_b64: sigB64,
+    });
+    assert.equal("pqc_suite_version" in calls[3].body, false);
+    assert.equal("channel_id" in calls[3].body, false);
 
-    assert.equal(calls[3].method, "GET");
-    assert.equal(calls[3].url, `https://cf.example/api/v1/channels/${ch}/keys/tree/commits?since_epoch=3`);
+    assert.equal(calls[4].method, "GET");
+    assert.equal(calls[4].url, `https://cf.example/api/v1/channels/${ch}/keys/tree/commits?since_epoch=3`);
   }
 });
