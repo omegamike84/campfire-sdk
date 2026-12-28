@@ -1016,18 +1016,349 @@ mod windows_backend {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod macos_keymap {
+    use super::*;
+
+    pub const CG_EVENT_KEY_DOWN: u32 = 10;
+    pub const CG_EVENT_KEY_UP: u32 = 11;
+    pub const CG_EVENT_FLAGS_CHANGED: u32 = 12;
+    pub const CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    pub const CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    pub const CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    pub const CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+    pub const CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
+    pub const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    pub const CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+    pub const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    pub const CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+    /// Translates macOS HIToolbox virtual keycodes (`CGKeyCode`) into `HotkeyKey`.
+    pub fn keycode_to_key(keycode: u16) -> Option<HotkeyKey> {
+        match keycode {
+            // Letters (ANSI virtual keycodes)
+            0 => Some(HotkeyKey::Char('A')),
+            11 => Some(HotkeyKey::Char('B')),
+            8 => Some(HotkeyKey::Char('C')),
+            2 => Some(HotkeyKey::Char('D')),
+            14 => Some(HotkeyKey::Char('E')),
+            3 => Some(HotkeyKey::Char('F')),
+            5 => Some(HotkeyKey::Char('G')),
+            4 => Some(HotkeyKey::Char('H')),
+            34 => Some(HotkeyKey::Char('I')),
+            38 => Some(HotkeyKey::Char('J')),
+            40 => Some(HotkeyKey::Char('K')),
+            37 => Some(HotkeyKey::Char('L')),
+            46 => Some(HotkeyKey::Char('M')),
+            45 => Some(HotkeyKey::Char('N')),
+            31 => Some(HotkeyKey::Char('O')),
+            35 => Some(HotkeyKey::Char('P')),
+            12 => Some(HotkeyKey::Char('Q')),
+            15 => Some(HotkeyKey::Char('R')),
+            1 => Some(HotkeyKey::Char('S')),
+            17 => Some(HotkeyKey::Char('T')),
+            32 => Some(HotkeyKey::Char('U')),
+            9 => Some(HotkeyKey::Char('V')),
+            13 => Some(HotkeyKey::Char('W')),
+            7 => Some(HotkeyKey::Char('X')),
+            16 => Some(HotkeyKey::Char('Y')),
+            6 => Some(HotkeyKey::Char('Z')),
+            // Digits
+            29 => Some(HotkeyKey::Char('0')),
+            18 => Some(HotkeyKey::Char('1')),
+            19 => Some(HotkeyKey::Char('2')),
+            20 => Some(HotkeyKey::Char('3')),
+            21 => Some(HotkeyKey::Char('4')),
+            23 => Some(HotkeyKey::Char('5')),
+            22 => Some(HotkeyKey::Char('6')),
+            26 => Some(HotkeyKey::Char('7')),
+            28 => Some(HotkeyKey::Char('8')),
+            25 => Some(HotkeyKey::Char('9')),
+            // Function keys F1..F20
+            122 => Some(HotkeyKey::Fn(1)),
+            120 => Some(HotkeyKey::Fn(2)),
+            99 => Some(HotkeyKey::Fn(3)),
+            118 => Some(HotkeyKey::Fn(4)),
+            96 => Some(HotkeyKey::Fn(5)),
+            97 => Some(HotkeyKey::Fn(6)),
+            98 => Some(HotkeyKey::Fn(7)),
+            100 => Some(HotkeyKey::Fn(8)),
+            101 => Some(HotkeyKey::Fn(9)),
+            109 => Some(HotkeyKey::Fn(10)),
+            103 => Some(HotkeyKey::Fn(11)),
+            111 => Some(HotkeyKey::Fn(12)),
+            105 => Some(HotkeyKey::Fn(13)),
+            107 => Some(HotkeyKey::Fn(14)),
+            113 => Some(HotkeyKey::Fn(15)),
+            106 => Some(HotkeyKey::Fn(16)),
+            64 => Some(HotkeyKey::Fn(17)),
+            79 => Some(HotkeyKey::Fn(18)),
+            80 => Some(HotkeyKey::Fn(19)),
+            90 => Some(HotkeyKey::Fn(20)),
+            // Special keys
+            49 => Some(HotkeyKey::Space),
+            57 => Some(HotkeyKey::CapsLock),
+            50 => Some(HotkeyKey::Backquote),
+            48 => Some(HotkeyKey::Tab),
+            36 => Some(HotkeyKey::Enter),
+            53 => Some(HotkeyKey::Escape),
+            51 => Some(HotkeyKey::Backspace),
+            _ => None,
+        }
+    }
+
+    pub fn other_mouse_button_to_key(button: i64) -> Option<HotkeyKey> {
+        match button {
+            3 => Some(HotkeyKey::Mouse4),
+            4 => Some(HotkeyKey::Mouse5),
+            _ => None,
+        }
+    }
+
+    pub fn flags_to_modifiers(flags: u64) -> ModifierState {
+        let mut mods = ModifierState::default();
+        mods.set(MOD_LSHIFT, (flags & CG_EVENT_FLAG_MASK_SHIFT) != 0);
+        mods.set(MOD_LCTRL, (flags & CG_EVENT_FLAG_MASK_CONTROL) != 0);
+        mods.set(MOD_LALT, (flags & CG_EVENT_FLAG_MASK_ALTERNATE) != 0);
+        mods.set(MOD_LSUPER, (flags & CG_EVENT_FLAG_MASK_COMMAND) != 0);
+        mods
+    }
+
+    pub fn translate_event(
+        event_type: u32,
+        keycode: u16,
+        mouse_button: i64,
+        flags: u64,
+    ) -> Option<(HotkeyKey, bool, ModifierState)> {
+        let mods = flags_to_modifiers(flags);
+        match event_type {
+            CG_EVENT_KEY_DOWN => keycode_to_key(keycode).map(|k| (k, true, mods)),
+            CG_EVENT_KEY_UP => keycode_to_key(keycode).map(|k| (k, false, mods)),
+            CG_EVENT_FLAGS_CHANGED => {
+                let key = keycode_to_key(keycode)?;
+                if key == HotkeyKey::CapsLock {
+                    let pressed = (flags & CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0;
+                    Some((key, pressed, mods))
+                } else {
+                    None
+                }
+            }
+            CG_EVENT_OTHER_MOUSE_DOWN => {
+                other_mouse_button_to_key(mouse_button).map(|k| (k, true, mods))
+            }
+            CG_EVENT_OTHER_MOUSE_UP => {
+                other_mouse_button_to_key(mouse_button).map(|k| (k, false, mods))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_backend {
+    use super::macos_keymap::*;
     use super::*;
+    use std::ffi::c_void;
+    use std::time::Instant;
+
+    type CFMachPortRef = *mut c_void;
+    type CFRunLoopSourceRef = *mut c_void;
+    type CFRunLoopRef = *mut c_void;
+    type CFStringRef = *const c_void;
+    type CGEventTapProxy = *mut c_void;
+    type CGEventRef = *mut c_void;
+    type CGEventTapCallBack = Option<
+        unsafe extern "C" fn(
+            proxy: CGEventTapProxy,
+            event_type: u32,
+            event: CGEventRef,
+            user_info: *mut c_void,
+        ) -> CGEventRef,
+    >;
+
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> CFMachPortRef;
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopDefaultMode: CFStringRef;
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: CFMachPortRef,
+            order: isize,
+        ) -> CFRunLoopSourceRef;
+        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRunInMode(
+            mode: CFStringRef,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct TapContext {
+        app: AppHandle,
+        matcher: HotkeyMatcher,
+        start: Instant,
+        tap: CFMachPortRef,
+    }
+
+    unsafe extern "C" fn event_tap_callback(
+        _proxy: CGEventTapProxy,
+        event_type: u32,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef {
+        if user_info.is_null() {
+            return event;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ctx = &mut *(user_info as *mut TapContext);
+            if event_type == CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+                || event_type == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+            {
+                if !ctx.tap.is_null() {
+                    CGEventTapEnable(ctx.tap, true);
+                }
+                return;
+            }
+            if event.is_null() {
+                return;
+            }
+            let flags = CGEventGetFlags(event);
+            let (keycode, mouse_button) = match event_type {
+                CG_EVENT_KEY_DOWN | CG_EVENT_KEY_UP | CG_EVENT_FLAGS_CHANGED => (
+                    CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16,
+                    0,
+                ),
+                CG_EVENT_OTHER_MOUSE_DOWN | CG_EVENT_OTHER_MOUSE_UP => (
+                    0,
+                    CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER),
+                ),
+                _ => return,
+            };
+            if let Some((key, pressed, mods)) =
+                translate_event(event_type, keycode, mouse_button, flags)
+            {
+                let now_ms = ctx.start.elapsed().as_millis() as u64;
+                for dto in ctx.matcher.handle_key(key, pressed, mods, now_ms) {
+                    emit_hotkey(&ctx.app, dto);
+                }
+            }
+        }));
+        event
+    }
 
     pub fn start_event_tap(
         app: AppHandle,
         ptt: Option<Accelerator>,
         mute: Option<Accelerator>,
         stop_flag: Arc<AtomicBool>,
-    ) -> Result<(), String> {
-        let _ = (app, ptt, mute, stop_flag);
-        Err("macOS CGEventTap global hotkey backend requires CFRunLoop integration (not yet enabled in this build)".into())
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(
+                "macOS Accessibility permission is required for global hotkeys. \
+                 Grant access in System Settings -> Privacy & Security -> Accessibility, \
+                 then try again."
+                    .to_string(),
+            );
+        }
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let handle = std::thread::Builder::new()
+            .name("campfire-macos-hotkeys".into())
+            .spawn(move || unsafe {
+                let ctx = Box::new(TapContext {
+                    app,
+                    matcher: HotkeyMatcher::new(ptt, mute, DEFAULT_DEBOUNCE_MS),
+                    start: Instant::now(),
+                    tap: std::ptr::null_mut(),
+                });
+                let ctx_ptr = Box::into_raw(ctx);
+
+                let mask = (1u64 << CG_EVENT_KEY_DOWN)
+                    | (1u64 << CG_EVENT_KEY_UP)
+                    | (1u64 << CG_EVENT_FLAGS_CHANGED)
+                    | (1u64 << CG_EVENT_OTHER_MOUSE_DOWN)
+                    | (1u64 << CG_EVENT_OTHER_MOUSE_UP);
+
+                let tap = CGEventTapCreate(
+                    K_CG_HID_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                    mask,
+                    Some(event_tap_callback),
+                    ctx_ptr as *mut c_void,
+                );
+                if tap.is_null() {
+                    drop(Box::from_raw(ctx_ptr));
+                    let _ = ready_tx.send(Err(
+                        "Failed to create macOS CGEventTap; ensure Accessibility permission is enabled in System Settings -> Privacy & Security -> Accessibility".into(),
+                    ));
+                    return;
+                }
+                (*ctx_ptr).tap = tap;
+
+                let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+                if source.is_null() {
+                    CFRelease(tap as *const c_void);
+                    drop(Box::from_raw(ctx_ptr));
+                    let _ = ready_tx.send(Err(
+                        "Failed to create CFRunLoopSource for macOS CGEventTap".into(),
+                    ));
+                    return;
+                }
+
+                let run_loop = CFRunLoopGetCurrent();
+                CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
+                CGEventTapEnable(tap, true);
+                let _ = ready_tx.send(Ok(()));
+
+                while !stop_flag.load(Ordering::SeqCst) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+                }
+
+                CGEventTapEnable(tap, false);
+                CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode);
+                CFRelease(source as *const c_void);
+                CFRelease(tap as *const c_void);
+                drop(Box::from_raw(ctx_ptr));
+            })
+            .map_err(|e| format!("Failed spawning macOS hotkey thread: {e}"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(handle),
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err("macOS hotkey thread terminated unexpectedly".to_string())
+            }
+        }
     }
 }
 
@@ -1160,9 +1491,10 @@ pub async fn hotkeys_configure(
     #[cfg(target_os = "macos")]
     {
         match macos_backend::start_event_tap(app, ptt_acc, mute_acc, Arc::clone(&stop_flag)) {
-            Ok(()) => {
+            Ok(th) => {
                 status.backend = "macos-cgeventtap".to_string();
                 status.active = true;
+                thread_handle = Some(th);
             }
             Err(e) => {
                 status.error = Some(e);
@@ -1369,5 +1701,174 @@ mod tests {
         }
         assert!(flag.load(Ordering::SeqCst));
         assert!(exited.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn macos_keymap_translates_keys_and_mouse_buttons() {
+        use super::macos_keymap::*;
+
+        let letters = [
+            (0, 'A'),
+            (11, 'B'),
+            (8, 'C'),
+            (2, 'D'),
+            (14, 'E'),
+            (3, 'F'),
+            (5, 'G'),
+            (4, 'H'),
+            (34, 'I'),
+            (38, 'J'),
+            (40, 'K'),
+            (37, 'L'),
+            (46, 'M'),
+            (45, 'N'),
+            (31, 'O'),
+            (35, 'P'),
+            (12, 'Q'),
+            (15, 'R'),
+            (1, 'S'),
+            (17, 'T'),
+            (32, 'U'),
+            (9, 'V'),
+            (13, 'W'),
+            (7, 'X'),
+            (16, 'Y'),
+            (6, 'Z'),
+        ];
+        for (code, ch) in letters {
+            assert_eq!(keycode_to_key(code), Some(HotkeyKey::Char(ch)), "code {code}");
+        }
+
+        let digits = [
+            (29, '0'),
+            (18, '1'),
+            (19, '2'),
+            (20, '3'),
+            (21, '4'),
+            (23, '5'),
+            (22, '6'),
+            (26, '7'),
+            (28, '8'),
+            (25, '9'),
+        ];
+        for (code, ch) in digits {
+            assert_eq!(keycode_to_key(code), Some(HotkeyKey::Char(ch)), "code {code}");
+        }
+
+        let fkeys = [
+            (122, 1),
+            (120, 2),
+            (99, 3),
+            (118, 4),
+            (96, 5),
+            (97, 6),
+            (98, 7),
+            (100, 8),
+            (101, 9),
+            (109, 10),
+            (103, 11),
+            (111, 12),
+            (105, 13),
+            (107, 14),
+            (113, 15),
+            (106, 16),
+            (64, 17),
+            (79, 18),
+            (80, 19),
+            (90, 20),
+        ];
+        for (code, n) in fkeys {
+            assert_eq!(keycode_to_key(code), Some(HotkeyKey::Fn(n)), "F{n}");
+        }
+
+        assert_eq!(keycode_to_key(49), Some(HotkeyKey::Space));
+        assert_eq!(keycode_to_key(57), Some(HotkeyKey::CapsLock));
+        assert_eq!(keycode_to_key(50), Some(HotkeyKey::Backquote));
+        assert_eq!(keycode_to_key(48), Some(HotkeyKey::Tab));
+        assert_eq!(keycode_to_key(36), Some(HotkeyKey::Enter));
+        assert_eq!(keycode_to_key(53), Some(HotkeyKey::Escape));
+        assert_eq!(keycode_to_key(51), Some(HotkeyKey::Backspace));
+        assert_eq!(keycode_to_key(0xFFFF), None);
+
+        assert_eq!(other_mouse_button_to_key(3), Some(HotkeyKey::Mouse4));
+        assert_eq!(other_mouse_button_to_key(4), Some(HotkeyKey::Mouse5));
+        assert_eq!(other_mouse_button_to_key(2), None);
+    }
+
+    #[test]
+    fn macos_keymap_flags_and_matcher_end_to_end() {
+        use super::macos_keymap::*;
+
+        let mods = flags_to_modifiers(
+            CG_EVENT_FLAG_MASK_SHIFT
+                | CG_EVENT_FLAG_MASK_CONTROL
+                | CG_EVENT_FLAG_MASK_ALTERNATE
+                | CG_EVENT_FLAG_MASK_COMMAND,
+        );
+        assert!(mods.shift());
+        assert!(mods.ctrl());
+        assert!(mods.alt());
+        assert!(mods.super_key());
+
+        let none = flags_to_modifiers(0);
+        assert!(!none.shift() && !none.ctrl() && !none.alt() && !none.super_key());
+
+        // Event type constants match CGEventType specification.
+        assert_eq!(CG_EVENT_TAP_DISABLED_BY_TIMEOUT, 0xFFFF_FFFE);
+        assert_eq!(CG_EVENT_TAP_DISABLED_BY_USER_INPUT, 0xFFFF_FFFF);
+        assert!(translate_event(CG_EVENT_TAP_DISABLED_BY_TIMEOUT, 0, 0, 0).is_none());
+
+        let ptt = parse_accelerator("Cmd+Shift+V").unwrap();
+        let mute = parse_accelerator("Alt+Mouse4").unwrap();
+        let mut matcher = HotkeyMatcher::new(Some(ptt), Some(mute), 20);
+
+        let cmd_shift = CG_EVENT_FLAG_MASK_COMMAND | CG_EVENT_FLAG_MASK_SHIFT;
+        let (k, pressed, m) = translate_event(CG_EVENT_KEY_DOWN, 9, 0, cmd_shift).unwrap();
+        assert_eq!(
+            matcher.handle_key(k, pressed, m, 100),
+            vec![HotkeyEventDto {
+                action: "ptt".into(),
+                pressed: true,
+            }]
+        );
+
+        // Release V after lifting Shift early still releases PTT.
+        let (k, pressed, m) =
+            translate_event(CG_EVENT_KEY_UP, 9, 0, CG_EVENT_FLAG_MASK_COMMAND).unwrap();
+        assert_eq!(
+            matcher.handle_key(k, pressed, m, 160),
+            vec![HotkeyEventDto {
+                action: "ptt".into(),
+                pressed: false,
+            }]
+        );
+
+        // Alt+Mouse4 press & release.
+        let (k, pressed, m) =
+            translate_event(CG_EVENT_OTHER_MOUSE_DOWN, 0, 3, CG_EVENT_FLAG_MASK_ALTERNATE).unwrap();
+        assert_eq!(
+            matcher.handle_key(k, pressed, m, 200),
+            vec![HotkeyEventDto {
+                action: "mute".into(),
+                pressed: true,
+            }]
+        );
+        let (k, pressed, m) = translate_event(CG_EVENT_OTHER_MOUSE_UP, 0, 3, 0).unwrap();
+        assert_eq!(
+            matcher.handle_key(k, pressed, m, 250),
+            vec![HotkeyEventDto {
+                action: "mute".into(),
+                pressed: false,
+            }]
+        );
+
+        // CapsLock via FlagsChanged uses AlphaShift flag state.
+        let (k, pressed, m) =
+            translate_event(CG_EVENT_FLAGS_CHANGED, 57, 0, CG_EVENT_FLAG_MASK_ALPHA_SHIFT).unwrap();
+        assert_eq!((k, pressed, m.mask), (HotkeyKey::CapsLock, true, 0));
+        let (k, pressed, m) = translate_event(CG_EVENT_FLAGS_CHANGED, 57, 0, 0).unwrap();
+        assert_eq!((k, pressed, m.mask), (HotkeyKey::CapsLock, false, 0));
+        // Non-CapsLock FlagsChanged is ignored.
+        assert!(translate_event(CG_EVENT_FLAGS_CHANGED, 56, 0, CG_EVENT_FLAG_MASK_SHIFT).is_none());
     }
 }

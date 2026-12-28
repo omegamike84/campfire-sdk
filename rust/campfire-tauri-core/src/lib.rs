@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod autostart;
 pub mod hotkeys;
+pub mod media;
 pub mod net;
 pub mod pqc;
 pub mod proxy;
