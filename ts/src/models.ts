@@ -958,6 +958,7 @@ export interface Channel {
   theme_tag: string | null;
   is_listed?: boolean;
   is_archived?: boolean;
+  federation_access?: string;
   active_bridges?: BridgeBadge[];
 }
 
@@ -1655,6 +1656,7 @@ export interface NotificationPreferences {
   push_enabled: boolean;
   sparks_enabled: boolean;
   campfire_lit_enabled: boolean;
+  quiet_hours_enabled?: boolean;
   quiet_hours_start: string | null;
   quiet_hours_end: string | null;
   timezone: string;
@@ -1742,6 +1744,7 @@ export function parseNotificationPreferences(
     push_enabled: Boolean(raw.push_enabled ?? false),
     sparks_enabled: Boolean(raw.notify_sparks ?? raw.sparks_enabled ?? true),
     campfire_lit_enabled: Boolean(raw.notify_campfire_lit ?? raw.campfire_lit_enabled ?? true),
+    quiet_hours_enabled: Boolean(raw.quiet_hours_enabled),
     quiet_hours_start:
       raw.quiet_hours_start !== null && raw.quiet_hours_start !== undefined
         ? String(raw.quiet_hours_start)

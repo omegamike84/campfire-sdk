@@ -5083,7 +5083,7 @@ export class CampfirePortableClient<
     channelId: string,
     messageId: string,
     reactionSlotId: string,
-  ): Promise<Record<string, any>> {
+  ): Promise<void> {
     return socialApi.removeReaction(this._domainCtx(), channelId, messageId, reactionSlotId);
   }
   createCustomEmoji(payload: socialApi.CreateCustomEmojiParams): Promise<CustomEmoji> {

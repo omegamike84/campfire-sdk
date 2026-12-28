@@ -290,8 +290,8 @@ export function removeReaction(
   channelId: string,
   messageId: string,
   reactionSlotId: string,
-): Promise<Record<string, any>> {
-  return ctx.requestJson<Record<string, any>>(
+): Promise<void> {
+  return ctx.requestJson<void>(
     "DELETE",
     `/api/v1/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reactionSlotId)}`,
   );
