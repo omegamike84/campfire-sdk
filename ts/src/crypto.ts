@@ -3919,12 +3919,33 @@ const QUORUM_UPDATE_PAYLOAD_KEYS = [
 const QUORUM_UPDATE_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(QUORUM_UPDATE_PAYLOAD_KEYS);
 
 const HEX_SHA384_ANY_RE = /^[0-9a-fA-F]{96}$/;
-const MAX_MIGRATION_REASON_LEN = 500;
+const MAX_MIGRATION_REASON_LEN = 256;
 const MAX_STEWARD_LABEL_LEN = 120;
+
+function validateIssuedAtP15(value: unknown): number | string {
+  if (isStrictIntP15(value)) {
+    if (value <= 0) {
+      throw new CampfireCryptoError("issued_at must be a positive integer");
+    }
+    return value;
+  }
+  if (typeof value === "string") {
+    if (!value || value !== value.trim()) {
+      throw new CampfireCryptoError(
+        "issued_at ISO-8601 string must be non-empty without surrounding whitespace",
+      );
+    }
+    parseCardUtcIso(value, "issued_at");
+    return value;
+  }
+  throw new CampfireCryptoError(
+    `issued_at must be a positive integer or valid UTC ISO-8601 string, got ${String(value)}`,
+  );
+}
 
 export interface MigrationCertPayload {
   community_id: string;
-  issued_at: number;
+  issued_at: number | string;
   monotonic_seq: number;
   new_api_base_url: string;
   new_domain: string;
@@ -3957,7 +3978,7 @@ export interface StewardPubEntry {
 
 export interface QuorumUpdatePayload {
   community_id: string;
-  issued_at: number;
+  issued_at: number | string;
   new_stewards: StewardPubEntry[];
   new_threshold: number;
   quorum_seq: number;
@@ -4284,7 +4305,7 @@ export interface BuildMigrationCertPayloadInput extends MigrationUrlOptions {
   new_server_sig_fp?: string;
   monotonic_seq: number;
   threshold: number;
-  issued_at: number;
+  issued_at: number | string;
   reason?: string;
 }
 
@@ -4329,9 +4350,7 @@ export function buildMigrationCertPayload(
       `threshold must be an integer in [1, ${MAX_COMMUNITY_STEWARDS}]`,
     );
   }
-  if (!isStrictIntP15(input.issued_at) || input.issued_at < 0) {
-    throw new CampfireCryptoError("issued_at must be an integer >= 0");
-  }
+  const issuedAtVal = validateIssuedAtP15(input.issued_at);
   const reason = input.reason ?? "";
   if (typeof reason !== "string" || reason.length > MAX_MIGRATION_REASON_LEN) {
     throw new CampfireCryptoError(
@@ -4340,7 +4359,7 @@ export function buildMigrationCertPayload(
   }
   return {
     community_id: input.community_id,
-    issued_at: input.issued_at,
+    issued_at: issuedAtVal,
     monotonic_seq: input.monotonic_seq,
     new_api_base_url: apiUrl,
     new_domain: newDom,
@@ -4404,6 +4423,11 @@ function verifyQuorumSigs(
 ): string[] {
   if (!Array.isArray(quorumSigs) || quorumSigs.length === 0) {
     throw new CampfireCryptoError(`${label} quorum_sigs must be a non-empty array`);
+  }
+  if (quorumSigs.length > MAX_COMMUNITY_STEWARDS) {
+    throw new CampfireCryptoError(
+      `${label} quorum_sigs exceeds max stewards (${MAX_COMMUNITY_STEWARDS})`,
+    );
   }
   const seenFps = new Set<string>();
   const validFps: string[] = [];
@@ -4558,7 +4582,7 @@ export interface BuildQuorumUpdatePayloadInput {
     steward_sig_fp?: string;
     steward_sig_pub: Uint8Array | string;
   }>;
-  issued_at: number;
+  issued_at: number | string;
 }
 
 export function buildQuorumUpdatePayload(
@@ -4570,9 +4594,7 @@ export function buildQuorumUpdatePayload(
   if (!isStrictIntP15(input.quorum_seq) || input.quorum_seq < 1) {
     throw new CampfireCryptoError("quorum_seq must be an integer >= 1");
   }
-  if (!isStrictIntP15(input.issued_at) || input.issued_at < 0) {
-    throw new CampfireCryptoError("issued_at must be an integer >= 0");
-  }
+  const issuedAtVal = validateIssuedAtP15(input.issued_at);
   if (!isStrictIntP15(input.new_threshold)) {
     throw new CampfireCryptoError("new_threshold must be an integer");
   }
@@ -4637,7 +4659,7 @@ export function buildQuorumUpdatePayload(
   normalized.sort((a, b) => (a.steward_sig_fp < b.steward_sig_fp ? -1 : a.steward_sig_fp > b.steward_sig_fp ? 1 : 0));
   return {
     community_id: input.community_id,
-    issued_at: input.issued_at,
+    issued_at: issuedAtVal,
     new_stewards: normalized,
     new_threshold: input.new_threshold,
     quorum_seq: input.quorum_seq,

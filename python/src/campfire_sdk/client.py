@@ -5169,7 +5169,7 @@ class CampfireClient:
         resp = await self._request(
             "POST",
             "/api/v1/admin/community/migration-cert",
-            json_body=dict(cert),
+            json_body={"cert": dict(cert)},
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}
@@ -5190,13 +5190,11 @@ class CampfireClient:
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}
 
-    async def unregister_keeper(self, *, keeper_id: str | None = None) -> dict[str, Any]:
-        """Unregister a Hearth Keeper mirror."""
-        params = {"keeper_id": keeper_id} if keeper_id is not None else None
+    async def unregister_keeper(self) -> dict[str, Any]:
+        """Unregister the authenticated user as a Hearth Keeper mirror."""
         resp = await self._request(
             "DELETE",
             "/api/v1/keeper/register",
-            params=params,
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}
@@ -5216,18 +5214,18 @@ class CampfireClient:
     async def get_keeper_log(
         self,
         *,
-        after_seq: int = 0,
+        since_seq: int = 0,
         limit: int = 500,
     ) -> dict[str, Any]:
-        """Fetch signed, hash-chained replication log entries after ``after_seq``."""
-        if isinstance(after_seq, bool) or not isinstance(after_seq, int) or after_seq < 0:
-            raise ValueError(f"after_seq must be an integer >= 0, got {after_seq!r}")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 1000):
-            raise ValueError(f"limit must be an integer in [1, 1000], got {limit!r}")
+        """Fetch signed, hash-chained replication log entries after ``since_seq``."""
+        if isinstance(since_seq, bool) or not isinstance(since_seq, int) or since_seq < 0:
+            raise ValueError(f"since_seq must be an integer >= 0, got {since_seq!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
+            raise ValueError(f"limit must be an integer in [1, 500], got {limit!r}")
         resp = await self._request(
             "GET",
             "/api/v1/keeper/log",
-            params={"after_seq": after_seq, "limit": limit},
+            params={"since_seq": since_seq, "limit": limit},
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}

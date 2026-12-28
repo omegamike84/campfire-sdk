@@ -3511,7 +3511,7 @@ class DomainMigrationCertificate:
     new_server_sig_pub: str
     monotonic_seq: int
     threshold: int
-    issued_at: int
+    issued_at: int | str
     reason: str
     quorum_sigs: tuple[dict[str, str], ...] = ()
 
@@ -3550,6 +3550,11 @@ class DomainMigrationCertificate:
         raw_seq = data["monotonic_seq"]
         raw_thresh = data["threshold"]
         raw_issued = data["issued_at"]
+        issued_at: int | str
+        if _is_strict_int(raw_issued) or isinstance(raw_issued, str):
+            issued_at = raw_issued
+        else:
+            issued_at = int(str(raw_issued))
         return cls(
             community_id=str(data["community_id"]).lower(),
             old_domain=str(data["old_domain"]),
@@ -3559,7 +3564,7 @@ class DomainMigrationCertificate:
             new_server_sig_pub=str(data["new_server_sig_pub"]),
             monotonic_seq=raw_seq if _is_strict_int(raw_seq) else int(str(raw_seq)),
             threshold=raw_thresh if _is_strict_int(raw_thresh) else int(str(raw_thresh)),
-            issued_at=raw_issued if _is_strict_int(raw_issued) else int(str(raw_issued)),
+            issued_at=issued_at,
             reason=str(data.get("reason") or ""),
             quorum_sigs=tuple(sigs),
         )
@@ -3569,8 +3574,8 @@ class DomainMigrationCertificate:
 class CommunityRootInfo:
     """Public response from ``GET /api/v1/community/root``."""
 
-    community_id: str
-    threshold: int
+    community_id: str | None
+    threshold: int | None
     quorum_seq: int
     stewards: tuple[StewardInfo, ...] = ()
     latest_migration_cert: DomainMigrationCertificate | None = None
@@ -3587,11 +3592,20 @@ class CommunityRootInfo:
             if isinstance(raw_cert, Mapping)
             else None
         )
-        raw_thresh = data["threshold"]
+        raw_cid = data.get("community_id")
+        community_id = str(raw_cid).lower() if raw_cid is not None else None
+        raw_thresh = (
+            data["quorum_threshold"]
+            if "quorum_threshold" in data
+            else data.get("threshold")
+        )
+        threshold: int | None = None
+        if raw_thresh is not None:
+            threshold = raw_thresh if _is_strict_int(raw_thresh) else int(str(raw_thresh))
         raw_qseq = data.get("quorum_seq", 0)
         return cls(
-            community_id=str(data["community_id"]).lower(),
-            threshold=raw_thresh if _is_strict_int(raw_thresh) else int(str(raw_thresh)),
+            community_id=community_id,
+            threshold=threshold,
             quorum_seq=raw_qseq if _is_strict_int(raw_qseq) else int(str(raw_qseq)),
             stewards=stewards,
             latest_migration_cert=cert,
@@ -3644,18 +3658,25 @@ class KeeperStatus:
     label: str = ""
     quota_bytes: int | None = None
     last_seq: int = 0
+    head_seq: int = 0
     latest_entry_hash: str | None = None
     blob_count: int = 0
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> KeeperStatus:
+        raw_id = data.get("id") if data.get("id") is not None else data.get("keeper_id")
         raw_quota = data.get("quota_bytes")
-        raw_last_seq = data.get("last_seq", data.get("latest_seq", 0))
+        raw_last_seq = (
+            data["last_synced_seq"]
+            if data.get("last_synced_seq") is not None
+            else data.get("last_seq", data.get("latest_seq", 0))
+        )
+        raw_head_seq = data.get("head_seq", 0)
         raw_blobs = data.get("blob_count", 0)
         return cls(
-            registered=bool(data.get("registered", data.get("keeper_id") is not None)),
-            keeper_id=str(data["keeper_id"]) if data.get("keeper_id") is not None else None,
+            registered=bool(data.get("registered", raw_id is not None)),
+            keeper_id=str(raw_id) if raw_id is not None else None,
             label=str(data.get("label") or ""),
             quota_bytes=(
                 (raw_quota if _is_strict_int(raw_quota) else int(str(raw_quota)))
@@ -3663,6 +3684,7 @@ class KeeperStatus:
                 else None
             ),
             last_seq=raw_last_seq if _is_strict_int(raw_last_seq) else int(str(raw_last_seq)),
+            head_seq=raw_head_seq if _is_strict_int(raw_head_seq) else int(str(raw_head_seq)),
             latest_entry_hash=(
                 str(data["latest_entry_hash"])
                 if data.get("latest_entry_hash") is not None

@@ -9,6 +9,7 @@ import {
   ALLOWED_REPLICATION_ENTRY_TYPES,
   CampfireClient,
   CampfireClientError,
+  CampfirePortableClient,
   COMMUNITY_MIGRATION_SIG_DOMAIN,
   COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN,
   COMMUNITY_ROOT_DOMAIN,
@@ -137,6 +138,61 @@ test("migration cert vectors verify and tampered/invalid certs fail", () => {
   const badCert = structuredClone(vec.migration_cert_valid);
   badCert.quorum_sigs = [badCert.quorum_sigs[0], signMigrationCert(badCert, outsider.privateKey)];
   assert.throws(() => verifyMigrationCert(badCert, activeMap), CampfireCryptoError);
+
+  const extraKeyCert = structuredClone(vec.migration_cert_valid);
+  extraKeyCert.unexpected = true;
+  assert.throws(() => verifyMigrationCert(extraKeyCert, activeMap), CampfireCryptoError);
+
+  const oversizedSigs = structuredClone(vec.migration_cert_valid);
+  oversizedSigs.quorum_sigs = Array.from(
+    { length: MAX_COMMUNITY_STEWARDS + 1 },
+    () => oversizedSigs.quorum_sigs[0],
+  );
+  assert.throws(() => verifyMigrationCert(oversizedSigs, activeMap), CampfireCryptoError);
+
+  assert.throws(
+    () =>
+      buildMigrationCertPayload({
+        community_id: vec.community_id,
+        old_domain: "old.campfire.example",
+        new_domain: "new.campfire.example",
+        new_api_base_url: "https://new.campfire.example",
+        new_server_sig_pub: vec.new_server.new_server_sig_pub_b64,
+        monotonic_seq: 2,
+        threshold: 2,
+        issued_at: 1767225601,
+        reason: "r".repeat(257),
+      }),
+    CampfireCryptoError,
+  );
+
+  for (const badIat of [0, -5, "", "2026-01-01T00:00:00+02:00", "2026-02-30T00:00:00Z", "nope"]) {
+    assert.throws(
+      () =>
+        buildMigrationCertPayload({
+          community_id: vec.community_id,
+          old_domain: "old.campfire.example",
+          new_domain: "new.campfire.example",
+          new_api_base_url: "https://new.campfire.example",
+          new_server_sig_pub: vec.new_server.new_server_sig_pub_b64,
+          monotonic_seq: 2,
+          threshold: 2,
+          issued_at: badIat as any,
+        }),
+      CampfireCryptoError,
+    );
+  }
+  const isoPayload = buildMigrationCertPayload({
+    community_id: vec.community_id,
+    old_domain: "old.campfire.example",
+    new_domain: "new.campfire.example",
+    new_api_base_url: "https://new.campfire.example",
+    new_server_sig_pub: vec.new_server.new_server_sig_pub_b64,
+    monotonic_seq: 2,
+    threshold: 2,
+    issued_at: "2026-12-28T00:00:00Z",
+  });
+  assert.equal(isoPayload.issued_at, "2026-12-28T00:00:00Z");
 });
 
 test("quorum update vector verifies and rejects invalid variants", () => {
@@ -210,7 +266,7 @@ test("Phase 15 REST client methods and WS parser work end-to-end", async () => {
       return new Response(
         JSON.stringify({
           community_id: vec.community_id,
-          threshold: 2,
+          quorum_threshold: 2,
           quorum_seq: 1,
           stewards: vec.stewards,
           latest_migration_cert: vec.migration_cert_valid,
@@ -219,30 +275,83 @@ test("Phase 15 REST client methods and WS parser work end-to-end", async () => {
       );
     }
     if (method === "PUT" && url.pathname === "/api/v1/admin/community/quorum") {
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          community_id: vec.community_id,
+          quorum_threshold: 2,
+          quorum_seq: 1,
+          stewards: [],
+          latest_migration_cert: null,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     if (method === "POST" && url.pathname === "/api/v1/admin/community/migration-cert") {
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      assert.deepEqual(Object.keys(body), ["cert"]);
+      assert.equal(body.cert.community_id, vec.community_id);
+      return new Response(
+        JSON.stringify({
+          community_id: vec.community_id,
+          monotonic_seq: 1,
+          old_domain: "old.campfire.example",
+          new_domain: "new.campfire.example",
+          new_api_base_url: "https://new.campfire.example",
+          new_server_sig_fp: vec.new_server.new_server_sig_fp,
+          cert: body.cert,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     if (method === "POST" && url.pathname === "/api/v1/keeper/register") {
-      return new Response(JSON.stringify({ registered: true, keeper_id: "k1" }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          registered: true,
+          id: "00000000-0000-0000-0000-000000000001",
+          quota_bytes: 1_073_741_824,
+          last_synced_seq: 0,
+          enabled: true,
+          head_seq: 3,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     if (method === "GET" && url.pathname === "/api/v1/keeper/status") {
-      return new Response(JSON.stringify({ registered: true, keeper_id: "k1", last_seq: 3 }), {
-        status: 200,
-      });
+      return new Response(
+        JSON.stringify({
+          registered: true,
+          id: "00000000-0000-0000-0000-000000000001",
+          last_synced_seq: 3,
+          head_seq: 9,
+          enabled: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     if (method === "DELETE" && url.pathname === "/api/v1/keeper/register") {
-      return new Response(JSON.stringify({ deleted: true }), { status: 200 });
+      assert.equal(url.searchParams.has("keeper_id"), false);
+      return new Response(null, { status: 204 });
     }
     if (method === "POST" && url.pathname === "/api/v1/keeper/snapshot") {
-      return new Response(JSON.stringify({ snapshot_seq: 3 }), { status: 200 });
+      return new Response(
+        JSON.stringify({ appended: 3, head_seq: 3, head_entry_hash: "a".repeat(96) }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     if (method === "GET" && url.pathname === "/api/v1/keeper/log") {
-      assert.equal(url.searchParams.get("after_seq"), "0");
-      return new Response(JSON.stringify({ entries: vec.replication_log, has_more: false }), {
-        status: 200,
-      });
+      assert.equal(url.searchParams.has("after_seq"), false);
+      assert.equal(url.searchParams.get("since_seq"), "0");
+      const limit = Number(url.searchParams.get("limit"));
+      assert.ok(limit >= 1 && limit <= 500);
+      return new Response(
+        JSON.stringify({
+          entries: vec.replication_log,
+          head_seq: 3,
+          next_since_seq: 3,
+          has_more: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     if (method === "GET" && url.pathname === "/api/v1/keeper/blobs/blob-1") {
       const body = tamperBlob ? Buffer.from("corrupted") : blobBytes;
@@ -252,7 +361,13 @@ test("Phase 15 REST client methods and WS parser work end-to-end", async () => {
       });
     }
     if (method === "POST" && url.pathname === "/api/v1/admin/community/repitch") {
-      return new Response(JSON.stringify({ restored: true }), { status: 200 });
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      assert.ok("source_server_sig_pub" in body);
+      assert.ok("entries" in body);
+      return new Response(
+        JSON.stringify({ ok: true, entries_restored: body.entries.length, head_seq: 0 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
     }
     return new Response("not found", { status: 404 });
   };
@@ -264,19 +379,36 @@ test("Phase 15 REST client methods and WS parser work end-to-end", async () => {
 
   const root = parseCommunityRootInfo(await client.getCommunityRoot());
   assert.equal(root.community_id, vec.community_id);
+  assert.equal(root.threshold, 2);
   assert.equal(root.latest_migration_cert?.new_domain, "new.campfire.example");
 
-  assert.equal((await client.updateCommunityQuorum(vec.quorum_update_valid)).ok, true);
-  assert.equal((await client.publishMigrationCert(vec.migration_cert_valid)).ok, true);
-  assert.equal((await client.registerKeeper({ label: "nas" })).keeper_id, "k1");
+  const emptyRoot = parseCommunityRootInfo({
+    community_id: null,
+    quorum_threshold: null,
+    quorum_seq: 0,
+    stewards: [],
+    latest_migration_cert: null,
+  });
+  assert.equal(emptyRoot.community_id, null);
+  assert.equal(emptyRoot.threshold, null);
+
+  assert.equal((await client.updateCommunityQuorum(vec.quorum_update_valid)).quorum_seq, 1);
+  assert.equal((await client.publishMigrationCert(vec.migration_cert_valid)).monotonic_seq, 1);
+  assert.equal(
+    (await client.registerKeeper({ quota_bytes: 1_073_741_824 })).id,
+    "00000000-0000-0000-0000-000000000001",
+  );
 
   const status = parseKeeperStatus(await client.getKeeperStatus());
   assert.equal(status.registered, true);
+  assert.equal(status.keeper_id, "00000000-0000-0000-0000-000000000001");
   assert.equal(status.last_seq, 3);
+  assert.equal(status.head_seq, 9);
 
-  assert.equal((await client.triggerKeeperSnapshot()).snapshot_seq, 3);
-  const logPage = await client.getKeeperLog({ afterSeq: 0, limit: 100 });
+  assert.equal((await client.triggerKeeperSnapshot()).head_seq, 3);
+  const logPage = await client.getKeeperLog({ sinceSeq: 0, limit: 100 });
   assert.equal(logPage.entries.length, 3);
+  await assert.rejects(() => client.getKeeperLog({ sinceSeq: 0, limit: 501 }), RangeError);
 
   const dl = await client.downloadKeeperBlob("blob-1", { expectedSha384: blobSha });
   assert.deepEqual(dl.bytes, blobBytes);
@@ -286,8 +418,25 @@ test("Phase 15 REST client methods and WS parser work end-to-end", async () => {
   await assert.rejects(() => client.downloadKeeperBlob("blob-1"), CampfireClientError);
   tamperBlob = false;
 
-  assert.equal((await client.repitchCommunity({ entries: [] })).restored, true);
-  assert.equal((await client.unregisterKeeper({ keeperId: "k1" })).deleted, true);
+  assert.equal(
+    (
+      await client.repitchCommunity({
+        source_server_sig_pub: vec.server_identity.server_sig_pub_b64,
+        entries: [],
+      })
+    ).ok,
+    true,
+  );
+  assert.deepEqual(await client.unregisterKeeper(), {});
+
+  const portable = new CampfirePortableClient("https://old.campfire.example", {
+    accessToken: "tok",
+    fetchImpl: mockFetch,
+  });
+  assert.equal((await portable.publishMigrationCert(vec.migration_cert_valid)).monotonic_seq, 1);
+  assert.equal((await portable.getKeeperLog({ sinceSeq: 0, limit: 500 })).entries.length, 3);
+  await assert.rejects(() => portable.getKeeperLog({ sinceSeq: 0, limit: 501 }), RangeError);
+  assert.deepEqual(await portable.unregisterKeeper(), {});
 
   assert.ok(PHASE15_WS_EVENTS.includes("community_migration_announced"));
   const ev = parsePhase15WsEvent({

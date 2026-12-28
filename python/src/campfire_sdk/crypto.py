@@ -4098,8 +4098,25 @@ _QUORUM_UPDATE_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _HEX_SHA384_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{96}$")
-_MAX_MIGRATION_REASON_LEN: Final[int] = 500
+_MAX_MIGRATION_REASON_LEN: Final[int] = 256
 _MAX_STEWARD_LABEL_LEN: Final[int] = 120
+
+
+def _validate_issued_at_p15(value: Any) -> int | str:
+    if _is_strict_int_p15(value):
+        if value <= 0:
+            raise CampfireCryptoError("issued_at must be a positive integer")
+        return value
+    if isinstance(value, str):
+        if not value or value != value.strip():
+            raise CampfireCryptoError(
+                "issued_at ISO-8601 string must be non-empty without surrounding whitespace"
+            )
+        _card_parse_utc_iso(value, field_name="issued_at")
+        return value
+    raise CampfireCryptoError(
+        f"issued_at must be a positive integer or valid UTC ISO-8601 string, got {value!r}"
+    )
 
 
 def canonical_json_utf8(obj: Any) -> bytes:
@@ -4317,7 +4334,7 @@ def build_migration_cert_payload(
     new_server_sig_fp: str | None = None,
     monotonic_seq: int,
     threshold: int,
-    issued_at: int,
+    issued_at: int | str,
     reason: str = "",
     allow_loopback_http: bool = False,
     allowlist_http_hosts: Sequence[str] = (),
@@ -4353,15 +4370,14 @@ def build_migration_cert_payload(
         raise CampfireCryptoError("monotonic_seq must be an integer >= 1")
     if not _is_strict_int_p15(threshold) or not (1 <= threshold <= MAX_COMMUNITY_STEWARDS):
         raise CampfireCryptoError(f"threshold must be an integer in [1, {MAX_COMMUNITY_STEWARDS}]")
-    if not _is_strict_int_p15(issued_at) or issued_at < 0:
-        raise CampfireCryptoError("issued_at must be an integer >= 0")
+    issued_at_val = _validate_issued_at_p15(issued_at)
     if not isinstance(reason, str) or len(reason) > _MAX_MIGRATION_REASON_LEN:
         raise CampfireCryptoError(
             f"reason must be a string with length <= {_MAX_MIGRATION_REASON_LEN}"
         )
     return {
         "community_id": community_id,
-        "issued_at": issued_at,
+        "issued_at": issued_at_val,
         "monotonic_seq": monotonic_seq,
         "new_api_base_url": api_url,
         "new_domain": new_dom,
@@ -4415,6 +4431,10 @@ def _verify_quorum_sigs(
 ) -> list[str]:
     if not isinstance(quorum_sigs, list) or not quorum_sigs:
         raise CampfireCryptoError(f"{label} quorum_sigs must be a non-empty list")
+    if len(quorum_sigs) > MAX_COMMUNITY_STEWARDS:
+        raise CampfireCryptoError(
+            f"{label} quorum_sigs exceeds max stewards ({MAX_COMMUNITY_STEWARDS})"
+        )
     seen_fps: set[str] = set()
     valid_fps: list[str] = []
     for item in quorum_sigs:
@@ -4557,15 +4577,14 @@ def build_quorum_update_payload(
     quorum_seq: int,
     new_threshold: int,
     new_stewards: Sequence[Mapping[str, Any]],
-    issued_at: int,
+    issued_at: int | str,
 ) -> dict[str, Any]:
     """Build the canonical payload dict for a Steward quorum rotation update."""
     if not isinstance(community_id, str) or not _HEX_SHA384_LOWER_RE.fullmatch(community_id):
         raise CampfireCryptoError("community_id must be a lowercase 96-hex SHA-384 digest")
     if not _is_strict_int_p15(quorum_seq) or quorum_seq < 1:
         raise CampfireCryptoError("quorum_seq must be an integer >= 1")
-    if not _is_strict_int_p15(issued_at) or issued_at < 0:
-        raise CampfireCryptoError("issued_at must be an integer >= 0")
+    issued_at_val = _validate_issued_at_p15(issued_at)
     if not _is_strict_int_p15(new_threshold):
         raise CampfireCryptoError("new_threshold must be an integer")
     if not isinstance(new_stewards, Sequence) or isinstance(new_stewards, (str, bytes)):
@@ -4616,7 +4635,7 @@ def build_quorum_update_payload(
     normalized.sort(key=lambda entry: entry["steward_sig_fp"])
     return {
         "community_id": community_id,
-        "issued_at": issued_at,
+        "issued_at": issued_at_val,
         "new_stewards": normalized,
         "new_threshold": new_threshold,
         "quorum_seq": quorum_seq,

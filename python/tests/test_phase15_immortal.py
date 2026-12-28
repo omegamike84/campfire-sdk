@@ -182,6 +182,59 @@ def test_migration_cert_vectors_and_rejections() -> None:
     with pytest.raises(crypto.CampfireCryptoError):
         verify_migration_cert(bad_sig_cert, active_map)
 
+    # Extra unexpected key rejected
+    extra_key_cert = copy.deepcopy(vec["migration_cert_valid"])
+    extra_key_cert["unexpected"] = True
+    with pytest.raises(crypto.CampfireCryptoError):
+        verify_migration_cert(extra_key_cert, active_map)
+
+    # Oversized quorum_sigs rejected (> MAX_COMMUNITY_STEWARDS)
+    oversized_sigs = copy.deepcopy(vec["migration_cert_valid"])
+    oversized_sigs["quorum_sigs"] = [
+        oversized_sigs["quorum_sigs"][0] for _ in range(MAX_COMMUNITY_STEWARDS + 1)
+    ]
+    with pytest.raises(crypto.CampfireCryptoError):
+        verify_migration_cert(oversized_sigs, active_map)
+
+    # Reason > 256 chars rejected
+    with pytest.raises(crypto.CampfireCryptoError):
+        build_migration_cert_payload(
+            community_id=vec["community_id"],
+            old_domain="old.campfire.example",
+            new_domain="new.campfire.example",
+            new_api_base_url="https://new.campfire.example",
+            new_server_sig_pub=vec["new_server"]["new_server_sig_pub_b64"],
+            monotonic_seq=2,
+            threshold=2,
+            issued_at=1767225601,
+            reason="r" * 257,
+        )
+
+    # Strict issued_at validation: reject 0, negative, non-UTC, malformed; accept UTC ISO-8601
+    for bad_iat in (0, -5, True, "", "2026-01-01T00:00:00+02:00", "2026-02-30T00:00:00Z", "nope"):
+        with pytest.raises(crypto.CampfireCryptoError):
+            build_migration_cert_payload(
+                community_id=vec["community_id"],
+                old_domain="old.campfire.example",
+                new_domain="new.campfire.example",
+                new_api_base_url="https://new.campfire.example",
+                new_server_sig_pub=vec["new_server"]["new_server_sig_pub_b64"],
+                monotonic_seq=2,
+                threshold=2,
+                issued_at=bad_iat,  # type: ignore[arg-type]
+            )
+    iso_payload = build_migration_cert_payload(
+        community_id=vec["community_id"],
+        old_domain="old.campfire.example",
+        new_domain="new.campfire.example",
+        new_api_base_url="https://new.campfire.example",
+        new_server_sig_pub=vec["new_server"]["new_server_sig_pub_b64"],
+        monotonic_seq=2,
+        threshold=2,
+        issued_at="2026-12-28T00:00:00Z",
+    )
+    assert iso_payload["issued_at"] == "2026-12-28T00:00:00Z"
+
 
 def test_quorum_update_vector_and_rejections() -> None:
     vec = _load_vectors()
@@ -215,6 +268,22 @@ def test_quorum_update_vector_and_rejections() -> None:
     with pytest.raises(crypto.CampfireCryptoError):
         verify_quorum_update(unsorted, active_map, vec["threshold"])
 
+    # Extra key rejected in quorum update
+    extra_qu = copy.deepcopy(qu)
+    extra_qu["extra"] = 1
+    with pytest.raises(crypto.CampfireCryptoError):
+        verify_quorum_update(extra_qu, active_map, vec["threshold"])
+
+    # Invalid issued_at rejected in quorum update
+    with pytest.raises(crypto.CampfireCryptoError):
+        build_quorum_update_payload(
+            community_id=vec["community_id"],
+            quorum_seq=2,
+            new_threshold=2,
+            new_stewards=qu["new_stewards"],
+            issued_at=0,
+        )
+
     # Fresh build + sign
     fresh = build_quorum_update_payload(
         community_id=vec["community_id"],
@@ -226,6 +295,16 @@ def test_quorum_update_vector_and_rejections() -> None:
     s0 = sign_quorum_update(fresh, crypto.b64_decode(vec["stewards"][0]["steward_sig_priv_b64"]))
     s1 = sign_quorum_update(fresh, crypto.b64_decode(vec["stewards"][1]["steward_sig_priv_b64"]))
     assert verify_quorum_update(dict(fresh, quorum_sigs=[s0, s1]), active_map, 2)["valid"] is True
+
+    # Valid UTC ISO-8601 issued_at works in quorum update
+    iso_qu = build_quorum_update_payload(
+        community_id=vec["community_id"],
+        quorum_seq=2,
+        new_threshold=2,
+        new_stewards=qu["new_stewards"],
+        issued_at="2026-12-28T01:02:03Z",
+    )
+    assert iso_qu["issued_at"] == "2026-12-28T01:02:03Z"
 
 
 def test_replication_log_chain_vector_and_rejections() -> None:
@@ -313,24 +392,34 @@ def test_hearth_keeper_mirror_quota_integrity_and_repitch(tmp_path: Path) -> Non
     reloaded.store_blob("blob-001", blob_data, header_sha384=blob_sha)
     assert reloaded.get_blob("blob-001") == blob_data
 
+    # Missing / null / invalid SHA-384 rejected
+    with pytest.raises(KeeperIntegrityError):
+        reloaded.store_blob("blob-missing-sha", blob_data)
+    with pytest.raises(KeeperIntegrityError):
+        reloaded.store_blob("blob-null-sha", blob_data, header_sha384=None, expected_sha384=None)
+    with pytest.raises(KeeperIntegrityError):
+        reloaded.store_blob("blob-bad-sha", blob_data, expected_sha384="not-a-hex-digest")
+
     # Mismatched header SHA-384 rejected
     with pytest.raises(KeeperIntegrityError):
         reloaded.store_blob("blob-002", blob_data, header_sha384="0" * 96)
 
     # Path traversal rejected
     with pytest.raises(KeeperError):
-        reloaded.store_blob("../escape", blob_data)
+        reloaded.store_blob("../escape", blob_data, expected_sha384=blob_sha)
 
     # Quota enforcement
+    huge_data = b"x" * 25000
+    huge_sha = hashlib.sha384(huge_data).hexdigest()
     with pytest.raises(KeeperQuotaExceededError):
-        reloaded.store_blob("blob-huge", b"x" * 25000)
+        reloaded.store_blob("blob-huge", huge_data, expected_sha384=huge_sha)
 
-    # Export re-pitch bundle
+    # Export re-pitch bundle matches server RepitchRequest wire schema
     bundle = reloaded.export_repitch_bundle(include_blobs=True)
-    assert bundle["community_id"] == vec["community_id"]
-    assert bundle["last_seq"] == 3
+    assert set(bundle.keys()) == {"source_server_sig_pub", "entries", "blobs"}
+    assert bundle["source_server_sig_pub"] == server_pub
     assert len(bundle["entries"]) == 3
-    assert crypto.b64_decode(bundle["blobs_b64"]["blob-001"]) == blob_data
+    assert crypto.b64_decode(bundle["blobs"]["blob-001"]) == blob_data
 
 
 async def test_phase15_rest_client_ws_and_keeper_sync(tmp_path: Path) -> None:
@@ -372,7 +461,7 @@ async def test_phase15_rest_client_ws_and_keeper_sync(tmp_path: Path) -> None:
                 200,
                 json={
                     "community_id": vec["community_id"],
-                    "threshold": 2,
+                    "quorum_threshold": 2,
                     "quorum_seq": 1,
                     "stewards": [
                         {
@@ -386,26 +475,78 @@ async def test_phase15_rest_client_ws_and_keeper_sync(tmp_path: Path) -> None:
                 },
             )
         if request.method == "PUT" and path == "/api/v1/admin/community/quorum":
-            return httpx.Response(200, json={"ok": True, "quorum_seq": 1})
+            return httpx.Response(
+                200,
+                json={
+                    "community_id": vec["community_id"],
+                    "quorum_threshold": 2,
+                    "quorum_seq": 1,
+                    "stewards": [],
+                    "latest_migration_cert": None,
+                },
+            )
         if request.method == "POST" and path == "/api/v1/admin/community/migration-cert":
-            return httpx.Response(200, json={"ok": True, "monotonic_seq": 1})
+            body = json.loads(request.content.decode("utf-8"))
+            assert set(body.keys()) == {"cert"}
+            assert body["cert"]["community_id"] == vec["community_id"]
+            return httpx.Response(
+                200,
+                json={
+                    "community_id": vec["community_id"],
+                    "monotonic_seq": 1,
+                    "old_domain": "old.campfire.example",
+                    "new_domain": "new.campfire.example",
+                    "new_api_base_url": "https://new.campfire.example",
+                    "new_server_sig_fp": vec["new_server"]["new_server_sig_fp"],
+                    "cert": body["cert"],
+                },
+            )
         if request.method == "POST" and path == "/api/v1/keeper/register":
-            return httpx.Response(200, json={"registered": True, "keeper_id": "k1"})
+            return httpx.Response(
+                200,
+                json={
+                    "registered": True,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "quota_bytes": 1_073_741_824,
+                    "last_synced_seq": 0,
+                    "enabled": True,
+                    "head_seq": 4,
+                },
+            )
         if request.method == "GET" and path == "/api/v1/keeper/status":
             return httpx.Response(
                 200,
-                json={"registered": True, "keeper_id": "k1", "last_seq": 4, "blob_count": 1},
+                json={
+                    "registered": True,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "last_synced_seq": 4,
+                    "head_seq": 7,
+                    "enabled": True,
+                },
             )
         if request.method == "DELETE" and path == "/api/v1/keeper/register":
-            return httpx.Response(200, json={"deleted": True})
+            assert "keeper_id" not in request.url.params
+            return httpx.Response(204)
         if request.method == "POST" and path == "/api/v1/keeper/snapshot":
-            return httpx.Response(200, json={"snapshot_seq": 4})
+            return httpx.Response(
+                200, json={"appended": 4, "head_seq": 4, "head_entry_hash": "a" * 96}
+            )
         if request.method == "GET" and path == "/api/v1/keeper/log":
-            after_seq = int(request.url.params.get("after_seq", "0"))
-            subset = [e for e in all_entries if e["seq"] > after_seq]
+            assert "after_seq" not in request.url.params
+            assert "since_seq" in request.url.params
+            since_seq = int(request.url.params["since_seq"])
+            limit = int(request.url.params["limit"])
+            assert 1 <= limit <= 500
+            subset = [e for e in all_entries if e["seq"] > since_seq][:limit]
+            next_since = subset[-1]["seq"] if subset else since_seq
             return httpx.Response(
                 200,
-                json={"entries": subset, "has_more": False, "server_sig_pub": server_pub},
+                json={
+                    "entries": subset,
+                    "head_seq": len(all_entries),
+                    "next_since_seq": next_since,
+                    "has_more": False,
+                },
             )
         if request.method == "GET" and path == "/api/v1/keeper/blobs/blob-abc":
             body = b"corrupted" if tamper_blob else blob_bytes
@@ -415,7 +556,28 @@ async def test_phase15_rest_client_ws_and_keeper_sync(tmp_path: Path) -> None:
                 headers={"X-Campfire-Blob-Sha384": blob_sha},
             )
         if request.method == "POST" and path == "/api/v1/admin/community/repitch":
-            return httpx.Response(200, json={"restored": True})
+            body = json.loads(request.content.decode("utf-8"))
+            assert "source_server_sig_pub" in body
+            assert "entries" in body
+            assert "server_sig_pub_b64" not in body
+            assert "blobs_b64" not in body
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "community_id": vec["community_id"],
+                    "entries_restored": len(body["entries"]),
+                    "channels_restored": 0,
+                    "identity_keys_restored": 0,
+                    "cek_envelopes_restored": 0,
+                    "messages_restored": 0,
+                    "messages_skipped_tombstoned": 0,
+                    "polls_restored": 0,
+                    "traces_restored": 0,
+                    "blobs_restored": 0,
+                    "head_seq": len(body["entries"]),
+                },
+            )
         return httpx.Response(404, json={"detail": "not found"})
 
     transport = httpx.MockTransport(handler)
@@ -425,14 +587,38 @@ async def test_phase15_rest_client_ws_and_keeper_sync(tmp_path: Path) -> None:
         root_raw = await client.get_community_root()
         root = CommunityRootInfo.from_dict(root_raw)
         assert root.community_id == vec["community_id"]
+        assert root.threshold == 2
         assert isinstance(root.latest_migration_cert, DomainMigrationCertificate)
 
-        assert (await client.update_community_quorum(vec["quorum_update_valid"]))["ok"] is True
-        assert (await client.publish_migration_cert(vec["migration_cert_valid"]))["ok"] is True
-        assert (await client.register_keeper({"label": "home-nas"}))["keeper_id"] == "k1"
+        # Uninitialized community root returns nulls cleanly
+        empty_root = CommunityRootInfo.from_dict(
+            {
+                "community_id": None,
+                "quorum_threshold": None,
+                "quorum_seq": 0,
+                "stewards": [],
+                "latest_migration_cert": None,
+            }
+        )
+        assert empty_root.community_id is None
+        assert empty_root.threshold is None
+
+        assert (await client.update_community_quorum(vec["quorum_update_valid"]))["quorum_seq"] == 1
+        assert (await client.publish_migration_cert(vec["migration_cert_valid"]))[
+            "monotonic_seq"
+        ] == 1
+        assert (await client.register_keeper({"quota_bytes": 1_073_741_824}))["id"] == (
+            "00000000-0000-0000-0000-000000000001"
+        )
         status = KeeperStatus.from_dict(await client.get_keeper_status())
-        assert status.registered is True and status.last_seq == 4
-        assert (await client.trigger_keeper_snapshot())["snapshot_seq"] == 4
+        assert status.registered is True
+        assert status.keeper_id == "00000000-0000-0000-0000-000000000001"
+        assert status.last_seq == 4
+        assert status.head_seq == 7
+        assert (await client.trigger_keeper_snapshot())["head_seq"] == 4
+
+        with pytest.raises(ValueError):
+            await client.get_keeper_log(since_seq=0, limit=501)
 
         mirror = HearthKeeperMirror(
             tmp_path / "synced",
@@ -441,6 +627,8 @@ async def test_phase15_rest_client_ws_and_keeper_sync(tmp_path: Path) -> None:
             community_id=vec["community_id"],
             server_sig_pub=server_pub,
         )
+        with pytest.raises(ValueError):
+            await mirror.sync_from_client(client, page_limit=501)
         sync_summary = await mirror.sync_from_client(client)
         assert sync_summary["entries_synced"] == 4
         assert sync_summary["blobs_synced"] == 1
@@ -452,8 +640,54 @@ async def test_phase15_rest_client_ws_and_keeper_sync(tmp_path: Path) -> None:
             await client.download_keeper_blob("blob-abc")
         tamper_blob = False
 
-        assert (await client.repitch_community(mirror.export_repitch_bundle()))["restored"] is True
-        assert (await client.unregister_keeper(keeper_id="k1"))["deleted"] is True
+        assert (await client.repitch_community(mirror.export_repitch_bundle()))["ok"] is True
+        assert await client.unregister_keeper() == {}
+
+    # sync_from_client rejects blob_manifest with missing/null sha384
+    null_sha_hash = compute_replication_entry_hash(
+        REPLICATION_LOG_GENESIS_PREV_HASH,
+        1,
+        "blob_manifest",
+        "blob-null",
+        {"blob_id": "blob-null", "sha384": None},
+    )
+    null_sha_entry = {
+        "seq": 1,
+        "prev_entry_hash": REPLICATION_LOG_GENESIS_PREV_HASH,
+        "entry_type": "blob_manifest",
+        "entity_id": "blob-null",
+        "payload_json": {"blob_id": "blob-null", "sha384": None},
+        "entry_hash": null_sha_hash,
+        "server_sig": sign_replication_entry(null_sha_hash, server_priv),
+    }
+
+    def null_sha_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v1/keeper/log":
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [null_sha_entry],
+                    "head_seq": 1,
+                    "next_since_seq": 1,
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(404)
+
+    async with CampfireClient(
+        "https://old.campfire.example",
+        access_token="tok",
+        transport=httpx.MockTransport(null_sha_handler),
+    ) as client_null:
+        null_mirror = HearthKeeperMirror(
+            tmp_path / "null_sha_mirror",
+            quota_bytes=50000,
+            min_quota_bytes=1024,
+            community_id=vec["community_id"],
+            server_sig_pub=server_pub,
+        )
+        with pytest.raises(KeeperIntegrityError):
+            await null_mirror.sync_from_client(client_null)
 
     # WS event parser
     assert "community_migration_announced" in PHASE15_WS_EVENTS

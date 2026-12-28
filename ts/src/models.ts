@@ -3124,7 +3124,7 @@ export interface StewardInfo {
 
 export interface MigrationCertModel {
   community_id: string;
-  issued_at: number;
+  issued_at: number | string;
   monotonic_seq: number;
   new_api_base_url: string;
   new_domain: string;
@@ -3137,8 +3137,8 @@ export interface MigrationCertModel {
 }
 
 export interface CommunityRootInfo {
-  community_id: string;
-  threshold: number;
+  community_id: string | null;
+  threshold: number | null;
   quorum_seq: number;
   stewards: StewardInfo[];
   latest_migration_cert: MigrationCertModel | null;
@@ -3160,6 +3160,7 @@ export interface KeeperStatus {
   label: string;
   quota_bytes: number | null;
   last_seq: number;
+  head_seq: number;
   latest_entry_hash: string | null;
   blob_count: number;
   raw: Record<string, any>;
@@ -3191,7 +3192,7 @@ export function parseMigrationCert(data: Record<string, any>): MigrationCertMode
         ? data.threshold
         : Number.parseInt(String(data.threshold), 10),
     issued_at:
-      typeof data.issued_at === "number"
+      typeof data.issued_at === "number" || typeof data.issued_at === "string"
         ? data.issued_at
         : Number.parseInt(String(data.issued_at), 10),
     reason: String(data.reason ?? ""),
@@ -3211,12 +3212,19 @@ export function parseCommunityRootInfo(data: Record<string, any>): CommunityRoot
       ? data.active_stewards
       : [];
   const rawCert = data.latest_migration_cert ?? data.migration_cert;
+  const rawThresh =
+    data.quorum_threshold !== undefined ? data.quorum_threshold : data.threshold;
   return {
-    community_id: String(data.community_id ?? "").toLowerCase(),
+    community_id:
+      data.community_id === undefined || data.community_id === null
+        ? null
+        : String(data.community_id).toLowerCase(),
     threshold:
-      typeof data.threshold === "number"
-        ? data.threshold
-        : Number.parseInt(String(data.threshold), 10),
+      rawThresh === undefined || rawThresh === null
+        ? null
+        : typeof rawThresh === "number"
+          ? rawThresh
+          : Number.parseInt(String(rawThresh), 10),
     quorum_seq:
       data.quorum_seq === undefined || data.quorum_seq === null
         ? 0
@@ -3246,12 +3254,17 @@ export function parseReplicationLogEntry(data: Record<string, any>): Replication
 }
 
 export function parseKeeperStatus(data: Record<string, any>): KeeperStatus {
-  const rawLastSeq = data.last_seq ?? data.latest_seq ?? 0;
+  const rawId = data.id !== undefined && data.id !== null ? data.id : data.keeper_id;
+  const rawLastSeq =
+    data.last_synced_seq !== undefined && data.last_synced_seq !== null
+      ? data.last_synced_seq
+      : (data.last_seq ?? data.latest_seq ?? 0);
+  const rawHeadSeq = data.head_seq ?? 0;
   const rawBlobs = data.blob_count ?? 0;
   const rawQuota = data.quota_bytes;
   return {
-    registered: Boolean(data.registered ?? data.keeper_id !== undefined),
-    keeper_id: data.keeper_id !== undefined && data.keeper_id !== null ? String(data.keeper_id) : null,
+    registered: Boolean(data.registered ?? (rawId !== undefined && rawId !== null)),
+    keeper_id: rawId !== undefined && rawId !== null ? String(rawId) : null,
     label: String(data.label ?? ""),
     quota_bytes:
       rawQuota === undefined || rawQuota === null
@@ -3260,6 +3273,7 @@ export function parseKeeperStatus(data: Record<string, any>): KeeperStatus {
           ? rawQuota
           : Number.parseInt(String(rawQuota), 10),
     last_seq: typeof rawLastSeq === "number" ? rawLastSeq : Number.parseInt(String(rawLastSeq), 10),
+    head_seq: typeof rawHeadSeq === "number" ? rawHeadSeq : Number.parseInt(String(rawHeadSeq), 10),
     latest_entry_hash:
       data.latest_entry_hash !== undefined && data.latest_entry_hash !== null
         ? String(data.latest_entry_hash)

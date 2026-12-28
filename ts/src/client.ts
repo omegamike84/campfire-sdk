@@ -5230,7 +5230,7 @@ export class CampfireClient {
     const raw = await this.request<Record<string, any>>(
       "POST",
       "/api/v1/admin/community/migration-cert",
-      { body: { ...cert } },
+      { body: { cert: { ...cert } } },
     );
     return raw && typeof raw === "object" ? { ...raw } : {};
   }
@@ -5247,9 +5247,8 @@ export class CampfireClient {
     return raw && typeof raw === "object" ? { ...raw } : {};
   }
 
-  async unregisterKeeper(options: { keeperId?: string } = {}): Promise<Record<string, any>> {
-    const qs = options.keeperId ? `?keeper_id=${encodeURIComponent(options.keeperId)}` : "";
-    const raw = await this.request<Record<string, any>>("DELETE", `/api/v1/keeper/register${qs}`);
+  async unregisterKeeper(): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>("DELETE", "/api/v1/keeper/register");
     return raw && typeof raw === "object" ? { ...raw } : {};
   }
 
@@ -5260,16 +5259,16 @@ export class CampfireClient {
     return raw && typeof raw === "object" ? { ...raw } : {};
   }
 
-  async getKeeperLog(options: { afterSeq?: number; limit?: number } = {}): Promise<Record<string, any>> {
-    const afterSeq = options.afterSeq ?? 0;
+  async getKeeperLog(options: { sinceSeq?: number; limit?: number } = {}): Promise<Record<string, any>> {
+    const sinceSeq = options.sinceSeq ?? 0;
     const limit = options.limit ?? 500;
-    if (!Number.isInteger(afterSeq) || afterSeq < 0) {
-      throw new RangeError(`afterSeq must be an integer >= 0, got ${String(afterSeq)}`);
+    if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
+      throw new RangeError(`sinceSeq must be an integer >= 0, got ${String(sinceSeq)}`);
     }
-    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-      throw new RangeError(`limit must be an integer in [1, 1000], got ${String(limit)}`);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new RangeError(`limit must be an integer in [1, 500], got ${String(limit)}`);
     }
-    const qs = new URLSearchParams({ after_seq: String(afterSeq), limit: String(limit) });
+    const qs = new URLSearchParams({ since_seq: String(sinceSeq), limit: String(limit) });
     const raw = await this.request<Record<string, any>>(
       "GET",
       `/api/v1/keeper/log?${qs.toString()}`,

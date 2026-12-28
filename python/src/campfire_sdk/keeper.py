@@ -208,6 +208,10 @@ class HearthKeeperMirror:
         return sum(int(meta.get("size", 0)) for meta in blobs.values())
 
     @property
+    def blob_count(self) -> int:
+        return len(self._state.get("blobs", {}))
+
+    @property
     def log_used_bytes(self) -> int:
         return int(self._state.get("log_bytes", 0))
 
@@ -302,8 +306,14 @@ class HearthKeeperMirror:
         raw = bytes(data)
         actual_sha = hashlib.sha384(raw).hexdigest()
 
+        if header_sha384 is None and expected_sha384 is None:
+            raise KeeperIntegrityError(
+                f"Missing required SHA-384 digest for blob {safe_id}"
+            )
         if header_sha384 is not None:
-            if not _HEX_SHA384_RE.fullmatch(header_sha384.strip()):
+            if not isinstance(header_sha384, str) or not _HEX_SHA384_RE.fullmatch(
+                header_sha384.strip()
+            ):
                 raise KeeperIntegrityError(
                     f"Invalid X-Campfire-Blob-Sha384 header for {safe_id}: {header_sha384!r}"
                 )
@@ -313,7 +323,9 @@ class HearthKeeperMirror:
                     f"expected {header_sha384.strip().lower()}, got {actual_sha}"
                 )
         if expected_sha384 is not None:
-            if not _HEX_SHA384_RE.fullmatch(expected_sha384.strip()):
+            if not isinstance(expected_sha384, str) or not _HEX_SHA384_RE.fullmatch(
+                expected_sha384.strip()
+            ):
                 raise KeeperIntegrityError(
                     f"Invalid expected_sha384 for {safe_id}: {expected_sha384!r}"
                 )
@@ -385,12 +397,18 @@ class HearthKeeperMirror:
         page_limit: int = 500,
     ) -> dict[str, Any]:
         """Pull, verify, and persist new replication log entries and encrypted blobs."""
+        if (
+            isinstance(page_limit, bool)
+            or not isinstance(page_limit, int)
+            or not (1 <= page_limit <= 500)
+        ):
+            raise ValueError(f"page_limit must be an integer in [1, 500], got {page_limit!r}")
         total_entries = 0
         total_blobs = 0
-        pending_blobs: list[tuple[str, str | None]] = []
+        pending_blobs: list[tuple[str, str]] = []
 
         while True:
-            page = await client.get_keeper_log(after_seq=self.last_seq, limit=page_limit)
+            page = await client.get_keeper_log(since_seq=self.last_seq, limit=page_limit)
             entries = page.get("entries") or []
             if not isinstance(entries, list):
                 raise KeeperIntegrityError("Invalid GET /keeper/log response: entries must be list")
@@ -407,7 +425,13 @@ class HearthKeeperMirror:
                             bid = payload.get("blob_id") or entry.get("entity_id")
                             sha = payload.get("sha384") or payload.get("ciphertext_sha384")
                             if isinstance(bid, str) and bid:
-                                pending_blobs.append((bid, str(sha) if sha is not None else None))
+                                if not isinstance(sha, str) or not _HEX_SHA384_RE.fullmatch(
+                                    sha.strip()
+                                ):
+                                    raise KeeperIntegrityError(
+                                        f"Blob manifest {bid} missing valid SHA-384 digest"
+                                    )
+                                pending_blobs.append((bid, sha.strip().lower()))
             if not page.get("has_more") and len(entries) < page_limit:
                 break
 
@@ -437,21 +461,16 @@ class HearthKeeperMirror:
         }
 
     def export_repitch_bundle(self, *, include_blobs: bool = False) -> dict[str, Any]:
-        """Export a JSON-serializable re-pitch bundle for restoring a community."""
+        """Export a JSON-serializable ``RepitchRequest`` bundle for restoring a community."""
         entries = self.read_log_entries(after_seq=0)
         blobs_meta = dict(self._state.get("blobs", {}))
         bundle: dict[str, Any] = {
-            "protocol": "campfire-pqc-immortal-v1",
-            "community_id": self.community_id,
-            "server_sig_pub_b64": self.server_sig_pub_b64,
-            "last_seq": self.last_seq,
-            "last_entry_hash": self.last_entry_hash,
+            "source_server_sig_pub": self.server_sig_pub_b64,
             "entries": entries,
-            "blob_manifests": blobs_meta,
         }
         if include_blobs:
-            blobs_b64: dict[str, str] = {}
+            blobs_map: dict[str, str] = {}
             for blob_id in sorted(blobs_meta):
-                blobs_b64[blob_id] = crypto.b64_encode(self.get_blob(blob_id))
-            bundle["blobs_b64"] = blobs_b64
+                blobs_map[blob_id] = crypto.b64_encode(self.get_blob(blob_id))
+            bundle["blobs"] = blobs_map
         return bundle

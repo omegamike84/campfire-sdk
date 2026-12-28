@@ -386,11 +386,11 @@ async def _cmd_keeper_repitch(args: argparse.Namespace) -> int:
     print(
         json.dumps(
             {
-                "community_id": bundle["community_id"],
-                "last_seq": bundle["last_seq"],
-                "last_entry_hash": bundle["last_entry_hash"],
+                "community_id": mirror.community_id,
+                "last_seq": mirror.last_seq,
+                "last_entry_hash": mirror.last_entry_hash,
                 "entry_count": len(bundle["entries"]),
-                "blob_count": len(bundle["blob_manifests"]),
+                "blob_count": mirror.blob_count,
                 "output": args.output,
             },
             indent=2,
