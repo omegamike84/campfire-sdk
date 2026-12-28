@@ -31,6 +31,27 @@ const MAX_ATTACHMENT_RESPONSE_BYTES: usize = MAX_ATTACHMENT_PLAINTEXT_BYTES + 65
 const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
 const FORBIDDEN_WS_QUERY_PARAMS: &[&str] = &["token", "access_token", "jwt", "auth"];
 
+pub fn default_response_cap_and_timeout(url: &str) -> (usize, Option<Duration>) {
+    let path = Url::parse(url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_default();
+    if path.contains("/keys") {
+        (MAX_KEYS_RESPONSE_BYTES, Some(Duration::from_secs(60)))
+    } else if path.contains("/attachments/") {
+        (MAX_ATTACHMENT_RESPONSE_BYTES, Some(Duration::from_secs(120)))
+    } else if path.contains("/custom-rooms/") {
+        (33 * 1024 * 1024, Some(Duration::from_secs(120)))
+    } else if path.contains("/jukebox/tracks/") {
+        (16 * 1024 * 1024, Some(Duration::from_secs(120)))
+    } else if path.contains("/traces/") {
+        (9 * 1024 * 1024, Some(Duration::from_secs(120)))
+    } else if path.contains("/keeper/") {
+        (33 * 1024 * 1024, Some(Duration::from_secs(120)))
+    } else {
+        (MAX_DEFAULT_RESPONSE_BYTES, None)
+    }
+}
+
 pub struct NetState {
     http_clients: Mutex<HashMap<String, reqwest::Client>>,
     ws_senders: Arc<Mutex<HashMap<String, mpsc::Sender<WsCommand>>>>,
@@ -563,9 +584,12 @@ pub async fn net_http_request(
     let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes())
         .map_err(|e| format!("Invalid HTTP method: {e}"))?;
 
+    let (default_cap, default_timeout) = default_response_cap_and_timeout(&req.url);
     let mut builder = client.request(method, &req.url);
     if let Some(ms) = req.timeout_ms {
         builder = builder.timeout(Duration::from_millis(ms.clamp(500, 120_000)));
+    } else if let Some(dur) = default_timeout {
+        builder = builder.timeout(dur);
     }
     for (k, v) in &req.headers {
         validate_header_name(k)?;
@@ -596,15 +620,7 @@ pub async fn net_http_request(
     let max_cap = req
         .max_response_bytes
         .map(|n| n.clamp(1024, MAX_ATTACHMENT_RESPONSE_BYTES))
-        .unwrap_or_else(|| {
-            if req.url.contains("/keys") {
-                MAX_KEYS_RESPONSE_BYTES
-            } else if req.url.contains("/attachments/") {
-                MAX_ATTACHMENT_RESPONSE_BYTES
-            } else {
-                MAX_DEFAULT_RESPONSE_BYTES
-            }
-        });
+        .unwrap_or(default_cap);
 
     let mut resp = builder
         .send()
@@ -854,7 +870,10 @@ pub async fn net_ws_connect(
     let cid = conn_id.clone();
 
     tokio::spawn(async move {
-        let connect_res = connect_ws_safe(&parsed, None, Some(connector)).await;
+        let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(MAX_WS_FRAME_BYTES);
+        ws_cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+        let connect_res = connect_ws_safe(&parsed, Some(ws_cfg), Some(connector)).await;
 
         let ws_stream = match connect_res {
             Ok((stream, _)) => stream,
@@ -864,7 +883,8 @@ pub async fn net_ws_connect(
                     map.remove(&cid);
                 }
                 drop(map);
-                let _ = app.emit(
+                let _ = app.emit_to(
+                    "main",
                     "net-ws-error",
                     WsEventPayload {
                         conn_id: cid.clone(),
@@ -873,7 +893,8 @@ pub async fn net_ws_connect(
                         reason: None,
                     },
                 );
-                let _ = app.emit(
+                let _ = app.emit_to(
+                    "main",
                     "net-ws-close",
                     WsEventPayload {
                         conn_id: cid,
@@ -886,7 +907,8 @@ pub async fn net_ws_connect(
             }
         };
 
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "main",
             "net-ws-open",
             WsEventPayload {
                 conn_id: cid.clone(),
@@ -930,7 +952,8 @@ pub async fn net_ws_connect(
                                 close_reason = Some("Message too big".into());
                                 break;
                             }
-                            let _ = app.emit(
+                            let _ = app.emit_to(
+                                "main",
                                 "net-ws-message",
                                 WsEventPayload {
                                     conn_id: cid.clone(),
@@ -939,6 +962,16 @@ pub async fn net_ws_connect(
                                     reason: None,
                                 },
                             );
+                        }
+                        Some(Ok(WsMessage::Binary(_))) => {
+                            close_code = Some(1003);
+                            close_reason = Some("Binary frames not supported".into());
+                            let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Unsupported,
+                                reason: "Binary frames not supported".into(),
+                            };
+                            let _ = write.send(WsMessage::Close(Some(frame))).await;
+                            break;
                         }
                         Some(Ok(WsMessage::Close(frame))) => {
                             if let Some(f) = frame {
@@ -952,7 +985,8 @@ pub async fn net_ws_connect(
                         }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => {
-                            let _ = app.emit(
+                            let _ = app.emit_to(
+                                "main",
                                 "net-ws-error",
                                 WsEventPayload {
                                     conn_id: cid.clone(),
@@ -975,7 +1009,8 @@ pub async fn net_ws_connect(
         }
         drop(map);
 
-        let _ = app.emit(
+        let _ = app.emit_to(
+            "main",
             "net-ws-close",
             WsEventPayload {
                 conn_id: cid,
@@ -1208,6 +1243,38 @@ mod tests {
         assert_eq!(
             MAX_ATTACHMENT_RESPONSE_BYTES,
             MAX_ATTACHMENT_PLAINTEXT_BYTES + 65_536 + 16
+        );
+    }
+
+    #[test]
+    fn default_response_caps_and_timeouts_match_routes() {
+        assert_eq!(
+            default_response_cap_and_timeout("https://cf.example/api/v1/keys/bundle"),
+            (16 * 1024 * 1024, Some(Duration::from_secs(60)))
+        );
+        assert_eq!(
+            default_response_cap_and_timeout("https://cf.example/api/v1/attachments/att-1"),
+            (MAX_ATTACHMENT_RESPONSE_BYTES, Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            default_response_cap_and_timeout("https://cf.example/api/v1/custom-rooms/r-1/asset"),
+            (33 * 1024 * 1024, Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            default_response_cap_and_timeout("https://cf.example/api/v1/jukebox/tracks/t-1"),
+            (16 * 1024 * 1024, Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            default_response_cap_and_timeout("https://cf.example/api/v1/traces/tr-1"),
+            (9 * 1024 * 1024, Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            default_response_cap_and_timeout("https://cf.example/api/v1/keeper/blob-1"),
+            (33 * 1024 * 1024, Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            default_response_cap_and_timeout("https://cf.example/api/v1/info"),
+            (MAX_DEFAULT_RESPONSE_BYTES, None)
         );
     }
 

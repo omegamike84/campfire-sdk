@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const MAX_PQC_SMALL_BYTES: usize = 256 * 1024;
 const MAX_PQC_BLOB_BYTES: usize = 64 * 1024 * 1024;
@@ -364,9 +364,10 @@ pub fn kem_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
     pub_out.extend_from_slice(x_pub.as_bytes());
     pub_out.extend_from_slice(&ek.into_bytes());
 
+    let dk_bytes = Zeroizing::new(dk.into_bytes());
     let mut priv_out = Vec::with_capacity(HYBRID_KEM_PRIV_LEN);
     priv_out.extend_from_slice(x_priv.as_bytes());
-    priv_out.extend_from_slice(&dk.into_bytes());
+    priv_out.extend_from_slice(&*dk_bytes);
     Ok((pub_out, priv_out))
 }
 
@@ -385,9 +386,9 @@ pub fn kem_public_from_private(priv_bytes: &[u8]) -> Result<Vec<u8>, String> {
             .try_into()
             .map_err(|_| "bad mlkem embedded ek")?
     } else {
-        let d: [u8; 32] = priv_bytes[32..64].try_into().map_err(|_| "bad d seed")?;
-        let z: [u8; 32] = priv_bytes[64..96].try_into().map_err(|_| "bad z seed")?;
-        let (ek, _) = ml_kem_768::KG::keygen_from_seed(d, z);
+        let d = Zeroizing::new(<[u8; 32]>::try_from(&priv_bytes[32..64]).map_err(|_| "bad d seed")?);
+        let z = Zeroizing::new(<[u8; 32]>::try_from(&priv_bytes[64..96]).map_err(|_| "bad z seed")?);
+        let (ek, _) = ml_kem_768::KG::keygen_from_seed(*d, *z);
         ek.into_bytes()
     };
 
@@ -487,7 +488,8 @@ pub fn kem_decapsulate(recipient_priv: &[u8], kem_ct: &[u8]) -> Result<Vec<u8>, 
 
 pub fn mlkem768_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
     let (ek, dk) = ml_kem_768::KG::try_keygen().map_err(|e| format!("ML-KEM keygen: {e}"))?;
-    Ok((ek.into_bytes().to_vec(), dk.into_bytes().to_vec()))
+    let dk_bytes = Zeroizing::new(dk.into_bytes());
+    Ok((ek.into_bytes().to_vec(), dk_bytes.to_vec()))
 }
 
 pub fn mlkem768_encapsulate(pub_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -498,7 +500,8 @@ pub fn mlkem768_encapsulate(pub_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Stri
     let ek = ml_kem_768::EncapsKey::try_from_bytes(arr)
         .map_err(|e| format!("Invalid ML-KEM-768 public key: {e}"))?;
     let (ss, ct) = ek.try_encaps().map_err(|e| format!("ML-KEM encaps failed: {e}"))?;
-    Ok((ct.into_bytes().to_vec(), ss.into_bytes().to_vec()))
+    let ss_bytes = Zeroizing::new(ss.into_bytes());
+    Ok((ct.into_bytes().to_vec(), ss_bytes.to_vec()))
 }
 
 pub fn mlkem768_decapsulate(priv_bytes: &[u8], ct_bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -510,7 +513,8 @@ pub fn mlkem768_decapsulate(priv_bytes: &[u8], ct_bytes: &[u8]) -> Result<Vec<u8
     let ct = ml_kem_768::CipherText::try_from_bytes(arr)
         .map_err(|e| format!("Invalid ML-KEM-768 ciphertext: {e}"))?;
     let ss = dk.try_decaps(&ct).map_err(|e| format!("ML-KEM decaps failed: {e}"))?;
-    Ok(ss.into_bytes().to_vec())
+    let ss_bytes = Zeroizing::new(ss.into_bytes());
+    Ok(ss_bytes.to_vec())
 }
 
 pub fn x25519_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -572,9 +576,10 @@ pub fn sig_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
     pub_out.extend_from_slice(ed_pub.as_bytes());
     pub_out.extend_from_slice(&ml_pub.into_bytes());
 
+    let ml_priv_bytes = Zeroizing::new(ml_priv.into_bytes());
     let mut priv_out = Vec::with_capacity(HYBRID_SIG_PRIV_LEN);
     priv_out.extend_from_slice(ed_priv.as_bytes());
-    priv_out.extend_from_slice(&ml_priv.into_bytes());
+    priv_out.extend_from_slice(&*ml_priv_bytes);
     Ok((pub_out, priv_out))
 }
 
@@ -812,19 +817,21 @@ pub fn hmac_sha384_bytes(key: &[u8], msg: &[u8]) -> Vec<u8> {
 // Tauri IPC Commands (Base64 Wire DTOs)
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Serialize, ZeroizeOnDrop)]
 pub struct KeypairDto {
+    #[zeroize(skip)]
     pub public_key_b64: String,
     pub private_key_b64: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ZeroizeOnDrop)]
 pub struct KemEncapDto {
+    #[zeroize(skip)]
     pub ciphertext_b64: String,
     pub shared_secret_b64: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ZeroizeOnDrop)]
 pub struct DerivedKeysDto {
     pub master_b64: String,
     pub primary_secret_b64: String,
@@ -846,12 +853,16 @@ pub struct WrappedCekDto {
     pub aad_b64: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ZeroizeOnDrop)]
 pub struct EncryptedAttachmentDto {
     pub file_key_b64: String,
+    #[zeroize(skip)]
     pub nonce_b64: String,
+    #[zeroize(skip)]
     pub ciphertext_b64: String,
+    #[zeroize(skip)]
     pub sha384_hex: String,
+    #[zeroize(skip)]
     pub pad_v: u8,
 }
 
@@ -863,9 +874,10 @@ pub struct EncryptedP2pSignalDto {
     pub aad_b64: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ZeroizeOnDrop)]
 pub struct DecodedChunkDto {
     pub plaintext_b64: String,
+    #[zeroize(skip)]
     pub is_final: bool,
 }
 

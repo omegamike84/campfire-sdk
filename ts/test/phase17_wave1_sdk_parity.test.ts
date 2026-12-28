@@ -480,7 +480,11 @@ test("handleWsCacheEvent handles device_revoked, member_deleted, identity_reset,
 
 test("Phase 17 account, MFA, recovery, email, and device route contracts (18 routes + getMe)", async () => {
   const { fetchImpl, calls } = makeMockFetch((call) => {
-    if (call.url.endsWith("/api/v1/server-icon")) return new Response(new Uint8Array([1, 2]), { status: 200 });
+    const p = new URL(call.url).pathname;
+    if (p.endsWith("/api/v1/server-icon")) return new Response(new Uint8Array([1, 2]), { status: 200 });
+    if (call.method === "DELETE" && (p === "/api/v1/auth/email" || p.startsWith("/api/v1/keys/devices/"))) {
+      return new Response(null, { status: 204 });
+    }
     return jsonResp({ ok: true });
   });
   const c = new CampfirePortableClient("https://camp.example", {
@@ -523,11 +527,13 @@ test("Phase 17 account, MFA, recovery, email, and device route contracts (18 rou
   await c.regenerateMfaBackupCodes("123456");
   await c.getMfaStatus();
   await c.setAccountEmail({ email: "a@b.co", auth_secret_b64: "a" });
-  await c.deleteAccountEmail({ auth_secret_b64: "a" });
+  const delEmailRes = await c.deleteAccountEmail({ auth_secret_b64: "a" });
+  assert.equal(delEmailRes, undefined);
   await c.requestSmtpReset("a@b.co");
   await c.listAllDevices(true);
   await c.revokeDevice("dev-1");
-  await c.deleteDevice("dev-1");
+  const delDevRes = await c.deleteDevice("dev-1");
+  assert.equal(delDevRes, undefined);
   await c.getUserKeys("u-1", true);
 
   const got = calls.map((x) => `${x.method} ${new URL(x.url).pathname}${new URL(x.url).search}`);
@@ -1112,4 +1118,479 @@ test("CampfireClient keeps client.tofu and _portableTofu synchronized (no split-
   // Forget via _portableTofu -> immediately visible to client.tofu
   assert.equal(await portableTofu.forgetPin("device:dev-b"), true);
   assert.equal(client.tofu.get("device:dev-b"), undefined);
+});
+
+test("Node CampfireClient.handleWsCacheEvent inherits device_revoked, member_deleted, identity_reset, user_banned, and dm_id/user_id fallbacks", () => {
+  const client = new CampfireClient("https://camp.example", {
+    userId: "u-self",
+    deviceId: "d-self",
+  });
+  const seedKey = (deviceId: string, userId: string) => {
+    (client as any).cacheDeviceKey({
+      user_id: userId,
+      username: userId,
+      device_id: deviceId,
+      ik_sig_pub: new Uint8Array(1984),
+      dk_kem_pub: new Uint8Array(1216),
+      device_self_sig: new Uint8Array(3373),
+      fingerprint_sha384: "aa".repeat(48),
+      is_bot: false,
+      is_guest: false,
+      home_domain: "camp.example",
+    });
+  };
+
+  // device_revoked (self via excluded_device_id fallback)
+  client.setChannelCek("c-rev", 1, new Uint8Array(32).fill(1));
+  seedKey("d-self", "u-self");
+  const sRev = client.handleWsCacheEvent({
+    type: "device_revoked",
+    payload: { excluded_device_id: "d-self" },
+  });
+  assert.equal(sRev.devicesEvicted, 1);
+  assert.equal(sRev.ceksEvicted, 1);
+  assert.equal(client.getChannelCek("c-rev", 1), undefined);
+
+  // member_deleted (self)
+  client.setChannelCek("c-del", 1, new Uint8Array(32).fill(2));
+  seedKey("d-del", "u-self");
+  const sDel = client.handleWsCacheEvent({
+    type: "member_deleted",
+    payload: { user_id: "u-self" },
+  });
+  assert.equal(sDel.devicesEvicted, 1);
+  assert.equal(sDel.ceksEvicted, 1);
+
+  // identity_reset (target_user_id fallback)
+  client.setChannelCek("c-rst", 1, new Uint8Array(32).fill(3));
+  seedKey("d-rst", "u-self");
+  const sRst = client.handleWsCacheEvent({
+    type: "identity_reset",
+    payload: { target_user_id: "u-self" },
+  });
+  assert.equal(sRst.devicesEvicted, 1);
+  assert.equal(sRst.ceksEvicted, 1);
+
+  // user_banned (other user)
+  client.setChannelCek("c-keep", 1, new Uint8Array(32).fill(4));
+  seedKey("d-bad", "u-bad");
+  const sBan = client.handleWsCacheEvent({
+    type: "user_banned",
+    payload: { user_id: "u-bad" },
+  });
+  assert.equal(sBan.devicesEvicted, 1);
+  assert.equal(sBan.ceksEvicted, 0);
+  assert.ok(client.getChannelCek("c-keep", 1));
+
+  // dm_removed with dm_id fallback
+  client.setChannelCek("dm-fallback", 1, new Uint8Array(32).fill(5));
+  const sDm = client.handleWsCacheEvent({
+    type: "dm_removed",
+    payload: { dm_id: "DM-FALLBACK" },
+  });
+  assert.equal(sDm.ceksEvicted, 1);
+  assert.equal(client.getChannelCek("dm-fallback", 1), undefined);
+
+  // member_kicked with user_id fallback
+  client.setChannelCek("c-kick", 1, new Uint8Array(32).fill(6));
+  const sKick = client.handleWsCacheEvent({
+    type: "member_kicked",
+    payload: { channel_id: "c-kick", user_id: "u-self" },
+  });
+  assert.equal(sKick.ceksEvicted, 1);
+  assert.equal(client.getChannelCek("c-kick", 1), undefined);
+});
+
+test("CampfirePortableClient Merkle-batch CEK unwrap interoperates with canonical scale_pq.ts", async () => {
+  const { buildMerkleEnvelopeBatch } = await import("../src/scale_pq.ts");
+  const chanId = randomUUID();
+  const senderUser = randomUUID();
+  const senderDev = randomUUID();
+  const recDev = randomUUID();
+  const otherDev = randomUUID();
+
+  const senderSigKp = crypto.sigKeygen();
+  const senderKemKp = crypto.kemKeygen();
+  const recSigKp = crypto.sigKeygen();
+  const recKemKp = crypto.kemKeygen();
+  const otherKemKp = crypto.kemKeygen();
+  const cek = randomBytes(32);
+
+  const senderSelfSig = crypto.signDeviceSelfSig(
+    senderSigKp.privateKey,
+    senderDev,
+    senderSigKp.publicKey,
+    senderKemKp.publicKey,
+  );
+  const senderFp = crypto.sigFingerprintSha384(senderSigKp.publicKey).toString("hex");
+
+  const envRec = crypto.wrapCekEnvelope({
+    cek,
+    channelId: chanId,
+    epoch: 3,
+    senderDeviceId: senderDev,
+    recipientDeviceId: recDev,
+    recipientDkKemPub: recKemKp.publicKey,
+    senderIkSigPriv: senderSigKp.privateKey,
+  });
+  const envOther = crypto.wrapCekEnvelope({
+    cek,
+    channelId: chanId,
+    epoch: 3,
+    senderDeviceId: senderDev,
+    recipientDeviceId: otherDev,
+    recipientDkKemPub: otherKemKp.publicKey,
+    senderIkSigPriv: senderSigKp.privateKey,
+  });
+
+  const batch = buildMerkleEnvelopeBatch({
+    channelId: chanId,
+    epoch: 3,
+    senderDeviceId: senderDev,
+    senderIkSigPriv: senderSigKp.privateKey,
+    envelopes: [
+      {
+        recipient_device_id: recDev,
+        kem_ciphertext: envRec.kemCiphertext,
+        wrapped_cek: envRec.wrappedCek,
+      },
+      {
+        recipient_device_id: otherDev,
+        kem_ciphertext: envOther.kemCiphertext,
+        wrapped_cek: envOther.wrappedCek,
+      },
+    ],
+  });
+
+  const recOut = batch.envelopes.find((e) => e.recipient_device_id === recDev.toLowerCase())!;
+  const rootB64 = b64Encode(Buffer.from(batch.merkle_root_hex, "hex"));
+
+  const makeClientWithEnvelope = (envRow: Record<string, any>) => {
+    const { fetchImpl } = makeMockFetch((call) => {
+      if (call.url.includes(`/channels/${chanId}/keys`)) {
+        return jsonResp([
+          {
+            user_id: senderUser,
+            username: "sender",
+            device_id: senderDev,
+            ik_sig_pub: b64Encode(senderSigKp.publicKey),
+            dk_kem_pub: b64Encode(senderKemKp.publicKey),
+            device_self_sig: b64Encode(senderSelfSig),
+            fingerprint_sha384: senderFp,
+            is_bot: false,
+            is_guest: false,
+            home_domain: "camp.example",
+          },
+        ]);
+      }
+      if (call.url.includes(`/channels/${chanId}/envelopes/me`)) {
+        return jsonResp([envRow]);
+      }
+      return jsonResp({}, 404);
+    });
+    return new CampfirePortableClient("https://camp.example", {
+      cryptoProvider: createNodeCryptoProvider(),
+      fetchImpl,
+      accessToken: "tok",
+      deviceId: recDev,
+      sigKeypair: recSigKp,
+      kemKeypair: recKemKp,
+    });
+  };
+
+  // Base64 merkle_root (server wire format)
+  const cB64 = makeClientWithEnvelope({
+    epoch: 3,
+    sender_device_id: senderDev,
+    recipient_device_id: recDev,
+    kem_ciphertext: recOut.kem_ciphertext_b64,
+    wrapped_cek: recOut.wrapped_cek_b64,
+    sender_sig: batch.batch_sig_b64,
+    merkle_root: rootB64,
+    merkle_leaf_count: batch.leaf_count,
+    merkle_proof: recOut.merkle_proof,
+  });
+  assert.equal(await cB64.fetchAndUnwrapEnvelopes(chanId, 1), 1);
+  assert.deepEqual([...cB64.getChannelCek(chanId, 3)!], [...cek]);
+
+  // Hex96 merkle_root also accepted
+  const cHex = makeClientWithEnvelope({
+    epoch: 3,
+    sender_device_id: senderDev,
+    recipient_device_id: recDev,
+    kem_ciphertext: recOut.kem_ciphertext_b64,
+    wrapped_cek: recOut.wrapped_cek_b64,
+    sender_sig: batch.batch_sig_b64,
+    merkle_root: batch.merkle_root_hex,
+    merkle_leaf_count: batch.leaf_count,
+    merkle_proof: recOut.merkle_proof,
+  });
+  assert.equal(await cHex.fetchAndUnwrapEnvelopes(chanId, 1), 1);
+  assert.deepEqual([...cHex.getChannelCek(chanId, 3)!], [...cek]);
+
+  // Tampered proof MUST fail closed
+  const cBadProof = makeClientWithEnvelope({
+    epoch: 3,
+    sender_device_id: senderDev,
+    recipient_device_id: recDev,
+    kem_ciphertext: recOut.kem_ciphertext_b64,
+    wrapped_cek: recOut.wrapped_cek_b64,
+    sender_sig: batch.batch_sig_b64,
+    merkle_root: rootB64,
+    merkle_leaf_count: batch.leaf_count,
+    merkle_proof: [{ hash: "00".repeat(48), side: recOut.merkle_proof[0]!.side }],
+  });
+  await assert.rejects(
+    () => cBadProof.fetchAndUnwrapEnvelopes(chanId, 1),
+    /inclusion proof/i,
+  );
+});
+
+test("zeroizeSecrets wipes treekemStates nodePrivs, dmRatchets keys, and closes activeWs", () => {
+  const sigPriv = new Uint8Array(64).fill(0x11);
+  const kemPriv = new Uint8Array(64).fill(0x22);
+  const cek = new Uint8Array(32).fill(0x33);
+  const nodePriv0 = new Uint8Array(32).fill(0x44);
+  const nodePriv1 = new Uint8Array(32).fill(0x55);
+  const rootKey = new Uint8Array(32).fill(0x66);
+  const skippedKey = new Uint8Array(32).fill(0x77);
+  let wsClosed = false;
+  let wipeCalled = false;
+
+  const client = new CampfirePortableClient("https://camp.example", {
+    cryptoProvider: createNodeCryptoProvider(),
+    accessToken: "secret-access",
+    refreshToken: "secret-refresh",
+    sigKeypair: { publicKey: new Uint8Array(1984), privateKey: sigPriv },
+    kemKeypair: { publicKey: new Uint8Array(1216), privateKey: kemPriv },
+  });
+  client.setChannelCek("c-1", 1, cek);
+  client.setTreekemState("c-1", {
+    channelId: "c-1",
+    epoch: 1,
+    leafCount: 2,
+    ownLeafIdx: 0,
+    nodePrivs: new Map([
+      [0, nodePriv0],
+      [1, nodePriv1],
+    ]),
+  });
+  client.setDmRatchet("dm-1", {
+    rootKey,
+    skippedKeys: new Map([[1, skippedKey]]),
+    wipe() {
+      wipeCalled = true;
+    },
+  });
+  (client as any).activeWs = {
+    close() {
+      wsClosed = true;
+    },
+  };
+
+  client.zeroizeSecrets();
+
+  assert.ok(sigPriv.every((b) => b === 0));
+  assert.ok(kemPriv.every((b) => b === 0));
+  assert.ok(nodePriv0.every((b) => b === 0));
+  assert.ok(nodePriv1.every((b) => b === 0));
+  assert.ok(rootKey.every((b) => b === 0));
+  assert.ok(skippedKey.every((b) => b === 0));
+  assert.equal(wipeCalled, true);
+  assert.equal(wsClosed, true);
+  assert.equal((client as any).activeWs, null);
+  assert.equal(client.getTreekemState("c-1"), undefined);
+  assert.equal(client.hasDmRatchet("dm-1"), false);
+  assert.equal(client.getAccessToken(), undefined);
+  assert.equal(client.getRefreshToken(), undefined);
+});
+
+test("register/claimAccount accept explicit recoverySalt, return recovery_salt_b64, and loginChallenge preserves recovery_salt", async () => {
+  const explicitSalt = new Uint8Array(16).fill(0xab);
+  const expectedB64 = b64Encode(explicitSalt);
+  const baseProvider = createNodeCryptoProvider();
+  const fastProvider = {
+    ...baseProvider,
+    async derivePasswordKeys() {
+      return {
+        master: new Uint8Array(32).fill(1),
+        authSecret: new Uint8Array(32).fill(2),
+        vaultKey: new Uint8Array(32).fill(3),
+      };
+    },
+    async deriveRecoveryKeys() {
+      return {
+        master: new Uint8Array(32).fill(4),
+        recoveryAuthSecret: new Uint8Array(32).fill(5),
+        recoveryVaultKey: new Uint8Array(32).fill(6),
+      };
+    },
+  };
+
+  const { fetchImpl, calls } = makeMockFetch((call) => {
+    const p = new URL(call.url).pathname;
+    if (p === "/api/v1/auth/login-challenge") {
+      return jsonResp({
+        auth_salt: b64Encode(new Uint8Array(16).fill(9)),
+        recovery_salt: expectedB64,
+        kdf_params_json: { alg: "argon2id", memory_kib: 65536, time_cost: 3, parallelism: 4 },
+      });
+    }
+    return jsonResp({
+      access_token: "acc",
+      refresh_token: "ref",
+      device_id: "dev-1",
+      user: { id: "u-1" },
+    });
+  });
+
+  const portable = new CampfirePortableClient("https://camp.example", {
+    cryptoProvider: fastProvider,
+    fetchImpl,
+  });
+
+  await assert.rejects(
+    () =>
+      portable.register({
+        username: "alice",
+        displayName: "Alice",
+        password: "pw",
+        recoveryKey: "rk",
+        recoverySalt: new Uint8Array(15),
+      }),
+    RangeError,
+  );
+
+  const reg = await portable.register({
+    username: "alice",
+    displayName: "Alice",
+    password: "pw",
+    recoveryKey: "rk",
+    recoverySalt: explicitSalt,
+  });
+  assert.equal(reg.recovery_salt_b64, expectedB64);
+  assert.equal(JSON.parse(calls[0]!.bodyText!).recovery_salt, expectedB64);
+
+  const claimed = await portable.claimAccount({
+    claimToken: "tok",
+    password: "pw",
+    recoveryKey: "rk",
+    recoverySalt: explicitSalt,
+  });
+  assert.equal(claimed.recovery_salt_b64, expectedB64);
+  assert.equal(JSON.parse(calls[1]!.bodyText!).recovery_salt, expectedB64);
+
+  const challenge = await portable.loginChallenge("alice");
+  assert.equal(challenge.recovery_salt, expectedB64);
+
+  // Node CampfireClient also validates recoverySalt length and returns recovery_salt_b64
+  const nodeClient = new CampfireClient("https://camp.example", { fetchImpl });
+  await assert.rejects(
+    () =>
+      nodeClient.register({
+        username: "bob",
+        displayName: "Bob",
+        password: "pw",
+        recoveryKey: "rk",
+        recoverySalt: new Uint8Array(8),
+      }),
+    RangeError,
+  );
+  await assert.rejects(
+    () =>
+      nodeClient.claimAccount({
+        claimToken: "tok",
+        password: "pw",
+        recoveryKey: "rk",
+        recoverySalt: new Uint8Array(8),
+      }),
+    RangeError,
+  );
+  const nodeChallenge = await nodeClient.loginChallenge("alice");
+  assert.equal(nodeChallenge.recovery_salt, expectedB64);
+});
+
+test("CampfirePortableClient.joinDmCall validates host_api_base_url and getUserAvatar enforces streaming cap", async () => {
+  const badUrls = [
+    "http://peer.example",
+    "https://evil.example",
+    "https://user:pass@peer.example",
+    "https://peer.example?foo=bar",
+    "https://peer.example#frag",
+  ];
+  for (const hostUrl of badUrls) {
+    const { fetchImpl, calls } = makeMockFetch(() => jsonResp({}, 500));
+    const c = new CampfirePortableClient("https://home.example", {
+      cryptoProvider: createNodeCryptoProvider(),
+      fetchImpl,
+      accessToken: "home-tok",
+    });
+    await assert.rejects(
+      () =>
+        c.joinDmCall("dm-1", {
+          federatedJoin: {
+            host_domain: "peer.example",
+            host_api_base_url: hostUrl,
+            passport: "cfp1.a.b.c",
+            dm_id: "dm-1",
+          },
+        }),
+      CampfireClientError,
+      `Expected rejection for host_api_base_url=${hostUrl}`,
+    );
+    assert.equal(calls.length, 0);
+  }
+
+  // Valid case-insensitive HTTPS host succeeds and does not leak home Bearer token
+  const { fetchImpl: okFetch, calls: okCalls } = makeMockFetch((call) => {
+    if (call.url.endsWith("/api/v1/federation/guest/exchange")) {
+      return jsonResp({ access_token: "guest-tok" });
+    }
+    return jsonResp({
+      livekit_url: "wss://lk.peer.example",
+      token: "lk-tok",
+      room_name: "dm-room",
+      current_key_epoch: 1,
+    });
+  });
+  const okClient = new CampfirePortableClient("https://home.example", {
+    cryptoProvider: createNodeCryptoProvider(),
+    fetchImpl: okFetch,
+    accessToken: "home-secret",
+  });
+  const joined = await okClient.joinDmCall("dm-1", {
+    federatedJoin: {
+      host_domain: "PEER.EXAMPLE",
+      host_api_base_url: "https://peer.example/",
+      passport: "cfp1.a.b.c",
+      dm_id: "dm-1",
+    },
+  });
+  assert.equal(joined.is_federated, true);
+  assert.equal(okCalls[0]!.headers.authorization, undefined);
+  assert.equal(okCalls[1]!.headers.authorization, "Bearer guest-tok");
+
+  // getUserAvatar cancels streaming body on overflow
+  let avatarCancelled = false;
+  const avatarMock = makeMockFetch(() => {
+    const stream = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        ctrl.enqueue(new Uint8Array(100));
+      },
+      cancel() {
+        avatarCancelled = true;
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "image/png" } });
+  });
+  const avClient = new CampfirePortableClient("https://home.example", {
+    cryptoProvider: createNodeCryptoProvider(),
+    fetchImpl: avatarMock.fetchImpl,
+    accessToken: "tok",
+  });
+  await assert.rejects(
+    () => avClient.getUserAvatar("u-1", { maxBytes: 150 }),
+    CampfireClientError,
+  );
+  assert.equal(avatarCancelled, true);
 });

@@ -255,8 +255,8 @@ export function setAccountEmail(
 export function deleteAccountEmail(
   ctx: PortableDomainContext,
   payload: DeleteAccountEmailParams,
-): Promise<{ email_configured: boolean }> {
-  return ctx.requestJson<{ email_configured: boolean }>("DELETE", "/api/v1/auth/email", {
+): Promise<void> {
+  return ctx.requestJson<void>("DELETE", "/api/v1/auth/email", {
     body: { ...payload },
   });
 }
@@ -296,8 +296,8 @@ export function revokeDevice(
 export function deleteDevice(
   ctx: PortableDomainContext,
   deviceId: string,
-): Promise<DeviceRevokeResponse> {
-  return ctx.requestJson<DeviceRevokeResponse>(
+): Promise<void> {
+  return ctx.requestJson<void>(
     "DELETE",
     `/api/v1/keys/devices/${encodeURIComponent(deviceId)}`,
   );

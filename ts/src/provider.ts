@@ -104,7 +104,11 @@ export interface CampfireCryptoProvider {
     ciphertext: Uint8Array;
     sharedSecret: Uint8Array;
   }>;
-  kemDecapsulate(dkKemPriv: Uint8Array, kemCiphertext: Uint8Array): Promise<Uint8Array>;
+  kemDecapsulate(
+    dkKemPriv: Uint8Array,
+    kemCiphertext: Uint8Array,
+    dkKemPub?: Uint8Array,
+  ): Promise<Uint8Array>;
 
   hybridSign(ikSigPriv: Uint8Array, domain: Uint8Array, message: Uint8Array): Promise<Uint8Array>;
   hybridVerify(

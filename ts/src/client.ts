@@ -178,13 +178,11 @@ import {
   type CacheEvictionStats,
 } from "./portable_client.ts";
 import {
-  GLOBAL_CEK_ROTATION_REASONS,
   MAX_RETRY_AFTER_SECONDS,
   RETRY_BACKOFF_BASE_SECONDS,
   lruGet,
   lruSet,
   normalizeHostname,
-  normOptStr,
   parseRetryAfterMs,
   validateNexusRelayUrl,
   validatePositiveInt,
@@ -319,8 +317,8 @@ export function createNodeCryptoProvider(): CampfireCryptoProvider {
       const res = crypto.kemEncapsulate(dkKemPub);
       return { ciphertext: res.ciphertext, sharedSecret: res.sharedSecret };
     },
-    async kemDecapsulate(dkKemPriv, kemCiphertext) {
-      return crypto.kemDecapsulate(dkKemPriv, kemCiphertext);
+    async kemDecapsulate(dkKemPriv, kemCiphertext, dkKemPub) {
+      return crypto.kemDecapsulate(dkKemPriv, kemCiphertext, dkKemPub);
     },
     async hybridSign(ikSigPriv, domain, message) {
       return crypto.sigSign(ikSigPriv, message, domain);
@@ -889,243 +887,6 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
     this.cekCache.delete(bestKey);
     this.cekCache.set(bestKey, bestCek);
     return { epoch: bestEpoch, cek: bestCek };
-  }
-
-  /** Evict a single cached device key (never modifies `this.tofu`). */
-  evictDeviceKey(deviceId: string): boolean {
-    const key = deviceId.trim().toLowerCase();
-    if (!key) return false;
-    this.cacheEvictionGen += 1;
-    return this.deviceKeyCache.delete(key);
-  }
-
-  /** Evict all cached device keys for `userId`, optionally keeping one device. */
-  evictUserDeviceKeys(userId: string, keepDeviceId?: string | null): number {
-    const uid = userId.trim().toLowerCase();
-    if (!uid) return 0;
-    this.cacheEvictionGen += 1;
-    const keep = keepDeviceId ? keepDeviceId.trim().toLowerCase() : "";
-    const toRemove: string[] = [];
-    for (const [key, dk] of this.deviceKeyCache.entries()) {
-      if (dk.user_id.trim().toLowerCase() === uid && (!keep || key !== keep)) {
-        toRemove.push(key);
-      }
-    }
-    for (const key of toRemove) {
-      this.deviceKeyCache.delete(key);
-    }
-    return toRemove.length;
-  }
-
-  /** Evict all cached device keys whose `home_domain` matches `domain`. */
-  evictPeerDomainDeviceKeys(domain: string): number {
-    const target = domain.trim().toLowerCase();
-    if (!target) return 0;
-    this.cacheEvictionGen += 1;
-    const toRemove: string[] = [];
-    for (const [key, dk] of this.deviceKeyCache.entries()) {
-      if (dk.home_domain !== null && dk.home_domain !== undefined) {
-        if (dk.home_domain.trim().toLowerCase() === target) {
-          toRemove.push(key);
-        }
-      }
-    }
-    for (const key of toRemove) {
-      this.deviceKeyCache.delete(key);
-    }
-    return toRemove.length;
-  }
-
-  /** Evict all cached CEK epochs for `channelId`. */
-  evictChannelCeks(channelId: string): number {
-    const cid = channelId.trim().toLowerCase();
-    if (!cid) return 0;
-    const prefix = `${cid}:`;
-    const toRemove: string[] = [];
-    for (const key of this.cekCache.keys()) {
-      if (key.startsWith(prefix)) toRemove.push(key);
-    }
-    for (const key of toRemove) {
-      this.cekCache.delete(key);
-    }
-    return toRemove.length;
-  }
-
-  /** Evict every cached CEK across all channels. */
-  evictAllCeks(): number {
-    const count = this.cekCache.size;
-    this.cekCache.clear();
-    return count;
-  }
-
-  /** Clear rate-limit cooldown for one channel or all channels. */
-  clearChannelKeyFetchCooldown(channelId?: string | null): number {
-    if (channelId === undefined || channelId === null) {
-      const count = this.channelKeyFetchTs.size;
-      this.channelKeyFetchTs.clear();
-      return count;
-    }
-    const cid = channelId.trim().toLowerCase();
-    if (!cid) return 0;
-    return this.channelKeyFetchTs.delete(cid) ? 1 : 0;
-  }
-
-  /** Idempotently evict stale keys/CEKs/cooldowns in response to server WS events. */
-  handleWsCacheEvent(event: Record<string, any>): CacheEvictionStats {
-    let devicesEvicted = 0;
-    let ceksEvicted = 0;
-    let cooldownsCleared = 0;
-    if (!event || typeof event !== "object") {
-      return { devicesEvicted, ceksEvicted, cooldownsCleared };
-    }
-    const eventType = event.type;
-    const payload = event.payload;
-    if (typeof eventType !== "string" || !payload || typeof payload !== "object") {
-      return { devicesEvicted, ceksEvicted, cooldownsCleared };
-    }
-
-    const selfDev = normOptStr(this.deviceId);
-    const selfUser = normOptStr(this.userId);
-    const startGen = this.cacheEvictionGen;
-    let bumpGen = false;
-
-    if (eventType === "cek_rotation_required") {
-      bumpGen = true;
-      const channelId = normOptStr(payload.channel_id);
-      const reason = normOptStr(payload.reason);
-      const exclUser = normOptStr(payload.excluded_user_id);
-      const exclDev = normOptStr(payload.excluded_device_id);
-
-      if (exclDev) {
-        if (this.evictDeviceKey(exclDev)) devicesEvicted += 1;
-      } else if (exclUser) {
-        devicesEvicted += this.evictUserDeviceKeys(exclUser);
-      }
-
-      // Never wipe channel CEKs for other members (in-flight current_epoch messages need them).
-      const isSelfDevice = Boolean(exclDev && selfDev && exclDev === selfDev);
-      const isSelfUser = Boolean(exclUser && selfUser && exclUser === selfUser);
-      if (isSelfDevice || (isSelfUser && !exclDev)) {
-        if (GLOBAL_CEK_ROTATION_REASONS.has(reason)) {
-          ceksEvicted += this.evictAllCeks();
-        } else if (reason === "bot_removed") {
-          if (isSelfDevice || !channelId) {
-            ceksEvicted += this.evictAllCeks();
-          } else {
-            ceksEvicted += this.evictChannelCeks(channelId);
-          }
-        } else if (channelId) {
-          ceksEvicted += this.evictChannelCeks(channelId);
-        }
-      }
-
-      if (GLOBAL_CEK_ROTATION_REASONS.has(reason)) {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown();
-      } else if (channelId) {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
-      } else if (reason === "bot_removed") {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown();
-      }
-    } else if (eventType === "channel_deleted" || eventType === "dm_removed") {
-      const channelId = normOptStr(payload.channel_id);
-      if (channelId) {
-        ceksEvicted += this.evictChannelCeks(channelId);
-        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
-      }
-    } else if (eventType === "member_kicked") {
-      const channelId = normOptStr(payload.channel_id);
-      const targetUserId = normOptStr(payload.target_user_id);
-      const banned = Boolean(payload.banned);
-      if (channelId) {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
-      }
-      if (banned) {
-        bumpGen = true;
-        if (targetUserId) {
-          devicesEvicted += this.evictUserDeviceKeys(targetUserId);
-        }
-        cooldownsCleared += this.clearChannelKeyFetchCooldown();
-      }
-      if (targetUserId && selfUser && targetUserId === selfUser) {
-        if (banned) {
-          ceksEvicted += this.evictAllCeks();
-        } else if (channelId) {
-          ceksEvicted += this.evictChannelCeks(channelId);
-        }
-      }
-    } else if (eventType === "member_updated") {
-      const userId = normOptStr(payload.user_id);
-      const channelId = normOptStr(payload.channel_id);
-      const action = normOptStr(payload.action);
-      const status = normOptStr(payload.status);
-      const isBanned = Boolean(payload.is_banned);
-      const isSelf = Boolean(userId && selfUser && userId === selfUser);
-      if (
-        isBanned ||
-        action === "ban" ||
-        status === "banned" ||
-        status === "deleted" ||
-        status === "disabled" ||
-        status === "suspended"
-      ) {
-        bumpGen = true;
-        if (userId) {
-          devicesEvicted += this.evictUserDeviceKeys(userId);
-        }
-        cooldownsCleared += this.clearChannelKeyFetchCooldown();
-        if (isSelf) {
-          ceksEvicted += this.evictAllCeks();
-        }
-      } else if (action === "removed" && channelId) {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
-        if (isSelf) {
-          ceksEvicted += this.evictChannelCeks(channelId);
-        }
-      }
-    } else if (eventType === "member_identity_changed") {
-      bumpGen = true;
-      const userId = normOptStr(payload.user_id);
-      const newDeviceId = normOptStr(payload.device_id);
-      let keepDev: string | null = null;
-      if (userId && selfUser && userId === selfUser && newDeviceId && newDeviceId === selfDev) {
-        keepDev = selfDev;
-      }
-      if (userId) {
-        devicesEvicted += this.evictUserDeviceKeys(userId, keepDev);
-      }
-      cooldownsCleared += this.clearChannelKeyFetchCooldown();
-    } else if (eventType === "guest_left") {
-      const channelId = normOptStr(payload.channel_id);
-      const userId = normOptStr(payload.user_id);
-      if (userId) {
-        bumpGen = true;
-        devicesEvicted += this.evictUserDeviceKeys(userId);
-      }
-      if (channelId) {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
-      }
-      if (userId && selfUser && userId === selfUser && channelId) {
-        ceksEvicted += this.evictChannelCeks(channelId);
-      }
-    } else if (eventType === "peer_suspended") {
-      bumpGen = true;
-      const channelId = normOptStr(payload.channel_id);
-      const peerDomain = normOptStr(payload.peer_domain);
-      if (peerDomain) {
-        devicesEvicted += this.evictPeerDomainDeviceKeys(peerDomain);
-      }
-      if (channelId) {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown(channelId);
-      } else {
-        cooldownsCleared += this.clearChannelKeyFetchCooldown();
-      }
-    }
-
-    if ((devicesEvicted > 0 || bumpGen) && this.cacheEvictionGen === startGen) {
-      this.cacheEvictionGen += 1;
-    }
-
-    return { devicesEvicted, ceksEvicted, cooldownsCleared };
   }
 
   protected override async requestRaw(
@@ -2039,15 +1800,18 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
           }
           const {
             CEK_MERKLE_BATCH_SIG_DOMAIN,
+            buildCekEnvelopeSigPayload,
             buildMerkleRootSigPayload,
             verifyMerkleEnvelopeProof,
           } = await import("./scale_pq.ts");
+          const { decodeMerkleRootPortable } = await import("./portable_scale.ts");
+          const merkleRootBytes = decodeMerkleRootPortable(rawMerkleRoot);
           const senderSigBytes = crypto.b64Decode(String(r.sender_sig));
           const rootSigPayload = buildMerkleRootSigPayload(
             envelopeChannelId,
             Number(r.epoch),
             senderDeviceId,
-            rawMerkleRoot,
+            merkleRootBytes,
             rawLeafCount,
           );
           if (
@@ -2062,7 +1826,7 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
           }
           const kemCt = crypto.b64Decode(String(r.kem_ciphertext));
           const wrappedCek = crypto.b64Decode(String(r.wrapped_cek));
-          const envSigPayload = crypto.buildCekEnvelopeSigPayload(
+          const envSigPayload = buildCekEnvelopeSigPayload(
             envelopeChannelId,
             Number(r.epoch),
             senderDeviceId,
@@ -2071,7 +1835,7 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
             wrappedCek,
           );
           if (
-            !verifyMerkleEnvelopeProof(envSigPayload, rawProof, rawMerkleRoot, {
+            !verifyMerkleEnvelopeProof(envSigPayload, rawProof, merkleRootBytes, {
               leafCount: rawLeafCount,
             })
           ) {
@@ -2110,8 +1874,13 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
     });
   }
 
-  async loginChallenge(username: string): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>("POST", "/api/v1/auth/login-challenge", {
+  async loginChallenge(username: string): Promise<{
+    auth_salt: string;
+    recovery_salt?: string;
+    kdf_params_json: Record<string, unknown>;
+    [key: string]: unknown;
+  }> {
+    return this.request("POST", "/api/v1/auth/login-challenge", {
       body: { username: username.trim().toLowerCase() },
       auth: false,
     });
@@ -2132,6 +1901,7 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
     displayName: string;
     password: string;
     recoveryKey: string;
+    recoverySalt?: Uint8Array;
     inviteCode?: string | null;
     serverPassword?: string | null;
     deviceLabel?: string;
@@ -2139,7 +1909,18 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
     if (!this.sigKeypair) this.sigKeypair = crypto.sigKeygen();
     if (!this.kemKeypair) this.kemKeypair = crypto.kemKeygen();
     const authSalt = randomBytes(crypto.ARGON2_SALT_LEN);
-    const recSalt = randomBytes(crypto.ARGON2_SALT_LEN);
+    const recSalt =
+      params.recoverySalt === undefined
+        ? randomBytes(crypto.ARGON2_SALT_LEN)
+        : (() => {
+            if (
+              !(params.recoverySalt instanceof Uint8Array) ||
+              params.recoverySalt.byteLength !== crypto.ARGON2_SALT_LEN
+            ) {
+              throw new RangeError(`recoverySalt must be ${crypto.ARGON2_SALT_LEN} bytes`);
+            }
+            return params.recoverySalt;
+          })();
     const pwKeys = await crypto.derivePasswordKeysAsync(Buffer.from(params.password, "utf8"), authSalt);
     const recKeys = await crypto.deriveRecoveryKeysAsync(Buffer.from(params.recoveryKey, "utf8"), recSalt);
     const vaultPlain = Buffer.from(
@@ -2202,7 +1983,7 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
       auth: false,
     });
     this.applySessionBundle(data);
-    return data;
+    return { ...data, recovery_salt_b64: crypto.b64Encode(recSalt) };
   }
 
   async login(params: {
@@ -2308,12 +2089,24 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
     claimToken: string;
     password: string;
     recoveryKey: string;
+    recoverySalt?: Uint8Array;
     deviceLabel?: string;
   }): Promise<Record<string, unknown>> {
     if (!this.sigKeypair) this.sigKeypair = crypto.sigKeygen();
     if (!this.kemKeypair) this.kemKeypair = crypto.kemKeygen();
     const authSalt = randomBytes(crypto.ARGON2_SALT_LEN);
-    const recSalt = randomBytes(crypto.ARGON2_SALT_LEN);
+    const recSalt =
+      params.recoverySalt === undefined
+        ? randomBytes(crypto.ARGON2_SALT_LEN)
+        : (() => {
+            if (
+              !(params.recoverySalt instanceof Uint8Array) ||
+              params.recoverySalt.byteLength !== crypto.ARGON2_SALT_LEN
+            ) {
+              throw new RangeError(`recoverySalt must be ${crypto.ARGON2_SALT_LEN} bytes`);
+            }
+            return params.recoverySalt;
+          })();
     const pwKeys = await crypto.derivePasswordKeysAsync(Buffer.from(params.password, "utf8"), authSalt);
     const recKeys = await crypto.deriveRecoveryKeysAsync(Buffer.from(params.recoveryKey, "utf8"), recSalt);
     const vaultPlain = Buffer.from(
@@ -2372,7 +2165,7 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
       auth: false,
     });
     this.applySessionBundle(data);
-    return data;
+    return { ...data, recovery_salt_b64: crypto.b64Encode(recSalt) };
   }
 
   async refreshSession(): Promise<Record<string, unknown>> {

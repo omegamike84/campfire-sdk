@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main, dev]
@@ -19,11 +22,16 @@ jobs:
         run: cd ts && npm test
 
   rust-tauri-core:
-    name: Rust Tauri Core
-    runs-on: ubuntu-latest
+    name: Rust Tauri Core (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -32,9 +40,12 @@ jobs:
             libssl-dev \
             pkg-config \
             cmake
+      - name: Setup NASM for Windows
+        if: matrix.os == 'windows-latest'
+        uses: ilammy/setup-nasm@v1
       - uses: dtolnay/rust-toolchain@stable
       - name: Run campfire-tauri-core tests
-        run: cargo test --manifest-path rust/campfire-tauri-core/Cargo.toml
+        run: cargo test --locked --manifest-path rust/campfire-tauri-core/Cargo.toml
 
   python:
     name: Python SDK (OpenSSL 3.5+)

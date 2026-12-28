@@ -16,11 +16,19 @@ import {
   b64Encode,
   concatBytes,
   constantTimeEqual,
+  hexDecode,
   hexEncode,
   utf8Encode,
   zeroBytes,
 } from "./bytes.ts";
 import { HYBRID_SIG_LEN, HYBRID_SIG_PUB_LEN, type CampfireCryptoProvider } from "./provider.ts";
+
+export const CEK_ENVELOPE_AAD_PREFIX = utf8Encode("campfire-cek-env-aad-v1|");
+export const CEK_MERKLE_LEAF_DOMAIN = utf8Encode("campfire-cek-merkle-leaf-v1|");
+export const CEK_MERKLE_NODE_DOMAIN = utf8Encode("campfire-cek-merkle-node-v1|");
+export const CEK_MERKLE_BATCH_SIG_DOMAIN = utf8Encode("campfire-cek-merkle-batch-sig-v1|");
+export const SHA384_DIGEST_LEN = 48;
+export const MAX_MERKLE_PROOF_DEPTH = 32;
 
 export const COMMUNITY_ROOT_DOMAIN = utf8Encode("campfire-community-root-v1|");
 export const COMMUNITY_MIGRATION_SIG_DOMAIN = utf8Encode("campfire-community-migration-v1|");
@@ -33,6 +41,157 @@ export const TREEKEM_WRAP_INFO = utf8Encode("campfire-treekem-wrap-v2|");
 export const TREEKEM_WRAP_AAD_PREFIX = utf8Encode("campfire-treekem-wrap-aad-v2|");
 
 const HEX96_LOWER_RE = /^[0-9a-f]{96}$/;
+const HEX96_ANY_RE = /^[0-9a-fA-F]{96}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PIPE_BYTE = utf8Encode("|");
+
+function toUtf8NoPipePortable(value: string, fieldName: string): Uint8Array {
+  const bytes = utf8Encode(value);
+  if (bytes.includes(0x7c)) {
+    throw new Error(`AAD field '${fieldName}' must not contain '|'`);
+  }
+  return bytes;
+}
+
+function uuidToBytes16Portable(value: string | Uint8Array, fieldName: string): Uint8Array {
+  if (value instanceof Uint8Array) {
+    if (value.byteLength !== 16) {
+      throw new Error(`${fieldName} bytes must be 16 bytes, got ${value.byteLength}`);
+    }
+    return value;
+  }
+  const trimmed = value.trim();
+  if (!UUID_RE.test(trimmed)) {
+    throw new Error(`${fieldName} must be a valid UUID string, got ${value}`);
+  }
+  return hexDecode(trimmed.replaceAll("-", "").toLowerCase());
+}
+
+export function decodeMerkleRootPortable(rawRoot: Uint8Array | string): Uint8Array {
+  let bytes: Uint8Array;
+  if (rawRoot instanceof Uint8Array) {
+    bytes = rawRoot;
+  } else if (typeof rawRoot === "string") {
+    const cleaned = rawRoot.trim();
+    bytes = HEX96_ANY_RE.test(cleaned) ? hexDecode(cleaned) : b64Decode(cleaned);
+  } else {
+    throw new TypeError("merkle_root must be a 48-byte Uint8Array, 96-char hex string, or base64 string");
+  }
+  if (bytes.byteLength !== SHA384_DIGEST_LEN) {
+    throw new Error(`Invalid Merkle-batch root length: expected ${SHA384_DIGEST_LEN}, got ${bytes.byteLength}`);
+  }
+  return bytes;
+}
+
+export function buildCekEnvelopeAadPortable(
+  channelId: string,
+  epoch: number,
+  senderDeviceId: string,
+  recipientDeviceId: string,
+): Uint8Array {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be >= 1, got ${String(epoch)}`);
+  }
+  const ch = toUtf8NoPipePortable(channelId, "channel_id");
+  const sender = toUtf8NoPipePortable(senderDeviceId, "sender_device_id");
+  const recipient = toUtf8NoPipePortable(recipientDeviceId, "recipient_device_id");
+  if (!ch.byteLength || !sender.byteLength || !recipient.byteLength) {
+    throw new Error("channel_id, sender_device_id, and recipient_device_id must be non-empty");
+  }
+  return concatBytes(
+    CEK_ENVELOPE_AAD_PREFIX,
+    ch,
+    PIPE_BYTE,
+    utf8Encode(String(epoch)),
+    PIPE_BYTE,
+    sender,
+    PIPE_BYTE,
+    recipient,
+  );
+}
+
+export function buildCekEnvelopeSigPayloadPortable(
+  channelId: string,
+  epoch: number,
+  senderDeviceId: string,
+  recipientDeviceId: string,
+  kemCiphertext: Uint8Array,
+  wrappedCek: Uint8Array,
+): Uint8Array {
+  const aad = buildCekEnvelopeAadPortable(channelId, epoch, senderDeviceId, recipientDeviceId);
+  return concatBytes(aad, PIPE_BYTE, kemCiphertext, wrappedCek);
+}
+
+export function buildMerkleRootSigPayloadPortable(
+  channelId: string | Uint8Array,
+  epoch: number,
+  senderDeviceId: string | Uint8Array,
+  merkleRoot: Uint8Array,
+  leafCount: number,
+): Uint8Array {
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`epoch must be an integer >= 1, got ${String(epoch)}`);
+  }
+  if (!Number.isInteger(leafCount) || leafCount < 1 || leafCount > 0xffffffff) {
+    throw new Error(`leafCount must be an integer in [1, 2^32-1], got ${String(leafCount)}`);
+  }
+  if (merkleRoot.byteLength !== SHA384_DIGEST_LEN) {
+    throw new Error(`merkleRoot must be ${SHA384_DIGEST_LEN} bytes, got ${merkleRoot.byteLength}`);
+  }
+  const chBytes = uuidToBytes16Portable(channelId, "channel_id");
+  const senderBytes = uuidToBytes16Portable(senderDeviceId, "sender_device_id");
+  const epochBytes = new Uint8Array(8);
+  new DataView(epochBytes.buffer).setBigUint64(0, BigInt(epoch), false);
+  const countBytes = new Uint8Array(4);
+  new DataView(countBytes.buffer).setUint32(0, leafCount, false);
+  return concatBytes(chBytes, epochBytes, senderBytes, merkleRoot, countBytes);
+}
+
+function maxMerkleProofDepthPortable(leafCount: number): number {
+  if (leafCount <= 1) return 0;
+  return 32 - Math.clz32(leafCount - 1);
+}
+
+export async function verifyMerkleEnvelopeProofPortable(
+  crypto: CampfireCryptoProvider,
+  envelopeSigPayload: Uint8Array,
+  merkleProof: unknown,
+  merkleRoot: Uint8Array | string,
+  options: { leafCount?: number } = {},
+): Promise<boolean> {
+  let expectedRoot: Uint8Array;
+  try {
+    expectedRoot = decodeMerkleRootPortable(merkleRoot);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(merkleProof) || merkleProof.length > MAX_MERKLE_PROOF_DEPTH) {
+    return false;
+  }
+  if (options.leafCount !== undefined) {
+    if (!Number.isInteger(options.leafCount) || options.leafCount < 1) return false;
+    if (merkleProof.length > maxMerkleProofDepthPortable(options.leafCount)) return false;
+  }
+
+  let cur = await crypto.sha384(concatBytes(CEK_MERKLE_LEAF_DOMAIN, envelopeSigPayload));
+  for (const step of merkleProof) {
+    if (!step || typeof step !== "object" || Array.isArray(step)) return false;
+    const rec = step as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length !== 2 || !("hash" in rec) || !("side" in rec)) return false;
+    if (typeof rec.hash !== "string" || !HEX96_LOWER_RE.test(rec.hash)) return false;
+    if (rec.side !== "L" && rec.side !== "R") return false;
+    const sibling = hexDecode(rec.hash);
+    cur = await crypto.sha384(
+      concatBytes(
+        CEK_MERKLE_NODE_DOMAIN,
+        rec.side === "L" ? sibling : cur,
+        rec.side === "L" ? cur : sibling,
+      ),
+    );
+  }
+  return constantTimeEqual(cur, expectedRoot);
+}
 const MIGRATION_KEYS = [
   "community_id",
   "old_domain",

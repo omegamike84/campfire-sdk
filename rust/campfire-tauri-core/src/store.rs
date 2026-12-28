@@ -2,7 +2,7 @@
 //!
 //! Security model:
 //! - A random 32-byte `master_key` encrypts sensitive rows (`accounts`, `tofu_pins`,
-//!   `meta_contacts`, `cached_messages`) with AES-256-GCM and table/key-scoped AAD.
+//!   `meta_contacts`, `preferences`, `cached_messages`) with AES-256-GCM and table/key-scoped AAD.
 //! - A dedicated 32-byte `search_key` is derived via HKDF-SHA384 for keyed HMAC-SHA256
 //!   blind-token indexing (`cached_message_tokens`), keeping zero plaintext on disk.
 //! - Default unlock mode is `os_keyring` (stores hex master key in OS native keyring).
@@ -41,6 +41,7 @@ const SEARCH_TOKEN_HMAC_LEN: usize = 16;
 const MAX_TOKENS_PER_MESSAGE: usize = 256;
 const DEFAULT_SEARCH_MAX_SCAN_INDEXED: usize = 500;
 const DEFAULT_SEARCH_MAX_SCAN_FALLBACK: usize = 1000;
+const PREF_ENC_PREFIX: &str = "enc:v1:";
 
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
@@ -222,6 +223,23 @@ impl PopoutScopeState {
         if let Ok(mut map) = self.0.lock() {
             map.remove(label);
         }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.clear();
+        }
+    }
+
+    pub fn all_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = self
+            .0
+            .lock()
+            .ok()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        labels.sort();
+        labels
     }
 
     pub fn authorize(&self, label: &str, account_key: &str, channel_id: &str) -> bool {
@@ -849,6 +867,11 @@ impl StoreInner {
 
     #[allow(dead_code)]
     pub fn setup_passphrase(&mut self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
+        if self.is_initialized() {
+            return Err(
+                "Keystore is already initialized; use passphrase switch while unlocked".into(),
+            );
+        }
         if passphrase.chars().count() < 8 {
             return Err("Master passphrase must be at least 8 characters".into());
         }
@@ -1087,6 +1110,14 @@ impl StoreInner {
         Ok(())
     }
 
+    pub fn delete_pin(&self, pin_key: &str) -> Result<(), String> {
+        let _ = self.require_key()?;
+        self.conn
+            .execute("DELETE FROM tofu_pins WHERE pin_key = ?1", params![pin_key])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_pins(&self) -> Result<HashMap<String, String>, String> {
         let key = self.require_key()?;
         let aad_prefix = self.config.aad_prefix("pin");
@@ -1153,22 +1184,46 @@ impl StoreInner {
     }
 
     pub fn get_preference(&self, pref_key: &str) -> Result<Option<String>, String> {
-        self.conn
+        let raw: Option<String> = self
+            .conn
             .query_row(
                 "SELECT value_json FROM preferences WHERE pref_key = ?1",
                 params![pref_key],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        match raw {
+            None => Ok(None),
+            Some(stored) => {
+                if let Some(b64) = stored.strip_prefix(PREF_ENC_PREFIX) {
+                    let key = self.require_key()?;
+                    let blob = B64
+                        .decode(b64)
+                        .map_err(|e| format!("Corrupt encrypted preference: {e}"))?;
+                    let aad = build_aad(&self.config.aad_prefix("pref"), &[pref_key]);
+                    let pt = open_sealed(key, &aad, &blob)?;
+                    let decoded = String::from_utf8(pt.to_vec())
+                        .map_err(|e| format!("Invalid UTF-8 preference: {e}"))?;
+                    Ok(Some(decoded))
+                } else {
+                    // Legacy plaintext JSON row: return seamlessly (auto-migrates on next write).
+                    Ok(Some(stored))
+                }
+            }
+        }
     }
 
     pub fn set_preference(&self, pref_key: &str, value_json: &str) -> Result<(), String> {
+        let key = self.require_key()?;
+        let aad = build_aad(&self.config.aad_prefix("pref"), &[pref_key]);
+        let ct = seal(key, &aad, value_json.as_bytes())?;
+        let encoded = format!("{PREF_ENC_PREFIX}{}", B64.encode(&ct));
         self.conn
             .execute(
                 "INSERT INTO preferences (pref_key, value_json) VALUES (?1, ?2)
                  ON CONFLICT(pref_key) DO UPDATE SET value_json=excluded.value_json",
-                params![pref_key, value_json],
+                params![pref_key, encoded],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -1710,7 +1765,14 @@ pub async fn store_setup_passphrase(
     if pass.chars().count() < 8 {
         return Err("Master passphrase must be at least 8 characters".into());
     }
-    let wrap_aad = with_store(&state, |s| Ok(s.config.aad_key_wrap()))?;
+    let wrap_aad = with_store(&state, |s| {
+        if s.is_initialized() {
+            return Err(
+                "Keystore is already initialized; use passphrase switch while unlocked".into(),
+            );
+        }
+        Ok(s.config.aad_key_wrap())
+    })?;
     // Derive Argon2id KEK outside the store mutex so read-only queries are never blocked.
     let (meta, mk) =
         tokio::task::spawn_blocking(move || -> Result<(KeystoreMeta, Zeroizing<[u8; 32]>), String> {
@@ -1743,6 +1805,11 @@ pub async fn store_setup_passphrase(
         .map_err(|e| format!("Keystore setup task failed: {e}"))??;
 
     with_store(&state, |s| {
+        if s.is_initialized() {
+            return Err(
+                "Keystore is already initialized; use passphrase switch while unlocked".into(),
+            );
+        }
         s.meta = meta;
         s.save_meta()?;
         s.set_unlocked_keys(mk)?;
@@ -1929,6 +1996,16 @@ pub fn store_set_pin(
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
     with_store(&state, |s| s.set_pin(&pin_key, &fingerprint))
+}
+
+#[tauri::command]
+pub fn store_delete_pin(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    pin_key: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    with_store(&state, |s| s.delete_pin(&pin_key))
 }
 
 #[tauri::command]
@@ -2520,5 +2597,158 @@ mod tests {
         assert!(scope
             .labels_for_scope("acc-1", "ch-1", Some("stream"), Some("alice"))
             .is_empty());
+
+        let mut remaining = scope.all_labels();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec![
+                "chat-1".to_string(),
+                "stream-bob".to_string(),
+                "stream-other-acc".to_string(),
+                "stream-other-ch".to_string(),
+            ]
+        );
+        scope.clear();
+        assert!(scope.all_labels().is_empty());
+    }
+
+    #[test]
+    fn preferences_encrypted_at_rest_zero_plaintext() {
+        let dir = temp_dir("prefs_enc");
+        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        assert!(s.set_preference("pager_prefs_v1", "{}").is_err());
+
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        let pref_json = serde_json::json!({
+            "server_url": "https://secret-server.test",
+            "username": "alice",
+            "peer_id": "peer-uuid-1234",
+            "steam_activity_hidden_app_ids": [440, 730]
+        })
+        .to_string();
+        s.set_preference("pager_prefs_v1", &pref_json).unwrap();
+
+        let stored_raw: String = s
+            .conn
+            .query_row(
+                "SELECT value_json FROM preferences WHERE pref_key = 'pager_prefs_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(stored_raw.starts_with(PREF_ENC_PREFIX));
+
+        s.lock();
+        assert!(s.get_preference("pager_prefs_v1").is_err());
+        drop(s);
+
+        for needle in [
+            b"https://secret-server.test".as_slice(),
+            b"secret-server.test".as_slice(),
+            b"alice".as_slice(),
+            b"peer-uuid-1234".as_slice(),
+            b"steam_activity_hidden_app_ids".as_slice(),
+        ] {
+            for fname in ["pager.db", "pager.db-wal"] {
+                let p = dir.join(fname);
+                if p.exists() {
+                    let raw_bytes = fs::read(&p).unwrap();
+                    assert!(
+                        !raw_bytes.windows(needle.len()).any(|w| w == needle),
+                        "plaintext preference leaked in {fname}: {}",
+                        String::from_utf8_lossy(needle)
+                    );
+                }
+            }
+        }
+
+        let mut s2 = StoreInner::open(dir.clone(), false).unwrap();
+        s2.unlock_passphrase("correct horse battery staple").unwrap();
+        assert_eq!(
+            s2.get_preference("pager_prefs_v1").unwrap().as_deref(),
+            Some(pref_json.as_str())
+        );
+
+        // Legacy plaintext preference rows continue to read cleanly while unlocked or locked,
+        // and auto-migrate to enc:v1: on next write.
+        let legacy_val = r#"{"theme":"amber"}"#;
+        s2.conn
+            .execute(
+                "INSERT INTO preferences (pref_key, value_json) VALUES ('legacy_pref', ?1)",
+                params![legacy_val],
+            )
+            .unwrap();
+        s2.lock();
+        assert_eq!(
+            s2.get_preference("legacy_pref").unwrap().as_deref(),
+            Some(legacy_val)
+        );
+        s2.unlock_passphrase("correct horse battery staple").unwrap();
+        s2.set_preference("legacy_pref", legacy_val).unwrap();
+        let migrated: String = s2
+            .conn
+            .query_row(
+                "SELECT value_json FROM preferences WHERE pref_key = 'legacy_pref'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(migrated.starts_with(PREF_ENC_PREFIX));
+        assert_eq!(
+            s2.get_preference("legacy_pref").unwrap().as_deref(),
+            Some(legacy_val)
+        );
+
+        drop(s2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn setup_passphrase_rejects_already_initialized_store() {
+        let dir = temp_dir("setup_guard");
+        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        s.setup_passphrase("first-strong-pass").unwrap();
+        s.set_pin("server:https://a.example", "fp-original")
+            .unwrap();
+
+        // Must reject while unlocked.
+        assert!(s.setup_passphrase("attacker-new-pass").is_err());
+
+        // Must also reject while locked (must not overwrite keystore_meta.json).
+        s.lock();
+        assert!(s.setup_passphrase("attacker-new-pass").is_err());
+
+        // Original passphrase still unlocks and preserves persisted data.
+        s.unlock_passphrase("first-strong-pass").unwrap();
+        assert_eq!(
+            s.get_pin("server:https://a.example").unwrap().as_deref(),
+            Some("fp-original")
+        );
+
+        drop(s);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_pin_removes_persisted_pin() {
+        let dir = temp_dir("del_pin");
+        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        s.set_pin("server:https://one.example", "fp-1").unwrap();
+        s.set_pin("server:https://two.example", "fp-2").unwrap();
+
+        s.delete_pin("server:https://one.example").unwrap();
+        assert_eq!(s.get_pin("server:https://one.example").unwrap(), None);
+        assert_eq!(
+            s.get_pin("server:https://two.example").unwrap().as_deref(),
+            Some("fp-2")
+        );
+
+        s.lock();
+        assert!(s.delete_pin("server:https://two.example").is_err());
+
+        drop(s);
+        let _ = fs::remove_dir_all(dir);
     }
 }

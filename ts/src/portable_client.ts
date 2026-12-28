@@ -16,12 +16,19 @@ import {
   randomUuid,
   utf8Decode,
   utf8Encode,
+  zeroBytes,
 } from "./bytes.ts";
 import { padMessagePayload, unpadMessagePayload } from "./privacy.ts";
 import {
+  CEK_MERKLE_BATCH_SIG_DOMAIN,
+  buildCekEnvelopeAadPortable,
+  buildCekEnvelopeSigPayloadPortable,
+  buildMerkleRootSigPayloadPortable,
+  decodeMerkleRootPortable,
   verifyAndApplyTreekemCommitPortable,
   verifyCommunityRootPortable,
   verifyDomainMigrationCertPortable,
+  verifyMerkleEnvelopeProofPortable,
   type PortablePinnedCommunityRoot,
   type PortableTreeKemState,
   type PortableVerifiedMigrationCert,
@@ -291,6 +298,7 @@ export interface RegisterParams {
   displayName: string;
   password: string;
   recoveryKey: string;
+  recoverySalt?: Uint8Array;
   inviteCode?: string | null;
   serverPassword?: string | null;
   deviceLabel?: string;
@@ -309,6 +317,7 @@ export interface ClaimAccountParams {
   claimToken: string;
   password: string;
   recoveryKey: string;
+  recoverySalt?: Uint8Array;
   deviceLabel?: string;
 }
 
@@ -358,6 +367,92 @@ function isOriginMatch(baseUrl: string, candidateUrl: string): boolean {
     return new URL(baseUrl).origin === new URL(candidateUrl).origin;
   } catch {
     return false;
+  }
+}
+
+function validateFederatedHostApiUrl(hostApiBaseUrl: string, hostDomain: string): string {
+  const cleaned = hostApiBaseUrl.trim().replace(/\/+$/, "");
+  if (!cleaned || /[\u0000-\u0020\u007f]/.test(cleaned)) {
+    throw new PortableClientError("Invalid host_api_base_url");
+  }
+  if (cleaned.includes("?") || cleaned.includes("#")) {
+    throw new PortableClientError("host_api_base_url must not contain query or fragment");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new PortableClientError("host_api_base_url is malformed");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new PortableClientError(
+      `Insecure host_api_base_url scheme '${parsed.protocol}'; https:// is required`,
+    );
+  }
+  if (parsed.username || parsed.password || parsed.host.includes("@")) {
+    throw new PortableClientError("host_api_base_url must not contain userinfo credentials");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new PortableClientError("host_api_base_url must not contain query or fragment");
+  }
+  const host = normalizeHostname(parsed.hostname);
+  const expected = normalizeHostname(hostDomain);
+  if (!host || !expected || host !== expected) {
+    throw new PortableClientError(
+      `host_api_base_url host '${host}' does not match host_domain '${expected}'`,
+    );
+  }
+  return cleaned;
+}
+
+async function resolveRecoverySaltPortable(
+  crypto: CampfireCryptoProvider,
+  recoverySalt?: Uint8Array,
+): Promise<Uint8Array> {
+  if (recoverySalt === undefined) {
+    return crypto.randomBytes(ARGON2_SALT_LEN);
+  }
+  if (!(recoverySalt instanceof Uint8Array) || recoverySalt.byteLength !== ARGON2_SALT_LEN) {
+    throw new RangeError(
+      `recoverySalt must be ${ARGON2_SALT_LEN} bytes, got ${
+        recoverySalt instanceof Uint8Array ? recoverySalt.byteLength : typeof recoverySalt
+      }`,
+    );
+  }
+  return recoverySalt;
+}
+
+function zeroizeSecretObject(value: unknown, seen: WeakSet<object>): void {
+  if (value === null || value === undefined || typeof value !== "object") return;
+  if (value instanceof Uint8Array) {
+    zeroBytes(value);
+    return;
+  }
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (typeof (value as { wipe?: unknown }).wipe === "function") {
+    try {
+      (value as { wipe: () => void }).wipe();
+    } catch {
+      // continue sweeping fields below
+    }
+  }
+  if (value instanceof Map) {
+    for (const v of value.values()) zeroizeSecretObject(v, seen);
+    value.clear();
+    return;
+  }
+  if (value instanceof Set) {
+    for (const v of value.values()) zeroizeSecretObject(v, seen);
+    value.clear();
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) zeroizeSecretObject(item, seen);
+    return;
+  }
+  for (const v of Object.values(value as Record<string, unknown>)) {
+    zeroizeSecretObject(v, seen);
   }
 }
 
@@ -937,6 +1032,7 @@ export class CampfirePortableClient<
 
   async loginChallenge(username: string): Promise<{
     auth_salt: string;
+    recovery_salt?: string;
     kdf_params_json: Record<string, unknown>;
   }> {
     return this.requestJson("POST", "/api/v1/auth/login-challenge", {
@@ -960,7 +1056,7 @@ export class CampfirePortableClient<
     if (!this.kemKeypair) this.kemKeypair = await this.crypto.kemKeygen();
 
     const authSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
-    const recSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
+    const recSalt = await resolveRecoverySaltPortable(this.crypto, params.recoverySalt);
     const pwKeys = await this.crypto.derivePasswordKeys(utf8Encode(params.password), authSalt);
     const recKeys = await this.crypto.deriveRecoveryKeys(utf8Encode(params.recoveryKey), recSalt);
 
@@ -1021,7 +1117,7 @@ export class CampfirePortableClient<
       auth: false,
     });
     this.applySessionBundle(data);
-    return data;
+    return { ...data, recovery_salt_b64: b64Encode(recSalt) };
   }
 
   async login(params: LoginParams): Promise<Record<string, any>> {
@@ -1103,7 +1199,7 @@ export class CampfirePortableClient<
     if (!this.kemKeypair) this.kemKeypair = await this.crypto.kemKeygen();
 
     const authSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
-    const recSalt = await this.crypto.randomBytes(ARGON2_SALT_LEN);
+    const recSalt = await resolveRecoverySaltPortable(this.crypto, params.recoverySalt);
     const pwKeys = await this.crypto.derivePasswordKeys(utf8Encode(params.password), authSalt);
     const recKeys = await this.crypto.deriveRecoveryKeys(utf8Encode(params.recoveryKey), recSalt);
 
@@ -1159,7 +1255,7 @@ export class CampfirePortableClient<
       auth: false,
     });
     this.applySessionBundle(data);
-    return data;
+    return { ...data, recovery_salt_b64: b64Encode(recSalt) };
   }
 
   async refreshSession(): Promise<Record<string, any>> {
@@ -1253,19 +1349,18 @@ export class CampfirePortableClient<
     );
     const etag = resp.headers.get("etag");
     if (resp.status === 304) {
+      if (resp.body) await resp.body.cancel().catch(() => {});
       return { notModified: true, data: null, mimeType: null, etag };
     }
     if (!resp.ok) {
+      if (resp.body) await resp.body.cancel().catch(() => {});
       throw new PortableClientError(
         `HTTP ${resp.status} for GET /api/v1/users/${userId}/avatar`,
         resp.status,
       );
     }
-    const buf = new Uint8Array(await resp.arrayBuffer());
     const maxBytes = options.maxBytes ?? 512 * 1024;
-    if (buf.byteLength > maxBytes) {
-      throw new PortableClientError(`Avatar response exceeded cap of ${maxBytes} bytes`);
-    }
+    const buf = await readResponseBytesCapped(resp, maxBytes);
     return {
       notModified: false,
       data: buf,
@@ -1720,30 +1815,36 @@ export class CampfirePortableClient<
         ) {
           throw new PortableClientError("Malformed Merkle-batch CEK envelope metadata");
         }
-        const rootBytes = b64Decode(rawMerkleRoot);
-        if (rootBytes.byteLength !== 48) {
-          throw new PortableClientError("Invalid Merkle-batch root length");
-        }
-        const maxDepth = rawLeafCount <= 1 ? 0 : Math.ceil(Math.log2(rawLeafCount));
-        if (rawProof.length > 32 || rawProof.length > maxDepth) {
-          throw new PortableClientError("Merkle-batch proof exceeds maximum depth");
+        let rootBytes: Uint8Array;
+        try {
+          rootBytes = decodeMerkleRootPortable(rawMerkleRoot);
+        } catch (err) {
+          throw new PortableClientError(
+            err instanceof Error ? err.message : "Invalid Merkle-batch root",
+          );
         }
         const chNorm = channelId.trim().toLowerCase();
         const senderNorm = dk.device_id.trim().toLowerCase();
         const recNorm = this.deviceId.trim().toLowerCase();
         const epochNum = Number(r.epoch);
-        const leafBytes = new Uint8Array(4);
-        new DataView(leafBytes.buffer).setUint32(0, rawLeafCount, false);
-        const rootSigPayload = concatBytes(
-          utf8Encode(`${chNorm}|${epochNum}|${senderNorm}|`),
-          rootBytes,
-          utf8Encode("|"),
-          leafBytes,
-        );
+        let rootSigPayload: Uint8Array;
+        try {
+          rootSigPayload = buildMerkleRootSigPayloadPortable(
+            chNorm,
+            epochNum,
+            senderNorm,
+            rootBytes,
+            rawLeafCount,
+          );
+        } catch (err) {
+          throw new PortableClientError(
+            err instanceof Error ? err.message : "Malformed Merkle-batch root payload",
+          );
+        }
         const sigBytes = b64Decode(String(r.sender_sig));
         const rootOk = await this.crypto.hybridVerify(
           dk.ik_sig_pub,
-          utf8Encode("campfire-cek-merkle-batch-v1|"),
+          CEK_MERKLE_BATCH_SIG_DOMAIN,
           rootSigPayload,
           sigBytes,
         );
@@ -1752,46 +1853,30 @@ export class CampfirePortableClient<
         }
         const kemCt = b64Decode(String(r.kem_ciphertext));
         const wrappedCek = b64Decode(String(r.wrapped_cek));
-        const envSigPayload = concatBytes(
-          utf8Encode(`${chNorm}|${epochNum}|${senderNorm}|${recNorm}|`),
+        const envSigPayload = buildCekEnvelopeSigPayloadPortable(
+          chNorm,
+          epochNum,
+          senderNorm,
+          recNorm,
           kemCt,
-          utf8Encode("|"),
           wrappedCek,
         );
-        let cur = await this.crypto.sha384(
-          concatBytes(utf8Encode("campfire-cek-merkle-leaf-v1|"), envSigPayload),
+        const proofOk = await verifyMerkleEnvelopeProofPortable(
+          this.crypto,
+          envSigPayload,
+          rawProof,
+          rootBytes,
+          { leafCount: rawLeafCount },
         );
-        for (const step of rawProof) {
-          if (!step || typeof step !== "object" || Array.isArray(step)) {
-            throw new PortableClientError("Invalid Merkle proof step");
-          }
-          const rec = step as Record<string, unknown>;
-          const keys = Object.keys(rec);
-          if (keys.length !== 2 || typeof rec.hash !== "string" || !/^[0-9a-f]{96}$/.test(rec.hash)) {
-            throw new PortableClientError("Invalid Merkle proof step hash");
-          }
-          if (rec.side !== "L" && rec.side !== "R") {
-            throw new PortableClientError("Invalid Merkle proof step side");
-          }
-          const sib = new Uint8Array(48);
-          for (let i = 0; i < 48; i += 1) {
-            sib[i] = parseInt(rec.hash.slice(i * 2, i * 2 + 2), 16);
-          }
-          cur = await this.crypto.sha384(
-            concatBytes(
-              utf8Encode("campfire-cek-merkle-node-v1|"),
-              rec.side === "L" ? sib : cur,
-              rec.side === "L" ? cur : sib,
-            ),
-          );
-        }
-        let diff = 0;
-        for (let i = 0; i < 48; i += 1) diff |= cur[i] ^ rootBytes[i];
-        if (diff !== 0) {
+        if (!proofOk) {
           throw new PortableClientError("Merkle-batch CEK inclusion proof verification failed");
         }
-        const sharedSecret = await this.crypto.kemDecapsulate(this.kemKeypair.privateKey, kemCt);
-        const aad = utf8Encode(`campfire-cek-env-v1|${chNorm}|${epochNum}|${senderNorm}|${recNorm}`);
+        const sharedSecret = await this.crypto.kemDecapsulate(
+          this.kemKeypair.privateKey,
+          kemCt,
+          this.kemKeypair.publicKey,
+        );
+        const aad = buildCekEnvelopeAadPortable(chNorm, epochNum, senderNorm, recNorm);
         cek = await this.crypto.aeadDecrypt(
           sharedSecret,
           wrappedCek.subarray(0, AES256GCM_NONCE_LEN),
@@ -2717,25 +2802,34 @@ export class CampfirePortableClient<
     let isFederated = false;
     let hostDomain: string | null = null;
     if (fj && !isOriginMatch(this.baseUrl, fj.host_api_base_url)) {
+      const hostBase = validateFederatedHostApiUrl(fj.host_api_base_url, fj.host_domain);
       isFederated = true;
       hostDomain = fj.host_domain;
       // Strict cross-origin token isolation: exchange passport without home bearer token.
-      const exch = await this.fetchImpl(`${fj.host_api_base_url}/api/v1/federation/guest/exchange`, {
+      const exch = await this.fetchImpl(`${hostBase}/api/v1/federation/guest/exchange`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ passport: fj.passport }),
       });
-      if (!exch.ok) throw new PortableClientError(`Guest exchange failed: HTTP ${exch.status}`);
-      const exchData = (await exch.json()) as { access_token: string };
+      if (!exch.ok) {
+        if (exch.body) await exch.body.cancel().catch(() => {});
+        throw new PortableClientError(`Guest exchange failed: HTTP ${exch.status}`);
+      }
+      const exchText = await readResponseTextCapped(exch, MAX_HTTP_RESPONSE_BYTES);
+      const exchData = JSON.parse(exchText) as { access_token: string };
       const j = await this.fetchImpl(
-        `${fj.host_api_base_url}/api/v1/channels/${encodeURIComponent(fj.dm_id)}/join`,
+        `${hostBase}/api/v1/channels/${encodeURIComponent(fj.dm_id)}/join`,
         {
           method: "POST",
           headers: { authorization: `Bearer ${exchData.access_token}` },
         },
       );
-      if (!j.ok) throw new PortableClientError(`Federated DM join failed: HTTP ${j.status}`);
-      joinResp = (await j.json()) as Record<string, any>;
+      if (!j.ok) {
+        if (j.body) await j.body.cancel().catch(() => {});
+        throw new PortableClientError(`Federated DM join failed: HTTP ${j.status}`);
+      }
+      const joinText = await readResponseTextCapped(j, MAX_HTTP_RESPONSE_BYTES);
+      joinResp = JSON.parse(joinText) as Record<string, any>;
     } else {
       joinResp = await this.requestJson<Record<string, any>>(
         "POST",
@@ -3864,18 +3958,40 @@ export class CampfirePortableClient<
     return raw && typeof raw === "object" ? { ...raw } : {};
   }
 
-  /** Zeroize private keys, cached CEKs, and session tokens in memory on lock/logout. */
+  /** Zeroize private keys, cached CEKs, TreeKEM/ratchet state, WS, and session tokens in memory on lock/logout. */
   zeroizeSecrets(): void {
     if (this.sigKeypair?.privateKey) {
-      this.sigKeypair.privateKey.fill(0);
+      zeroBytes(this.sigKeypair.privateKey);
     }
     if (this.kemKeypair?.privateKey) {
-      this.kemKeypair.privateKey.fill(0);
+      zeroBytes(this.kemKeypair.privateKey);
     }
     for (const cek of this.cekCache.values()) {
-      if (cek instanceof Uint8Array) cek.fill(0);
+      if (cek instanceof Uint8Array) zeroBytes(cek);
     }
     this.cekCache.clear();
+    const seen = new WeakSet<object>();
+    for (const state of this.treekemStates.values()) {
+      if (state?.nodePrivs instanceof Map) {
+        for (const priv of state.nodePrivs.values()) {
+          if (priv instanceof Uint8Array) zeroBytes(priv);
+        }
+        state.nodePrivs.clear();
+      }
+    }
+    this.treekemStates.clear();
+    for (const ratchet of this.dmRatchets.values()) {
+      zeroizeSecretObject(ratchet, seen);
+    }
+    this.dmRatchets.clear();
+    if (this.activeWs) {
+      try {
+        this.activeWs.close();
+      } catch {
+        // ignore close errors during zeroization
+      }
+      this.activeWs = null;
+    }
     this.deviceKeyCache.clear();
     this.accessToken = undefined;
     this.refreshToken = undefined;
@@ -5009,9 +5125,7 @@ export class CampfirePortableClient<
   setAccountEmail(payload: accountApi.SetAccountEmailParams): Promise<{ email_configured: boolean }> {
     return accountApi.setAccountEmail(this._domainCtx(), payload);
   }
-  deleteAccountEmail(
-    payload: accountApi.DeleteAccountEmailParams,
-  ): Promise<{ email_configured: boolean }> {
+  deleteAccountEmail(payload: accountApi.DeleteAccountEmailParams): Promise<void> {
     return accountApi.deleteAccountEmail(this._domainCtx(), payload);
   }
   requestSmtpReset(email: string): Promise<{ status: string }> {
@@ -5023,7 +5137,7 @@ export class CampfirePortableClient<
   revokeDevice(deviceId: string): Promise<accountApi.DeviceRevokeResponse> {
     return accountApi.revokeDevice(this._domainCtx(), deviceId);
   }
-  deleteDevice(deviceId: string): Promise<accountApi.DeviceRevokeResponse> {
+  deleteDevice(deviceId: string): Promise<void> {
     return accountApi.deleteDevice(this._domainCtx(), deviceId);
   }
   getUserKeys(userId: string, includeRevoked = false): Promise<Record<string, any>[]> {
