@@ -2618,17 +2618,39 @@ export function validatePartySize(maxSize: unknown): number {
   return maxSize;
 }
 
+export type WarmthStatus = "warm" | "full" | "offline";
+export const VALID_WARMTH_STATUSES: ReadonlySet<string> = new Set([
+  "warm",
+  "full",
+  "offline",
+]);
+
 export interface PortalBinding {
-  portal_id: string;
+  id: string;
   channel_id: string;
+  portal_id: string;
   target_domain: string;
   target_channel_id: string | null;
-  label: string | null;
-  active: boolean;
-  updated_at: string | null;
+  display_label: string;
+  warmth_status: WarmthStatus;
+  occupant_count: number;
+  max_occupants: number;
+  open_seats: number;
+}
+
+function parseNonNegInt(raw: unknown, fieldName: string): number {
+  const n = typeof raw === "number" ? raw : Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new RangeError(`${fieldName} must be an integer >= 0, got ${String(raw)}`);
+  }
+  return n;
 }
 
 export function parsePortalBinding(raw: Record<string, any>): PortalBinding {
+  const id = typeof raw.id === "string" ? raw.id.trim().toLowerCase() : "";
+  if (!id) {
+    throw new Error("id must be a non-empty string");
+  }
   const portalId = validatePortalId(raw.portal_id, "portal_id");
   const channelId = typeof raw.channel_id === "string" ? raw.channel_id.trim().toLowerCase() : "";
   if (!channelId) {
@@ -2639,33 +2661,39 @@ export function parsePortalBinding(raw: Record<string, any>): PortalBinding {
   if (!targetDomain) {
     throw new Error("target_domain must be a non-empty string");
   }
+  const warmth = typeof raw.warmth_status === "string" ? raw.warmth_status : "";
+  if (!VALID_WARMTH_STATUSES.has(warmth)) {
+    throw new Error(
+      `warmth_status must be one of ${[...VALID_WARMTH_STATUSES].sort().join(", ")}, got ${String(raw.warmth_status)}`,
+    );
+  }
   return {
-    portal_id: portalId,
+    id,
     channel_id: channelId,
+    portal_id: portalId,
     target_domain: targetDomain,
     target_channel_id:
       raw.target_channel_id !== null && raw.target_channel_id !== undefined
         ? String(raw.target_channel_id)
         : null,
-    label: raw.label !== null && raw.label !== undefined ? String(raw.label) : null,
-    active: Boolean(raw.active ?? true),
-    updated_at:
-      raw.updated_at !== null && raw.updated_at !== undefined ? String(raw.updated_at) : null,
+    display_label: typeof raw.display_label === "string" ? raw.display_label : "",
+    warmth_status: warmth as WarmthStatus,
+    occupant_count: parseNonNegInt(raw.occupant_count, "occupant_count"),
+    max_occupants: parseNonNegInt(raw.max_occupants, "max_occupants"),
+    open_seats: parseNonNegInt(raw.open_seats, "open_seats"),
   };
 }
 
 export interface PartyState {
   party_id: string;
+  channel_id: string;
   leader_user_id: string;
-  member_user_ids: string[];
-  channel_id: string | null;
-  portal_id: string | null;
-  max_size: number;
-  status: string;
-  destination_domain: string | null;
-  destination_channel_id: string | null;
+  member_ids: string[];
+  party_size: number;
+  target_domain: string;
+  target_channel_id: string | null;
   party_epoch: number;
-  updated_at: string | null;
+  created_at: string | null;
 }
 
 export function parsePartyState(raw: Record<string, any>): PartyState {
@@ -2673,61 +2701,60 @@ export function parsePartyState(raw: Record<string, any>): PartyState {
   if (!partyId) {
     throw new Error("party_id must be a non-empty string");
   }
+  const channelId = typeof raw.channel_id === "string" ? raw.channel_id.trim().toLowerCase() : "";
+  if (!channelId) {
+    throw new Error("channel_id must be a non-empty string");
+  }
   const leaderUserId =
     typeof raw.leader_user_id === "string" ? raw.leader_user_id.trim().toLowerCase() : "";
   if (!leaderUserId) {
     throw new Error("leader_user_id must be a non-empty string");
   }
-  const rawMax = raw.max_size ?? MAX_PARTY_SIZE;
-  const maxSize = typeof rawMax === "number" ? rawMax : Number.parseInt(String(rawMax), 10);
-  validatePartySize(maxSize);
+  const members = Array.isArray(raw.member_ids)
+    ? raw.member_ids.map((m) => String(m).trim().toLowerCase())
+    : [];
+  const rawSize = raw.party_size ?? members.length;
+  const partySize = typeof rawSize === "number" ? rawSize : Number.parseInt(String(rawSize), 10);
+  if (!Number.isInteger(partySize) || partySize < 0 || partySize > MAX_PARTY_SIZE) {
+    throw new RangeError(
+      `party_size must be an integer in [0, ${MAX_PARTY_SIZE}], got ${String(rawSize)}`,
+    );
+  }
   const rawEpoch = raw.party_epoch ?? 1;
   const partyEpoch = typeof rawEpoch === "number" ? rawEpoch : Number.parseInt(String(rawEpoch), 10);
   if (!Number.isInteger(partyEpoch) || partyEpoch < 1) {
     throw new RangeError(`party_epoch must be an integer >= 1, got ${String(rawEpoch)}`);
   }
-  const portalId =
-    raw.portal_id !== null && raw.portal_id !== undefined
-      ? validatePortalId(raw.portal_id, "portal_id")
-      : null;
-  const members = Array.isArray(raw.member_user_ids)
-    ? raw.member_user_ids.map((m) => String(m).trim().toLowerCase())
-    : [];
   return {
     party_id: partyId,
+    channel_id: channelId,
     leader_user_id: leaderUserId,
-    member_user_ids: members,
-    channel_id:
-      raw.channel_id !== null && raw.channel_id !== undefined ? String(raw.channel_id) : null,
-    portal_id: portalId,
-    max_size: maxSize,
-    status: String(raw.status ?? "gathering"),
-    destination_domain:
-      raw.destination_domain !== null && raw.destination_domain !== undefined
-        ? String(raw.destination_domain)
-        : null,
-    destination_channel_id:
-      raw.destination_channel_id !== null && raw.destination_channel_id !== undefined
-        ? String(raw.destination_channel_id)
+    member_ids: members,
+    party_size: partySize,
+    target_domain:
+      raw.target_domain !== null && raw.target_domain !== undefined
+        ? String(raw.target_domain).trim().toLowerCase()
+        : "",
+    target_channel_id:
+      raw.target_channel_id !== null && raw.target_channel_id !== undefined
+        ? String(raw.target_channel_id)
         : null,
     party_epoch: partyEpoch,
-    updated_at:
-      raw.updated_at !== null && raw.updated_at !== undefined ? String(raw.updated_at) : null,
+    created_at:
+      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
   };
 }
 
 export interface ContactCard {
   id: string;
-  handle: string;
-  fp_sha384: string;
-  intro_token: string;
-  uri: string;
-  label: string | null;
-  max_uses: number | null;
+  label: string;
+  max_uses: number;
   uses_count: number;
   expires_at: string | null;
-  created_at: string | null;
-  revoked: boolean;
+  revoked_at: string | null;
+  created_at: string;
+  contact_uri?: string;
+  intro_token?: string;
 }
 
 export function parseContactCard(raw: Record<string, any>): ContactCard {
@@ -2735,34 +2762,31 @@ export function parseContactCard(raw: Record<string, any>): ContactCard {
   if (!id) {
     throw new Error("id must be a non-empty string");
   }
-  const fpSha384 = validateTableSha384Model(raw.fp_sha384, "fp_sha384");
-  const rawUses = raw.uses_count ?? 0;
-  const usesCount = typeof rawUses === "number" ? rawUses : Number.parseInt(String(rawUses), 10);
-  if (!Number.isInteger(usesCount) || usesCount < 0) {
-    throw new RangeError(`uses_count must be an integer >= 0, got ${String(rawUses)}`);
+  const usesCount = parseNonNegInt(raw.uses_count, "uses_count");
+  const rawMaxUses = raw.max_uses;
+  const maxUses =
+    typeof rawMaxUses === "number" ? rawMaxUses : Number.parseInt(String(rawMaxUses), 10);
+  if (!Number.isInteger(maxUses) || maxUses < 1) {
+    throw new RangeError(`max_uses must be an integer >= 1, got ${String(rawMaxUses)}`);
   }
-  let maxUses: number | null = null;
-  if (raw.max_uses !== null && raw.max_uses !== undefined) {
-    maxUses = typeof raw.max_uses === "number" ? raw.max_uses : Number.parseInt(String(raw.max_uses), 10);
-    if (!Number.isInteger(maxUses) || maxUses < 1) {
-      throw new RangeError(`max_uses must be an integer >= 1, got ${String(raw.max_uses)}`);
-    }
-  }
-  return {
+  const card: ContactCard = {
     id,
-    handle: String(raw.handle),
-    fp_sha384: fpSha384,
-    intro_token: String(raw.intro_token),
-    uri: String(raw.uri),
-    label: raw.label !== null && raw.label !== undefined ? String(raw.label) : null,
+    label: typeof raw.label === "string" ? raw.label : "",
     max_uses: maxUses,
     uses_count: usesCount,
     expires_at:
       raw.expires_at !== null && raw.expires_at !== undefined ? String(raw.expires_at) : null,
-    created_at:
-      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
-    revoked: Boolean(raw.revoked ?? false),
+    revoked_at:
+      raw.revoked_at !== null && raw.revoked_at !== undefined ? String(raw.revoked_at) : null,
+    created_at: String(raw.created_at),
   };
+  if (raw.contact_uri !== null && raw.contact_uri !== undefined) {
+    card.contact_uri = String(raw.contact_uri);
+  }
+  if (raw.intro_token !== null && raw.intro_token !== undefined) {
+    card.intro_token = String(raw.intro_token);
+  }
+  return card;
 }
 
 export interface VisitKeyEnvelope {
@@ -2770,12 +2794,11 @@ export interface VisitKeyEnvelope {
   visit_epoch: number;
   sender_user_id: string;
   sender_device_id: string;
-  sender_ik_sig_pub_b64: string;
-  recipient_user_id: string;
+  sender_ik_sig_pub: string;
   recipient_device_id: string;
-  kem_ciphertext_b64: string;
-  wrapped_key_b64: string;
-  sender_sig_b64: string;
+  kem_ciphertext: string;
+  wrapped_key: string;
+  sender_sig: string;
   created_at: string | null;
 }
 
@@ -2804,22 +2827,95 @@ export function parseVisitKeyEnvelope(
     visit_epoch: visitEpoch,
     sender_user_id: reqLower("sender_user_id"),
     sender_device_id: reqLower("sender_device_id"),
-    sender_ik_sig_pub_b64: String(raw.sender_ik_sig_pub_b64),
+    sender_ik_sig_pub: String(raw.sender_ik_sig_pub),
+    recipient_device_id: reqLower("recipient_device_id"),
+    kem_ciphertext: String(raw.kem_ciphertext),
+    wrapped_key: String(raw.wrapped_key),
+    sender_sig: String(raw.sender_sig),
+    created_at:
+      raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
+  };
+}
+
+export interface PartyWhisperEnvelope {
+  channel_id: string;
+  party_id: string;
+  party_epoch: number;
+  sender_user_id: string;
+  sender_device_id: string;
+  sender_ik_sig_pub: string;
+  recipient_user_id: string;
+  recipient_device_id: string;
+  kem_ciphertext: string;
+  wrapped_key: string;
+  sender_sig: string;
+  created_at: string | null;
+}
+
+export function parsePartyWhisperEnvelope(
+  raw: Record<string, any>,
+  fallbackChannelId = "",
+): PartyWhisperEnvelope {
+  const channelId = String(raw.channel_id ?? fallbackChannelId).trim().toLowerCase();
+  if (!channelId) {
+    throw new Error("channel_id must be a non-empty string");
+  }
+  const rawEpoch = raw.party_epoch;
+  const partyEpoch = typeof rawEpoch === "number" ? rawEpoch : Number.parseInt(String(rawEpoch), 10);
+  if (!Number.isInteger(partyEpoch) || partyEpoch < 1) {
+    throw new RangeError(`party_epoch must be an integer >= 1, got ${String(rawEpoch)}`);
+  }
+  const reqLower = (key: string): string => {
+    const v = raw[key];
+    if (typeof v !== "string" || !v.trim()) {
+      throw new Error(`${key} must be a non-empty string`);
+    }
+    return v.trim().toLowerCase();
+  };
+  return {
+    channel_id: channelId,
+    party_id: reqLower("party_id"),
+    party_epoch: partyEpoch,
+    sender_user_id: reqLower("sender_user_id"),
+    sender_device_id: reqLower("sender_device_id"),
+    sender_ik_sig_pub: String(raw.sender_ik_sig_pub),
     recipient_user_id: reqLower("recipient_user_id"),
     recipient_device_id: reqLower("recipient_device_id"),
-    kem_ciphertext_b64: String(raw.kem_ciphertext_b64),
-    wrapped_key_b64: String(raw.wrapped_key_b64),
-    sender_sig_b64: String(raw.sender_sig_b64),
+    kem_ciphertext: String(raw.kem_ciphertext),
+    wrapped_key: String(raw.wrapped_key),
+    sender_sig: String(raw.sender_sig),
     created_at:
       raw.created_at !== null && raw.created_at !== undefined ? String(raw.created_at) : null,
   };
 }
 
 export type ParsedPhase14WsEvent =
-  | { type: "portal_updated"; portal: PortalBinding }
-  | { type: "party_updated"; party: PartyState }
-  | { type: "party_whisper_envelope"; party_id: string; envelope: Record<string, any> }
-  | { type: "visit_key_available"; channel_id: string; envelope: VisitKeyEnvelope };
+  | {
+      type: "portal_updated";
+      channel_id: string;
+      portal_id: string;
+      action: string;
+      portal: PortalBinding | null;
+    }
+  | {
+      type: "party_updated";
+      action: string;
+      party: PartyState | Record<string, any> | null;
+      visit_epoch?: number;
+    }
+  | {
+      type: "party_whisper_envelope";
+      channel_id: string;
+      party_id: string;
+      party_epoch: number;
+      recipient_device_id: string;
+    }
+  | {
+      type: "visit_key_available";
+      channel_id: string;
+      visit_epoch: number;
+      recipient_device_id: string;
+    };
 
 export function parsePhase14WsEvent(
   frame: Record<string, any>,
@@ -2833,36 +2929,59 @@ export function parsePhase14WsEvent(
       ? (frame.payload as Record<string, any>)
       : frame;
   if (eventType === "portal_updated") {
-    const rawPortal =
-      payload.portal && typeof payload.portal === "object"
-        ? (payload.portal as Record<string, any>)
-        : payload;
+    const rawPortal = payload.portal;
+    const portal =
+      rawPortal && typeof rawPortal === "object"
+        ? parsePortalBinding(rawPortal as Record<string, any>)
+        : null;
+    const action = String(payload.action ?? (portal === null ? "delete" : "upsert"));
     return {
       type: "portal_updated",
-      portal: parsePortalBinding(rawPortal),
+      channel_id: String(payload.channel_id ?? portal?.channel_id ?? ""),
+      portal_id: String(payload.portal_id ?? portal?.portal_id ?? ""),
+      action,
+      portal,
     };
   }
   if (eventType === "party_updated") {
-    const rawParty =
-      payload.party && typeof payload.party === "object"
-        ? (payload.party as Record<string, any>)
-        : payload;
-    return {
+    const rawParty = payload.party;
+    let party: PartyState | Record<string, any> | null = null;
+    if (rawParty && typeof rawParty === "object") {
+      const rp = rawParty as Record<string, any>;
+      party = rp.disbanded === true || !("leader_user_id" in rp) ? { ...rp } : parsePartyState(rp);
+    }
+    const out: Extract<ParsedPhase14WsEvent, { type: "party_updated" }> = {
       type: "party_updated",
-      party: parsePartyState(rawParty),
+      action: String(payload.action ?? ""),
+      party,
     };
+    if (payload.visit_epoch !== undefined && payload.visit_epoch !== null) {
+      out.visit_epoch =
+        typeof payload.visit_epoch === "number"
+          ? payload.visit_epoch
+          : Number.parseInt(String(payload.visit_epoch), 10);
+    }
+    return out;
   }
   if (eventType === "party_whisper_envelope") {
+    const rawEpoch = payload.party_epoch;
     return {
       type: "party_whisper_envelope",
-      party_id: String(payload.party_id ?? frame.party_id ?? ""),
-      envelope: { ...payload },
+      channel_id: String(payload.channel_id ?? frame.channel_id ?? "").toLowerCase(),
+      party_id: String(payload.party_id ?? frame.party_id ?? "").toLowerCase(),
+      party_epoch:
+        typeof rawEpoch === "number" ? rawEpoch : Number.parseInt(String(rawEpoch), 10),
+      recipient_device_id: String(payload.recipient_device_id ?? "").toLowerCase(),
     };
   }
-  const channelId = String(payload.channel_id ?? frame.channel_id ?? "");
+  const rawVisitEpoch = payload.visit_epoch;
   return {
     type: "visit_key_available",
-    channel_id: channelId,
-    envelope: parseVisitKeyEnvelope(payload, channelId),
+    channel_id: String(payload.channel_id ?? frame.channel_id ?? "").toLowerCase(),
+    visit_epoch:
+      typeof rawVisitEpoch === "number"
+        ? rawVisitEpoch
+        : Number.parseInt(String(rawVisitEpoch), 10),
+    recipient_device_id: String(payload.recipient_device_id ?? "").toLowerCase(),
   };
 }

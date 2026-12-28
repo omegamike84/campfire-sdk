@@ -2287,7 +2287,7 @@ _CARD_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-]{1,24}$")
 _HEX_SHA384_LOWER_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
 _CARD_ALLOWED_ROOM_TYPES: Final[frozenset[str]] = frozenset({"text", "video", "campfire"})
 _CARD_ALLOWED_FED_ACCESS: Final[frozenset[str]] = frozenset(
-    {"federated_public", "federated_allowlist"}
+    {"federated_public", "federated_allowlist", "peered_only", "open_guests"}
 )
 _CARD_REQUIRED_ROOM_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -2408,7 +2408,8 @@ def _validate_card_listed_rooms(raw_rooms: Any) -> None:
             raise CampfireCryptoError("listed_rooms.theme_tag must be a string or null")
         if room["federation_access"] not in _CARD_ALLOWED_FED_ACCESS:
             raise CampfireCryptoError(
-                "listed_rooms.federation_access must be federated_public or federated_allowlist"
+                "listed_rooms.federation_access must be federated_public, "
+                "federated_allowlist, peered_only, or open_guests"
             )
         occ = room["occupant_count"]
         max_occ = room["max_occupants"]
@@ -2505,7 +2506,7 @@ def verify_server_card_envelope(
     ):
         raise CampfireCryptoError("api_base_url must not contain userinfo credentials")
     base_host = _card_normalize_host(parsed_api.hostname or "")
-    if not base_host or base_host != domain:
+    if not base_host or (base_host != domain and not base_host.endswith(f".{domain}")):
         raise CampfireCryptoError(
             f"api_base_url host {base_host!r} does not match domain {domain!r}"
         )
@@ -3962,6 +3963,7 @@ def _validate_contact_intro_token(intro_token: str) -> str:
 
 
 def build_party_whisper_aad(
+    channel_id: str | bytes,
     party_id: str | bytes,
     party_epoch: int,
     sender_device_id: str | bytes,
@@ -3970,16 +3972,17 @@ def build_party_whisper_aad(
     """Build canonical AES-256-GCM AAD for a wrapped Party Whisper key envelope.
 
     Format:
-    ``campfire-party-whisper-v1|<party_id>|<party_epoch>|<sender_device_id>|<recipient_device_id>``
+    ``campfire-party-whisper-v1|<channel_id>|<party_id>|<party_epoch>|<sender_device_id>|<recipient_device_id>``
     """
     if isinstance(party_epoch, bool) or not isinstance(party_epoch, int) or party_epoch < 1:
         raise ValueError(f"party_epoch must be an integer >= 1, got {party_epoch!r}")
+    cid = _norm_table_field(channel_id, "channel_id", lowercase=True)
     pid = _norm_table_field(party_id, "party_id", lowercase=True)
     sender_dev = _norm_table_field(sender_device_id, "sender_device_id", lowercase=True)
     recip_dev = _norm_table_field(recipient_device_id, "recipient_device_id", lowercase=True)
     return (
         PARTY_WHISPER_AAD_PREFIX
-        + f"{pid}|{party_epoch}|{sender_dev}|{recip_dev}".encode()
+        + f"{cid}|{pid}|{party_epoch}|{sender_dev}|{recip_dev}".encode()
     )
 
 

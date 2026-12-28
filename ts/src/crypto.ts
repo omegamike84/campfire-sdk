@@ -1668,7 +1668,12 @@ const HEX_SHA384_LOWER_RE = /^[0-9a-f]{96}$/;
 const CANONICAL_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const UTC_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|\+00:00)$/;
 const CARD_ALLOWED_ROOM_TYPES = new Set(["text", "video", "campfire"]);
-const CARD_ALLOWED_FED_ACCESS = new Set(["federated_public", "federated_allowlist"]);
+const CARD_ALLOWED_FED_ACCESS = new Set([
+  "federated_public",
+  "federated_allowlist",
+  "peered_only",
+  "open_guests",
+]);
 const CARD_REQUIRED_ROOM_KEYS = [
   "channel_id",
   "name",
@@ -1924,7 +1929,7 @@ function validateCardListedRooms(rawRooms: unknown): void {
       !CARD_ALLOWED_FED_ACCESS.has(r.federation_access)
     ) {
       throw new CampfireCryptoError(
-        "listed_rooms.federation_access must be federated_public or federated_allowlist",
+        "listed_rooms.federation_access must be federated_public, federated_allowlist, peered_only, or open_guests",
       );
     }
     if (
@@ -2027,7 +2032,7 @@ export function verifyServerCardEnvelope(
     throw new CampfireCryptoError("api_base_url must not contain userinfo credentials");
   }
   const baseHost = cardNormalizeHost(parsedApi.hostname);
-  if (!baseHost || baseHost !== domain) {
+  if (!baseHost || (baseHost !== domain && !baseHost.endsWith(`.${domain}`))) {
     throw new CampfireCryptoError(
       `api_base_url host ${baseHost} does not match domain ${domain}`,
     );
@@ -3702,9 +3707,10 @@ function validateContactIntroToken(introToken: string): string {
  * Build canonical AES-256-GCM AAD for a wrapped Party Whisper key envelope.
  *
  * Format:
- * `campfire-party-whisper-v1|<party_id>|<party_epoch>|<sender_device_id>|<recipient_device_id>`
+ * `campfire-party-whisper-v1|<channel_id>|<party_id>|<party_epoch>|<sender_device_id>|<recipient_device_id>`
  */
 export function buildPartyWhisperAad(
+  channelId: string | Uint8Array,
   partyId: string | Uint8Array,
   partyEpoch: number,
   senderDeviceId: string | Uint8Array,
@@ -3713,12 +3719,13 @@ export function buildPartyWhisperAad(
   if (!Number.isInteger(partyEpoch) || partyEpoch < 1) {
     throw new RangeError(`partyEpoch must be an integer >= 1, got ${String(partyEpoch)}`);
   }
+  const cid = normTableField(channelId, "channelId", true);
   const pid = normTableField(partyId, "partyId", true);
   const senderDev = normTableField(senderDeviceId, "senderDeviceId", true);
   const recipDev = normTableField(recipientDeviceId, "recipientDeviceId", true);
   return Buffer.concat([
     PARTY_WHISPER_AAD_PREFIX,
-    Buffer.from(`${pid}|${partyEpoch}|${senderDev}|${recipDev}`, "utf8"),
+    Buffer.from(`${cid}|${pid}|${partyEpoch}|${senderDev}|${recipDev}`, "utf8"),
   ]);
 }
 
