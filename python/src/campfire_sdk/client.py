@@ -2164,16 +2164,50 @@ class CampfireClient:
         encrypted_messages = await asyncio.to_thread(
             lambda: [_encrypt_and_sign_item(it) for it in items]
         )
-        resp = await self._request(
-            "POST",
-            f"/api/v1/channels/{quote(channel_id, safe='')}/messages/import-batch",
-            json_body={
-                "sender_device_id": self.device_id,
-                "messages": encrypted_messages,
-            },
-            retry_on_429=True,
-        )
-        return dict(resp.json())
+        # Chunk serialized JSON payloads to <= 4 MiB so padded batches never trip Caddy's 10MB cap.
+        max_chunk_bytes = 4 * 1024 * 1024
+        chunks: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        current_bytes = 64
+        for msg in encrypted_messages:
+            msg_bytes = len(json.dumps(msg, separators=(",", ":"))) + 1
+            if current and current_bytes + msg_bytes > max_chunk_bytes:
+                chunks.append(current)
+                current = [msg]
+                current_bytes = 64 + msg_bytes
+            else:
+                current.append(msg)
+                current_bytes += msg_bytes
+        if current:
+            chunks.append(current)
+
+        total_imported = 0
+        total_skipped = 0
+        last_resp: dict[str, Any] = {}
+        for chunk in chunks:
+            resp = await self._request(
+                "POST",
+                f"/api/v1/channels/{quote(channel_id, safe='')}/messages/import-batch",
+                json_body={
+                    "sender_device_id": self.device_id,
+                    "messages": chunk,
+                },
+                retry_on_429=True,
+            )
+            data = dict(resp.json())
+            last_resp = data
+            total_imported += int(data.get("imported", data.get("imported_count", 0)) or 0)
+            total_skipped += int(data.get("skipped", data.get("skipped_count", 0)) or 0)
+        if len(chunks) > 1:
+            if "imported" in last_resp:
+                last_resp["imported"] = total_imported
+            if "imported_count" in last_resp:
+                last_resp["imported_count"] = total_imported
+            if "skipped" in last_resp:
+                last_resp["skipped"] = total_skipped
+            if "skipped_count" in last_resp:
+                last_resp["skipped_count"] = total_skipped
+        return last_resp
 
     async def send_toy_event(
         self,

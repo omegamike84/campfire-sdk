@@ -1506,16 +1506,51 @@ export class CampfirePortableClient {
       messages.push(wire);
     }
 
-    return this.requestJson<ImportBatchResponse>(
-      "POST",
-      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/import-batch`,
-      {
-        body: {
-          sender_device_id: this.deviceId,
-          messages,
+    const maxChunkBytes = 4 * 1024 * 1024;
+    const chunks: Record<string, unknown>[][] = [];
+    let current: Record<string, unknown>[] = [];
+    let currentBytes = 64;
+    for (const msg of messages) {
+      const msgBytes = JSON.stringify(msg).length + 1;
+      if (current.length > 0 && currentBytes + msgBytes > maxChunkBytes) {
+        chunks.push(current);
+        current = [msg];
+        currentBytes = 64 + msgBytes;
+      } else {
+        current.push(msg);
+        currentBytes += msgBytes;
+      }
+    }
+    if (current.length > 0) chunks.push(current);
+
+    let lastResp: ImportBatchResponse | undefined;
+    let totalImported = 0;
+    let totalSkipped = 0;
+    for (const chunk of chunks) {
+      const res = await this.requestJson<ImportBatchResponse>(
+        "POST",
+        `/api/v1/channels/${encodeURIComponent(channelId)}/messages/import-batch`,
+        {
+          body: {
+            sender_device_id: this.deviceId,
+            messages: chunk,
+          },
         },
-      },
-    );
+      );
+      lastResp = res;
+      const rec = res as Record<string, unknown>;
+      totalImported += Number(rec.imported ?? rec.imported_count ?? 0) || 0;
+      totalSkipped += Number(rec.skipped ?? rec.skipped_count ?? 0) || 0;
+    }
+    if (chunks.length > 1 && lastResp) {
+      const out = { ...(lastResp as Record<string, unknown>) };
+      if ("imported" in out) out.imported = totalImported;
+      if ("imported_count" in out) out.imported_count = totalImported;
+      if ("skipped" in out) out.skipped = totalSkipped;
+      if ("skipped_count" in out) out.skipped_count = totalSkipped;
+      return out as ImportBatchResponse;
+    }
+    return lastResp!;
   }
 
   async editMessage(
@@ -3031,6 +3066,23 @@ export class CampfirePortableClient {
       { body: { device_id: dev, message_ids: ids } },
     );
     return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  /** Zeroize private keys, cached CEKs, and session tokens in memory on lock/logout. */
+  zeroizeSecrets(): void {
+    if (this.sigKeypair?.privateKey) {
+      this.sigKeypair.privateKey.fill(0);
+    }
+    if (this.kemKeypair?.privateKey) {
+      this.kemKeypair.privateKey.fill(0);
+    }
+    for (const cek of this.cekMap.values()) {
+      if (cek instanceof Uint8Array) cek.fill(0);
+    }
+    this.cekMap.clear();
+    this.deviceKeyCache.clear();
+    this.accessToken = null;
+    this.refreshToken = null;
   }
 
   async listChannelTreekemCommits(

@@ -2876,17 +2876,53 @@ export class CampfireClient {
       messages.push(wire);
     }
 
-    return this.request<ImportBatchResponse>(
-      "POST",
-      `/api/v1/channels/${encodeURIComponent(channelId)}/messages/import-batch`,
-      {
-        body: {
-          sender_device_id: this.deviceId,
-          messages,
+    // Chunk serialized JSON payloads to <= 4 MiB so padded batches never trip Caddy's 10MB cap.
+    const maxChunkBytes = 4 * 1024 * 1024;
+    const chunks: Record<string, unknown>[][] = [];
+    let current: Record<string, unknown>[] = [];
+    let currentBytes = 64;
+    for (const msg of messages) {
+      const msgBytes = JSON.stringify(msg).length + 1;
+      if (current.length > 0 && currentBytes + msgBytes > maxChunkBytes) {
+        chunks.push(current);
+        current = [msg];
+        currentBytes = 64 + msgBytes;
+      } else {
+        current.push(msg);
+        currentBytes += msgBytes;
+      }
+    }
+    if (current.length > 0) chunks.push(current);
+
+    let lastResp: ImportBatchResponse | undefined;
+    let totalImported = 0;
+    let totalSkipped = 0;
+    for (const chunk of chunks) {
+      const res = await this.request<ImportBatchResponse>(
+        "POST",
+        `/api/v1/channels/${encodeURIComponent(channelId)}/messages/import-batch`,
+        {
+          body: {
+            sender_device_id: this.deviceId,
+            messages: chunk,
+          },
+          retryOn429: true,
         },
-        retryOn429: true,
-      },
-    );
+      );
+      lastResp = res;
+      const rec = res as Record<string, unknown>;
+      totalImported += Number(rec.imported ?? rec.imported_count ?? 0) || 0;
+      totalSkipped += Number(rec.skipped ?? rec.skipped_count ?? 0) || 0;
+    }
+    if (chunks.length > 1 && lastResp) {
+      const out = { ...(lastResp as Record<string, unknown>) };
+      if ("imported" in out) out.imported = totalImported;
+      if ("imported_count" in out) out.imported_count = totalImported;
+      if ("skipped" in out) out.skipped = totalSkipped;
+      if ("skipped_count" in out) out.skipped_count = totalSkipped;
+      return out as ImportBatchResponse;
+    }
+    return lastResp!;
   }
 
   async sendToyEvent(
