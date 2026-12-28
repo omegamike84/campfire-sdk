@@ -130,7 +130,10 @@ async def test_list_messages_page_fault_tolerant_pagination_and_tofu_hard_fail()
     state = {"env_calls": 0, "params": {}, "swapped": False}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == f"/api/v1/channels/{channel_id}/messages":
+        if (
+            request.method == "GET"
+            and request.url.path == f"/api/v1/channels/{channel_id}/messages"
+        ):
             state["params"] = dict(request.url.params)
             return httpx.Response(
                 200,
@@ -141,7 +144,10 @@ async def test_list_messages_page_fault_tolerant_pagination_and_tofu_hard_fail()
                     "next_before_created_at": msg_ep1b["created_at"],
                 },
             )
-        if request.method == "GET" and request.url.path == f"/api/v1/channels/{channel_id}/envelopes/me":
+        if (
+            request.method == "GET"
+            and request.url.path == f"/api/v1/channels/{channel_id}/envelopes/me"
+        ):
             state["env_calls"] += 1
             return httpx.Response(200, json=[])
         if request.method == "GET" and request.url.path == f"/api/v1/channels/{channel_id}/keys":

@@ -378,7 +378,11 @@ class BridgeRunner:
                     continue
                 try:
                     raw_pad_v = meta.get("pad_v", 0)
-                    if isinstance(raw_pad_v, bool) or not isinstance(raw_pad_v, int) or raw_pad_v not in (0, 1):
+                    if (
+                        isinstance(raw_pad_v, bool)
+                        or not isinstance(raw_pad_v, int)
+                        or raw_pad_v not in (0, 1)
+                    ):
                         logger.warning(
                             "Unsupported pad_v %r on attachment %s; skipping", raw_pad_v, att_id
                         )

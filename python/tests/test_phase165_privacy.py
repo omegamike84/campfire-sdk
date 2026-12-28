@@ -29,12 +29,12 @@ def test_pqc_privacy_v1_vectors_message_padding() -> None:
     vec = _load_vectors()
     c = vec["constants"]
     assert crypto.CF_PAD_MAGIC.hex() == c["cf_pad_magic_hex"]
-    assert crypto.CF_PAD_HEADER_LEN == c["cf_pad_header_len"]
-    assert crypto.CF_PAD_VERSION == c["cf_pad_version"]
+    assert c["cf_pad_header_len"] == crypto.CF_PAD_HEADER_LEN
+    assert c["cf_pad_version"] == crypto.CF_PAD_VERSION
     assert list(crypto.MESSAGE_PAD_BUCKETS) == c["message_pad_buckets"]
-    assert crypto.MAX_MESSAGE_PAD_PLAINTEXT == c["max_message_pad_plaintext"]
+    assert c["max_message_pad_plaintext"] == crypto.MAX_MESSAGE_PAD_PLAINTEXT
     assert list(crypto.ATTACHMENT_SMALL_BUCKETS) == c["attachment_small_buckets"]
-    assert crypto.ATTACHMENT_BLOCK_SIZE == c["attachment_block_size"]
+    assert c["attachment_block_size"] == crypto.ATTACHMENT_BLOCK_SIZE
 
     for case in vec["message_pad_cases"]:
         if "raw_hex" in case:
@@ -195,7 +195,9 @@ async def test_client_deniable_send_decrypt_retention_and_ack() -> None:
                         "ik_sig_pub": crypto.b64_encode(sig_kp.public_key),
                         "dk_kem_pub": crypto.b64_encode(kem_kp.public_key),
                         "device_self_sig": crypto.b64_encode(self_sig),
-                        "fingerprint_sha384": crypto.sig_fingerprint_sha384(sig_kp.public_key).hex(),
+                        "fingerprint_sha384": crypto.sig_fingerprint_sha384(
+                            sig_kp.public_key
+                        ).hex(),
                     }
                 ],
             )
