@@ -92,6 +92,10 @@ class ReplayOrExpiredKeyError(RatchetError):
     """Raised when attempting to decrypt with an already-consumed/ratcheted key."""
 
 
+class _SpqrAeadAuthError(RatchetError):
+    """Internal signal distinguishing AEAD failures for previous-PQ-key fallback."""
+
+
 # ---------------------------------------------------------------------------
 # Internal Helpers (Zeroization & Validation)
 # ---------------------------------------------------------------------------
@@ -236,7 +240,7 @@ def build_prekey_sig_payload(
 ) -> bytes:
     """Build the canonical payload signed under ``PREKEY_SIG_DOMAIN``."""
     dev = _norm_id(device_id, "device_id")
-    spk_id = _strict_int(signed_prekey_id, "signed_prekey_id", min_value=0)
+    spk_id = _strict_int(signed_prekey_id, "signed_prekey_id", min_value=1)
     x_pub = _require_len(spk_x25519_pub, X25519_PUB_LEN, "spk_x25519_pub")
     ml_pub = _require_len(spk_mlkem_pub, MLKEM768_PUB_LEN, "spk_mlkem_pub")
     return f"{dev}|{spk_id}|".encode() + x_pub + ml_pub
@@ -706,7 +710,7 @@ class PqxdhInitHeader:
             dm_id=_norm_id(str(data["dm_id"]), "dm_id"),
             init_device_id=_norm_id(str(data["init_device_id"]), "init_device_id"),
             resp_device_id=_norm_id(str(data["resp_device_id"]), "resp_device_id"),
-            signed_prekey_id=_strict_int(data["signed_prekey_id"], "signed_prekey_id"),
+            signed_prekey_id=_strict_int(data["signed_prekey_id"], "signed_prekey_id", min_value=1),
             one_time_prekey_id=opk_id,
             ek_x25519_pub=_b64d(str(data["ek_x25519_pub"]), X25519_PUB_LEN, "ek_x25519_pub"),
             kem_ct_spk=_b64d(str(data["kem_ct_spk"]), MLKEM768_CT_LEN, "kem_ct_spk"),
@@ -743,7 +747,7 @@ class PqxdhPrekeyManager:
     ) -> PqxdhBundle:
         """Generate a signed ``X25519 + ML-KEM-768`` prekey bundle with ``opk_count`` OPKs."""
         norm_dev = _norm_id(device_id, "device_id")
-        spk_id = _strict_int(signed_prekey_id, "signed_prekey_id", min_value=0)
+        spk_id = _strict_int(signed_prekey_id, "signed_prekey_id", min_value=1)
         count = _strict_int(opk_count, "opk_count", min_value=0)
         first_id = _strict_int(start_opk_id, "start_opk_id", min_value=0)
 
@@ -818,7 +822,7 @@ class PqxdhPrekeyManager:
         if len(resp_ik_sig_pub) != HYBRID_SIG_PUB_LEN:
             raise RatchetError(f"resp_ik_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes")
         resp_device_id = _norm_id(str(remote_bundle["device_id"]), "device_id")
-        spk_id = _strict_int(remote_bundle["signed_prekey_id"], "signed_prekey_id")
+        spk_id = _strict_int(remote_bundle["signed_prekey_id"], "signed_prekey_id", min_value=1)
         spk_x_pub = _b64d(
             str(remote_bundle["spk_x25519_pub_b64"]), X25519_PUB_LEN, "spk_x25519_pub_b64"
         )
@@ -1072,6 +1076,7 @@ class SpqrDoubleRatchet:
         local_dh_pub: bytes,
         local_pq_priv: bytes | bytearray,
         local_pq_pub: bytes,
+        prev_local_pq_priv: bytes | bytearray | None = None,
         remote_dh_pub: bytes | None = None,
         remote_pq_pub: bytes | None = None,
         send_chain_key: bytes | bytearray | None = None,
@@ -1096,6 +1101,13 @@ class SpqrDoubleRatchet:
             _require_len(local_pq_priv, MLKEM768_PRIV_LEN, "local_pq_priv")
         )
         self._local_pq_pub = _require_len(local_pq_pub, MLKEM768_PUB_LEN, "local_pq_pub")
+        self._prev_local_pq_priv: bytearray | None = (
+            None
+            if prev_local_pq_priv is None
+            else bytearray(
+                _require_len(prev_local_pq_priv, MLKEM768_PRIV_LEN, "prev_local_pq_priv")
+            )
+        )
         self._remote_dh_pub = (
             None
             if remote_dh_pub is None
@@ -1153,28 +1165,30 @@ class SpqrDoubleRatchet:
         backend = get_pqc_backend()
         dh_pub, dh_priv = _x25519_keygen()
         pq_pub, pq_priv_raw = backend.mlkem768_keygen()
-        dh_ss = _x25519_dh(dh_priv, remote_dh_pub)
+        dh_ss: bytearray | None = None
         try:
+            dh_ss = _x25519_dh(dh_priv, remote_dh_pub)
             rk, send_ck = step_spqr_dh_ratchet(shared_secret, dh_ss)
+            return cls(
+                dm_id=dm_id,
+                root_key=rk,
+                local_dh_priv=dh_priv,
+                local_dh_pub=dh_pub,
+                local_pq_priv=pq_priv_raw,
+                local_pq_pub=pq_pub,
+                remote_dh_pub=remote_dh_pub,
+                remote_pq_pub=remote_pq_pub,
+                send_chain_key=send_ck,
+                recv_chain_key=None,
+                dh_turn=0,
+                turns_since_pq=0,
+                pq_epoch=0,
+                remote_pq_epoch=0,
+                kem_interval=kem_interval,
+            )
         finally:
             _wipe(dh_ss)
-        return cls(
-            dm_id=dm_id,
-            root_key=rk,
-            local_dh_priv=dh_priv,
-            local_dh_pub=dh_pub,
-            local_pq_priv=pq_priv_raw,
-            local_pq_pub=pq_pub,
-            remote_dh_pub=remote_dh_pub,
-            remote_pq_pub=remote_pq_pub,
-            send_chain_key=send_ck,
-            recv_chain_key=None,
-            dh_turn=0,
-            turns_since_pq=0,
-            pq_epoch=0,
-            remote_pq_epoch=0,
-            kem_interval=kem_interval,
-        )
+            _wipe(dh_priv)
 
     @classmethod
     def init_bob(
@@ -1297,8 +1311,11 @@ class SpqrDoubleRatchet:
             self._send_chain_key[:] = next_send_ck
             self.send_n = new_send_n + 1
             if should_pq_ratchet and new_pq_priv is not None and new_pq_pub is not None:
-                _wipe(self._local_pq_priv)
-                self._local_pq_priv[:] = new_pq_priv
+                # Retain 1 previous local_pq_priv so in-flight pq_ct frames
+                # encapsulated to the old pq_pub do not fail closed prematurely.
+                _wipe(self._prev_local_pq_priv)
+                self._prev_local_pq_priv = self._local_pq_priv
+                self._local_pq_priv = bytearray(new_pq_priv)
                 self._local_pq_pub = new_pq_pub
                 self.pq_epoch = new_pq_epoch
                 self.turns_since_pq = 0
@@ -1351,6 +1368,31 @@ class SpqrDoubleRatchet:
             _wipe(self._skipped_keys.pop(cache_key))
             return plaintext
 
+        # Try current local_pq_priv first; if a peer's in-flight pq_ct was
+        # encapsulated to our immediately previous pq_pub, retry once with
+        # _prev_local_pq_priv without mutating live state on failure.
+        candidates: list[tuple[bytearray, bool]] = [(self._local_pq_priv, False)]
+        if header.pq_ct is not None and self._prev_local_pq_priv is not None:
+            candidates.append((self._prev_local_pq_priv, True))
+
+        last_aead_err: RatchetError | None = None
+        for pq_priv_candidate, used_prev in candidates:
+            try:
+                return self._decrypt_attempt(frame, msg_nonce, aad, pq_priv_candidate, used_prev)
+            except _SpqrAeadAuthError as exc:
+                last_aead_err = RatchetError(str(exc))
+        assert last_aead_err is not None
+        raise last_aead_err
+
+    def _decrypt_attempt(
+        self,
+        frame: SpqrCiphertext,
+        msg_nonce: bytes,
+        aad: bytes,
+        pq_priv: bytearray,
+        used_prev: bool,
+    ) -> bytes:
+        header = frame.header
         # Prepare transactional working copies so forged frames never corrupt live state.
         rk_tmp = bytearray(self._root_key)
         recv_ck_tmp: bytearray | None = (
@@ -1412,7 +1454,7 @@ class SpqrDoubleRatchet:
                     )
                 backend = get_pqc_backend()
                 kem_ss_buf = bytearray(
-                    backend.mlkem768_decapsulate(bytes(self._local_pq_priv), header.pq_ct)
+                    backend.mlkem768_decapsulate(bytes(pq_priv), header.pq_ct)
                 )
                 next_rk_pq, next_recv_ck_pq = step_spqr_pq_ratchet(rk_tmp, kem_ss_buf)
                 _wipe(rk_tmp)
@@ -1466,7 +1508,7 @@ class SpqrDoubleRatchet:
             try:
                 plaintext = aead_decrypt(bytes(mk_buf), msg_nonce, frame.ciphertext, aad)
             except (InvalidTag, DecryptionError) as exc:
-                raise RatchetError("AEAD authentication failed for SPQR message") from exc
+                raise _SpqrAeadAuthError("AEAD authentication failed for SPQR message") from exc
 
             # Commit all state transitions strictly AFTER AEAD succeeds.
             _wipe(self._root_key)
@@ -1489,6 +1531,16 @@ class SpqrDoubleRatchet:
             self.remote_pq_epoch = remote_pq_epoch_tmp
             if did_pq_recv:
                 self._pending_pq_rekey = False
+            # Wipe the retained previous PQ private key once the peer confirms
+            # our current pq_pub (either by encapsulating to it or by completing
+            # a DH turn authenticated under our post-rekey root_key).
+            if (
+                not used_prev
+                and self._prev_local_pq_priv is not None
+                and (did_pq_recv or rotated_dh)
+            ):
+                _wipe(self._prev_local_pq_priv)
+                self._prev_local_pq_priv = None
 
             for k, v in temp_skipped.items():
                 self._skipped_keys[k] = v
@@ -1519,6 +1571,11 @@ class SpqrDoubleRatchet:
             "local_dh_pub": _b64e(self._local_dh_pub),
             "local_pq_priv": _b64e(self._local_pq_priv),
             "local_pq_pub": _b64e(self._local_pq_pub),
+            "prev_local_pq_priv": (
+                None
+                if self._prev_local_pq_priv is None
+                else _b64e(self._prev_local_pq_priv)
+            ),
             "remote_dh_pub": None if self._remote_dh_pub is None else _b64e(self._remote_dh_pub),
             "remote_pq_pub": None if self._remote_pq_pub is None else _b64e(self._remote_pq_pub),
             "send_chain_key": None if self._send_chain_key is None else _b64e(self._send_chain_key),
@@ -1560,6 +1617,15 @@ class SpqrDoubleRatchet:
             local_dh_pub=_b64d(str(state["local_dh_pub"]), X25519_PUB_LEN, "local_dh_pub"),
             local_pq_priv=_b64d(str(state["local_pq_priv"]), MLKEM768_PRIV_LEN, "local_pq_priv"),
             local_pq_pub=_b64d(str(state["local_pq_pub"]), MLKEM768_PUB_LEN, "local_pq_pub"),
+            prev_local_pq_priv=(
+                None
+                if state.get("prev_local_pq_priv") is None
+                else _b64d(
+                    str(state["prev_local_pq_priv"]),
+                    MLKEM768_PRIV_LEN,
+                    "prev_local_pq_priv",
+                )
+            ),
             remote_dh_pub=(
                 None
                 if state.get("remote_dh_pub") is None
@@ -1596,6 +1662,8 @@ class SpqrDoubleRatchet:
         _wipe(self._root_key)
         _wipe(self._local_dh_priv)
         _wipe(self._local_pq_priv)
+        _wipe(self._prev_local_pq_priv)
+        self._prev_local_pq_priv = None
         _wipe(self._send_chain_key)
         _wipe(self._recv_chain_key)
         _wipe_mapping(self._skipped_keys)

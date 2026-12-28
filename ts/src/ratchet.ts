@@ -124,6 +124,13 @@ export class ReplayOrExpiredKeyError extends RatchetError {
   }
 }
 
+class SpqrAeadAuthError extends RatchetError {
+  constructor(message: string) {
+    super(message);
+    this.name = "SpqrAeadAuthError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Internal Validation & WebCrypto Helpers
 // ---------------------------------------------------------------------------
@@ -380,7 +387,7 @@ export function buildPrekeySigPayload(
   spkMlkemPub: Uint8Array,
 ): Uint8Array {
   const dev = normId(deviceId, "device_id");
-  const spkId = strictInt(signedPrekeyId, "signed_prekey_id", 0);
+  const spkId = strictInt(signedPrekeyId, "signed_prekey_id", 1);
   requireLen(spkX25519Pub, X25519_PUB_LEN, "spk_x25519_pub");
   requireLen(spkMlkemPub, MLKEM768_PUB_LEN, "spk_mlkem_pub");
   return concatBytes(utf8Encode(`${dev}|${spkId}|`), spkX25519Pub, spkMlkemPub);
@@ -811,7 +818,7 @@ export class PqxdhPrekeyManager {
   ): Promise<PqxdhBundle> {
     const pq = options?.pqProvider ?? defaultPqRatchetProvider;
     const normDev = normId(deviceId, "device_id");
-    const spkId = strictInt(options?.signedPrekeyId ?? 1, "signed_prekey_id", 0);
+    const spkId = strictInt(options?.signedPrekeyId ?? 1, "signed_prekey_id", 1);
     const count = strictInt(options?.opkCount ?? 10, "opk_count", 0);
     const startId = strictInt(options?.startOpkId ?? 1, "start_opk_id", 0);
 
@@ -897,7 +904,7 @@ export class PqxdhPrekeyManager {
       throw new RatchetError(`respIkSigPub must be ${HYBRID_SIG_PUB_LEN} bytes`);
     }
     const respDeviceId = normId(String(remoteBundle.device_id), "device_id");
-    const spkId = strictInt(remoteBundle.signed_prekey_id, "signed_prekey_id", 0);
+    const spkId = strictInt(remoteBundle.signed_prekey_id, "signed_prekey_id", 1);
     const spkX25519Pub = decodeExactB64(
       remoteBundle.spk_x25519_pub_b64,
       X25519_PUB_LEN,
@@ -1146,6 +1153,7 @@ export class SpqrDoubleRatchet {
   private _localDhPub: Uint8Array;
   private localPqPriv: Uint8Array;
   private _localPqPub: Uint8Array;
+  private prevLocalPqPriv: Uint8Array | null;
   private remoteDhPub: Uint8Array | null;
   private remotePqPub: Uint8Array | null;
   private sendChainKey: Uint8Array | null;
@@ -1170,6 +1178,7 @@ export class SpqrDoubleRatchet {
     localDhPub: Uint8Array;
     localPqPriv: Uint8Array;
     localPqPub: Uint8Array;
+    prevLocalPqPriv?: Uint8Array | null;
     remoteDhPub?: Uint8Array | null;
     remotePqPub?: Uint8Array | null;
     sendChainKey?: Uint8Array | null;
@@ -1191,6 +1200,9 @@ export class SpqrDoubleRatchet {
     this._localDhPub = cloneBytes(requireLen(params.localDhPub, X25519_PUB_LEN, "local_dh_pub"));
     this.localPqPriv = cloneBytes(requireMlkemPriv(params.localPqPriv, "local_pq_priv"));
     this._localPqPub = cloneBytes(requireLen(params.localPqPub, MLKEM768_PUB_LEN, "local_pq_pub"));
+    this.prevLocalPqPriv = params.prevLocalPqPriv
+      ? cloneBytes(requireMlkemPriv(params.prevLocalPqPriv, "prev_local_pq_priv"))
+      : null;
     this.remoteDhPub = params.remoteDhPub
       ? cloneBytes(requireLen(params.remoteDhPub, X25519_PUB_LEN, "remote_dh_pub"))
       : null;
@@ -1236,8 +1248,9 @@ export class SpqrDoubleRatchet {
     const pq = params.pqProvider ?? defaultPqRatchetProvider;
     const dh = await x25519KeygenWebCrypto();
     const pqKp = await pq.mlkemKeygen();
-    const dhSs = await x25519DhWebCrypto(dh.privateKey, params.remoteDhPub);
+    let dhSs: Uint8Array | null = null;
     try {
+      dhSs = await x25519DhWebCrypto(dh.privateKey, params.remoteDhPub);
       const { nextRootKey, newChainKey } = await stepSpqrDhRatchet(params.sharedSecret, dhSs);
       return new SpqrDoubleRatchet({
         dmId: params.dmId,
@@ -1255,6 +1268,8 @@ export class SpqrDoubleRatchet {
       });
     } finally {
       zeroBytes(dhSs);
+      zeroBytes(dh.privateKey);
+      zeroBytes(pqKp.privateKey);
     }
   }
 
@@ -1363,7 +1378,10 @@ export class SpqrDoubleRatchet {
       this.sendChainKey = cloneBytes(nextSendCk);
       this.sendN = newSendN + 1;
       if (shouldPqRatchet && newPqPriv) {
-        zeroBytes(this.localPqPriv);
+        // Retain 1 previous localPqPriv so in-flight pqCt frames encapsulated
+        // to the old pqPub do not fail closed prematurely.
+        zeroBytes(this.prevLocalPqPriv);
+        this.prevLocalPqPriv = this.localPqPriv;
         this.localPqPriv = cloneBytes(newPqPriv);
         this._localPqPub = newPqPub;
         this.pqEpoch = newPqEpoch;
@@ -1421,6 +1439,37 @@ export class SpqrDoubleRatchet {
       return plaintext;
     }
 
+    // Try current localPqPriv first; if a peer's in-flight pqCt was
+    // encapsulated to our immediately previous pqPub, retry once with
+    // prevLocalPqPriv without mutating live state on failure.
+    const candidates: Array<{ pqPriv: Uint8Array; usedPrev: boolean }> = [
+      { pqPriv: this.localPqPriv, usedPrev: false },
+    ];
+    if (header.pqCt && this.prevLocalPqPriv) {
+      candidates.push({ pqPriv: this.prevLocalPqPriv, usedPrev: true });
+    }
+    let lastAeadErr: RatchetError | null = null;
+    for (const candidate of candidates) {
+      try {
+        return await this.decryptAttempt(frame, aad, candidate.pqPriv, candidate.usedPrev);
+      } catch (err) {
+        if (err instanceof SpqrAeadAuthError) {
+          lastAeadErr = new RatchetError(err.message);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastAeadErr!;
+  }
+
+  private async decryptAttempt(
+    frame: SpqrCiphertext,
+    aad: Uint8Array,
+    pqPriv: Uint8Array,
+    usedPrev: boolean,
+  ): Promise<Uint8Array> {
+    const { header } = frame;
     let rkTmp = cloneBytes(this.rootKey);
     let recvCkTmp: Uint8Array | null = this.recvChainKey ? cloneBytes(this.recvChainKey) : null;
     let sendCkTmp: Uint8Array | null = this.sendChainKey ? cloneBytes(this.sendChainKey) : null;
@@ -1473,7 +1522,7 @@ export class SpqrDoubleRatchet {
             `Replayed or stale PQ epoch ${header.pqEpoch} (current ${remotePqEpochTmp})`,
           );
         }
-        kemSs = await this.pq.mlkemDecapsulate(this.localPqPriv, header.pqCt);
+        kemSs = await this.pq.mlkemDecapsulate(pqPriv, header.pqCt);
         const pqStep = await stepSpqrPqRatchet(rkTmp, kemSs);
         zeroBytes(rkTmp);
         rkTmp = pqStep.nextRootKey;
@@ -1524,7 +1573,14 @@ export class SpqrDoubleRatchet {
       zeroBytes(recvCkTmp);
       recvCkTmp = finalStep.nextChainKey;
       mk = finalStep.messageKey;
-      const plaintext = await aeadDecryptWebCrypto(mk, frame.nonce, frame.ciphertext, aad);
+      let plaintext: Uint8Array;
+      try {
+        plaintext = await aeadDecryptWebCrypto(mk, frame.nonce, frame.ciphertext, aad);
+      } catch (err) {
+        throw new SpqrAeadAuthError(
+          err instanceof Error ? err.message : "AEAD authentication failed",
+        );
+      }
 
       zeroBytes(this.rootKey);
       this.rootKey = cloneBytes(rkTmp);
@@ -1547,6 +1603,13 @@ export class SpqrDoubleRatchet {
       this.remotePqEpoch = remotePqEpochTmp;
       if (didPqRecv) {
         this.pendingPqRekey = false;
+      }
+      // Wipe the retained previous PQ private key once the peer confirms
+      // our current pqPub (either by encapsulating to it or by completing
+      // a DH turn authenticated under our post-rekey rootKey).
+      if (!usedPrev && this.prevLocalPqPriv && (didPqRecv || dhChanged)) {
+        zeroBytes(this.prevLocalPqPriv);
+        this.prevLocalPqPriv = null;
       }
       for (const [k, v] of tempSkipped.entries()) {
         this.skippedKeys.set(k, v);
@@ -1587,6 +1650,7 @@ export class SpqrDoubleRatchet {
       local_dh_pub: b64Encode(this._localDhPub),
       local_pq_priv: b64Encode(this.localPqPriv),
       local_pq_pub: b64Encode(this._localPqPub),
+      prev_local_pq_priv: this.prevLocalPqPriv ? b64Encode(this.prevLocalPqPriv) : null,
       remote_dh_pub: this.remoteDhPub ? b64Encode(this.remoteDhPub) : null,
       remote_pq_pub: this.remotePqPub ? b64Encode(this.remotePqPub) : null,
       send_chain_key: this.sendChainKey ? b64Encode(this.sendChainKey) : null,
@@ -1610,6 +1674,11 @@ export class SpqrDoubleRatchet {
     }
     const localPqPrivRaw = b64Decode(String(state.local_pq_priv));
     requireMlkemPriv(localPqPrivRaw, "local_pq_priv");
+    let prevLocalPqPriv: Uint8Array | null = null;
+    if (state.prev_local_pq_priv) {
+      prevLocalPqPriv = b64Decode(String(state.prev_local_pq_priv));
+      requireMlkemPriv(prevLocalPqPriv, "prev_local_pq_priv");
+    }
     return new SpqrDoubleRatchet({
       dmId: String(state.dm_id),
       rootKey: decodeExactB64(state.root_key, KEY_LEN, "root_key"),
@@ -1617,6 +1686,7 @@ export class SpqrDoubleRatchet {
       localDhPub: decodeExactB64(state.local_dh_pub, X25519_PUB_LEN, "local_dh_pub"),
       localPqPriv: localPqPrivRaw,
       localPqPub: decodeExactB64(state.local_pq_pub, MLKEM768_PUB_LEN, "local_pq_pub"),
+      prevLocalPqPriv,
       remoteDhPub: state.remote_dh_pub
         ? decodeExactB64(state.remote_dh_pub, X25519_PUB_LEN, "remote_dh_pub")
         : null,
@@ -1646,6 +1716,8 @@ export class SpqrDoubleRatchet {
     zeroBytes(this.rootKey);
     zeroBytes(this.localDhPriv);
     zeroBytes(this.localPqPriv);
+    zeroBytes(this.prevLocalPqPriv);
+    this.prevLocalPqPriv = null;
     zeroBytes(this.sendChainKey);
     zeroBytes(this.recvChainKey);
     for (const v of this.skippedKeys.values()) zeroBytes(v);

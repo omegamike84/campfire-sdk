@@ -317,6 +317,26 @@ test("PqxdhPrekeyManager offline handshake with and without OPK", async () => {
     RatchetError,
   );
 
+  // signed_prekey_id == 0 must be rejected (matches server Field(ge=1)).
+  await assert.rejects(
+    PqxdhPrekeyManager.generateBundle("bob-dev", bobSig.privateKey, { signedPrekeyId: 0 }),
+    RatchetError,
+  );
+  assert.throws(
+    () =>
+      buildPrekeySigPayload(
+        "bob-dev",
+        0,
+        bobMgr.currentBundle!.spkX25519Pub,
+        bobMgr.currentBundle!.spkMlkemPub,
+      ),
+    RatchetError,
+  );
+  await assert.rejects(
+    PqxdhPrekeyManager.verifyRemoteBundle({ ...upload, signed_prekey_id: 0 }, bobSig.publicKey),
+    RatchetError,
+  );
+
   bobMgr.wipe();
 });
 
@@ -404,6 +424,96 @@ test("SpqrDoubleRatchet PCS self-healing and automatic sparse PQ ratchet", async
   bobMgr.wipe();
 });
 
+test("SpqrDoubleRatchet retains prevLocalPqPriv for in-flight pqCt", async () => {
+  const bobSig = crypto.sigKeygen();
+  const aliceIk = await x25519KeygenWebCrypto();
+  const bobMgr = new PqxdhPrekeyManager();
+  const bobBundle = await bobMgr.createAndStoreBundle("bob-dev", bobSig.privateKey, {
+    signedPrekeyId: 1,
+    opkCount: 0,
+  });
+  const upload = bobMgr.buildUploadPayload();
+  const initRes = await PqxdhPrekeyManager.initiate({
+    dmId: "dm-inflight",
+    initDeviceId: "alice-dev",
+    initIkX25519Priv: aliceIk.privateKey,
+    remoteBundle: upload,
+    respIkSigPub: bobSig.publicKey,
+    useOpk: false,
+  });
+  const bobSk = await bobMgr.respond({
+    header: initRes.header,
+    initIkX25519Pub: aliceIk.publicKey,
+  });
+
+  const alice = await SpqrDoubleRatchet.initAlice({
+    dmId: "dm-inflight",
+    sharedSecret: initRes.sharedSecret,
+    remoteDhPub: bobBundle.spkX25519Pub,
+    remotePqPub: bobBundle.spkMlkemPub,
+  });
+  const bob = SpqrDoubleRatchet.initBob({
+    dmId: "dm-inflight",
+    sharedSecret: bobSk,
+    localDhPriv: bobBundle.spkX25519Priv,
+    localDhPub: bobBundle.spkX25519Pub,
+    localPqPriv: bobBundle.spkMlkemPriv,
+    localPqPub: bobBundle.spkMlkemPub,
+  });
+
+  assert.equal(utf8Decode(await bob.decrypt(await alice.encrypt(utf8Encode("a0")))), "a0");
+  assert.equal(utf8Decode(await alice.decrypt(await bob.encrypt(utf8Encode("b0")))), "b0");
+
+  // Snapshot Alice's state right after b0 (matches Bob's pre-rekey root_key).
+  const oldBobPqPub = bob.localPqPub;
+  const oldBobState = bob.exportState();
+  const aliceStateAfterB0 = alice.exportState();
+
+  // Complete one more Alice -> Bob turn so Bob has a fresh DH key for bRekey.
+  assert.equal(utf8Decode(await bob.decrypt(await alice.encrypt(utf8Encode("a1")))), "a1");
+
+  bob.rekeyPq();
+  const bRekey = await bob.encrypt(utf8Encode("bob rekey"));
+  const bobExported = bob.exportState();
+  assert.equal(bobExported.prev_local_pq_priv, oldBobState.local_pq_priv);
+  assert.notEqual(hexEncode(bob.localPqPub), hexEncode(oldBobPqPub));
+
+  const bobRestored = SpqrDoubleRatchet.importState(bobExported);
+  assert.equal(bobRestored.exportState().prev_local_pq_priv, oldBobState.local_pq_priv);
+
+  // Simulate an in-flight pqCt from Alice encapsulated to oldBobPqPub arriving
+  // after Bob rotated localPqPriv (with pre-rekey DH/root state).
+  const aliceInflight = SpqrDoubleRatchet.importState(aliceStateAfterB0);
+  aliceInflight.rekeyPq();
+  const aInflight = await aliceInflight.encrypt(utf8Encode("inflight-to-old-pq-pub"));
+  assert.ok(aInflight.header.pqCt !== null && aInflight.header.pqCt !== undefined);
+
+  const bobRotatedState = bobRestored.exportState();
+  const bobCopyState = {
+    ...oldBobState,
+    local_pq_priv: bobRotatedState.local_pq_priv,
+    local_pq_pub: bobRotatedState.local_pq_pub,
+    prev_local_pq_priv: bobRotatedState.prev_local_pq_priv,
+  };
+  const bobCopy = SpqrDoubleRatchet.importState(bobCopyState);
+  assert.equal(utf8Decode(await bobCopy.decrypt(aInflight)), "inflight-to-old-pq-pub");
+  // Retained until peer confirms new pqPub.
+  assert.ok(bobCopy.exportState().prev_local_pq_priv !== null);
+
+  // Normal confirmation: Alice receives bRekey and replies with a fresh DH turn.
+  assert.equal(utf8Decode(await alice.decrypt(bRekey)), "bob rekey");
+  const aConfirm = await alice.encrypt(utf8Encode("confirmed new pqPub"));
+  assert.equal(utf8Decode(await bobRestored.decrypt(aConfirm)), "confirmed new pqPub");
+  assert.equal(bobRestored.exportState().prev_local_pq_priv, null);
+
+  alice.wipe();
+  aliceInflight.wipe();
+  bob.wipe();
+  bobRestored.wipe();
+  bobCopy.wipe();
+  bobMgr.wipe();
+});
+
 test("100-message burst benchmark (TS WebCrypto)", async () => {
   const cek = Uint8Array.from({ length: 32 }, (_, i) => i);
   const ratchet = await SenderChainRatchet.fromCek(cek, "bench-chan", 1, "bench-dev");
@@ -441,6 +551,38 @@ test("PHASE145_WS_EVENTS and REST contract tests", async () => {
     channel_id: "ch-1",
     retention_mode: "disappearing",
     ttl_seconds: 300,
+  });
+
+  const evServerOn = parsePhase145WsEvent({
+    type: "retention_updated",
+    payload: {
+      channel_id: "CH-SRV",
+      disappearing_ttl_seconds: 3600,
+      actor_user_id: "USER-ADMIN-1",
+    },
+  });
+  assert.deepEqual(evServerOn, {
+    type: "retention_updated",
+    channel_id: "ch-srv",
+    retention_mode: "disappearing",
+    ttl_seconds: 3600,
+    actor_user_id: "user-admin-1",
+  });
+
+  const evServerOff = parsePhase145WsEvent({
+    type: "retention_updated",
+    payload: {
+      channel_id: "CH-SRV",
+      disappearing_ttl_seconds: null,
+      actor_user_id: "USER-ADMIN-1",
+    },
+  });
+  assert.deepEqual(evServerOff, {
+    type: "retention_updated",
+    channel_id: "ch-srv",
+    retention_mode: "persistent",
+    ttl_seconds: null,
+    actor_user_id: "user-admin-1",
   });
 
   const ev2 = parsePhase145WsEvent({

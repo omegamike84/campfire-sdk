@@ -3006,6 +3006,7 @@ export type ParsedPhase145WsEvent =
       ttl_seconds: number | null;
       channel_id?: string;
       dm_id?: string;
+      actor_user_id?: string;
     }
   | {
       type: "messages_expired";
@@ -3031,16 +3032,26 @@ export function parsePhase145WsEvent(
       ? (frame.payload as Record<string, any>)
       : frame;
   if (eventType === "retention_updated") {
-    const rawTtl = payload.ttl_seconds;
+    const rawTtl =
+      "disappearing_ttl_seconds" in payload && payload.disappearing_ttl_seconds !== undefined
+        ? payload.disappearing_ttl_seconds
+        : payload.ttl_seconds;
     const ttlSeconds =
       rawTtl === undefined || rawTtl === null
         ? null
         : typeof rawTtl === "number"
           ? rawTtl
           : Number.parseInt(String(rawTtl), 10);
+    const rawMode = payload.retention_mode;
+    const retentionMode =
+      rawMode !== undefined && rawMode !== null && String(rawMode).trim() !== ""
+        ? String(rawMode)
+        : ttlSeconds !== null
+          ? "disappearing"
+          : "persistent";
     const out: Extract<ParsedPhase145WsEvent, { type: "retention_updated" }> = {
       type: "retention_updated",
-      retention_mode: String(payload.retention_mode ?? "persistent"),
+      retention_mode: retentionMode,
       ttl_seconds: ttlSeconds,
     };
     if (payload.channel_id !== undefined && payload.channel_id !== null) {
@@ -3048,6 +3059,9 @@ export function parsePhase145WsEvent(
     }
     if (payload.dm_id !== undefined && payload.dm_id !== null) {
       out.dm_id = String(payload.dm_id).trim().toLowerCase();
+    }
+    if (payload.actor_user_id !== undefined && payload.actor_user_id !== null) {
+      out.actor_user_id = String(payload.actor_user_id).trim().toLowerCase();
     }
     return out;
   }

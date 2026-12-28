@@ -371,6 +371,22 @@ def test_pqxdh_handshake_with_and_without_opk() -> None:
             resp_ik_sig_pub=bob_sig.public_key,
         )
 
+    # signed_prekey_id == 0 must be rejected (matches server Field(ge=1)).
+    with pytest.raises(RatchetError):
+        PqxdhPrekeyManager.generate_bundle("bob-dev-1", bob_sig.private_key, signed_prekey_id=0)
+    assert bob_mgr.bundle is not None
+    with pytest.raises(RatchetError):
+        build_prekey_sig_payload(
+            "bob-dev-1", 0, bob_mgr.bundle.spk_x25519_pub, bob_mgr.bundle.spk_mlkem_pub
+        )
+    zero_upload = dict(upload, signed_prekey_id=0)
+    with pytest.raises(RatchetError):
+        PqxdhPrekeyManager.verify_remote_bundle(zero_upload, bob_sig.public_key)
+    zero_header_dict = init_res.header.to_dict()
+    zero_header_dict["signed_prekey_id"] = 0
+    with pytest.raises(RatchetError):
+        PqxdhInitHeader.from_dict(zero_header_dict)
+
     bob_mgr.wipe()
 
 
@@ -476,6 +492,93 @@ def test_spqr_pcs_self_healing_and_auto_kem_interval() -> None:
     bob_mgr.wipe()
 
 
+def test_spqr_retains_prev_local_pq_priv_for_inflight_pq_ct() -> None:
+    bob_sig = crypto.sig_keygen()
+    alice_ik_pub, alice_ik_priv = _x25519_keygen()
+    bob_mgr = PqxdhPrekeyManager()
+    bob_bundle = bob_mgr.create_and_store_bundle(
+        "bob-dev", bob_sig.private_key, signed_prekey_id=1, opk_count=0
+    )
+    upload = bob_mgr.build_upload_payload()
+    init_res = PqxdhPrekeyManager.initiate(
+        dm_id="dm-inflight",
+        init_device_id="alice-dev",
+        init_ik_x25519_priv=alice_ik_priv,
+        remote_bundle=upload,
+        resp_ik_sig_pub=bob_sig.public_key,
+        use_opk=False,
+    )
+    bob_sk = bob_mgr.respond(header=init_res.header, init_ik_x25519_pub=alice_ik_pub)
+
+    alice = SpqrDoubleRatchet.init_alice(
+        dm_id="dm-inflight",
+        shared_secret=init_res.shared_secret,
+        remote_dh_pub=bob_bundle.spk_x25519_pub,
+        remote_pq_pub=bob_bundle.spk_mlkem_pub,
+    )
+    bob = SpqrDoubleRatchet.init_bob(
+        dm_id="dm-inflight",
+        shared_secret=bob_sk,
+        local_dh_priv=bob_bundle.spk_x25519_priv,
+        local_dh_pub=bob_bundle.spk_x25519_pub,
+        local_pq_priv=bob_bundle.spk_mlkem_priv,
+        local_pq_pub=bob_bundle.spk_mlkem_pub,
+    )
+
+    assert bob.decrypt(alice.encrypt(b"a0")) == b"a0"
+    assert alice.decrypt(bob.encrypt(b"b0")) == b"b0"
+
+    # Snapshot Alice & Bob state right after b0 (matching DH/root key before rekey).
+    old_bob_pq_pub = bob.local_pq_pub
+    alice_state_after_b0 = alice.export_state()
+    bob_state_after_b0 = bob.export_state()
+
+    # Complete one more Alice -> Bob turn so Bob has a fresh DH key for b_rekey.
+    assert bob.decrypt(alice.encrypt(b"a1")) == b"a1"
+    old_bob_pq_priv = bytes(bob._local_pq_priv)
+
+    bob.rekey_pq()
+    b_rekey = bob.encrypt(b"bob rekey")
+    # Bob retains exactly 1 previous local_pq_priv across rotation.
+    assert bob._prev_local_pq_priv == bytearray(old_bob_pq_priv)
+    assert bob.local_pq_pub != old_bob_pq_pub
+
+    # State export/import preserves prev_local_pq_priv.
+    bob_restored = SpqrDoubleRatchet.import_state(bob.export_state())
+    assert bob_restored._prev_local_pq_priv == bytearray(old_bob_pq_priv)
+
+    # Simulate an in-flight pq_ct from Alice encapsulated to old_bob_pq_pub
+    # arriving after Bob rotated local_pq_priv (with pre-rekey DH/root state).
+    alice_inflight = SpqrDoubleRatchet.import_state(alice_state_after_b0)
+    alice_inflight.rekey_pq()
+    a_inflight = alice_inflight.encrypt(b"inflight-to-old-pq-pub")
+    assert a_inflight.header.pq_ct is not None
+
+    bob_copy_state = dict(bob_state_after_b0)
+    bob_rotated_state = bob_restored.export_state()
+    bob_copy_state["local_pq_priv"] = bob_rotated_state["local_pq_priv"]
+    bob_copy_state["local_pq_pub"] = bob_rotated_state["local_pq_pub"]
+    bob_copy_state["prev_local_pq_priv"] = bob_rotated_state["prev_local_pq_priv"]
+    bob_copy = SpqrDoubleRatchet.import_state(bob_copy_state)
+    assert bob_copy.decrypt(a_inflight) == b"inflight-to-old-pq-pub"
+    # Not wiped yet because peer used old pq_pub.
+    assert bob_copy._prev_local_pq_priv is not None
+
+    # Normal confirmation: Alice receives b_rekey and replies with a fresh DH turn.
+    assert alice.decrypt(b_rekey) == b"bob rekey"
+    a_confirm = alice.encrypt(b"confirmed new pq_pub")
+    assert bob_restored.decrypt(a_confirm) == b"confirmed new pq_pub"
+    # Peer confirmed new pq_pub -> retained previous private key is wiped.
+    assert bob_restored._prev_local_pq_priv is None
+
+    alice.wipe()
+    alice_inflight.wipe()
+    bob.wipe()
+    bob_restored.wipe()
+    bob_copy.wipe()
+    bob_mgr.wipe()
+
+
 # ---------------------------------------------------------------------------
 # 5. 100-Message Burst Benchmark
 # ---------------------------------------------------------------------------
@@ -525,6 +628,42 @@ def test_phase145_ws_events() -> None:
         "channel_id": "ch-1",
         "retention_mode": "disappearing",
         "ttl_seconds": 300,
+    }
+
+    ev_server_on = parse_phase145_ws_event(
+        {
+            "type": "retention_updated",
+            "payload": {
+                "channel_id": "CH-SRV",
+                "disappearing_ttl_seconds": 3600,
+                "actor_user_id": "USER-ADMIN-1",
+            },
+        }
+    )
+    assert ev_server_on == {
+        "type": "retention_updated",
+        "channel_id": "ch-srv",
+        "retention_mode": "disappearing",
+        "ttl_seconds": 3600,
+        "actor_user_id": "user-admin-1",
+    }
+
+    ev_server_off = parse_phase145_ws_event(
+        {
+            "type": "retention_updated",
+            "payload": {
+                "channel_id": "CH-SRV",
+                "disappearing_ttl_seconds": None,
+                "actor_user_id": "USER-ADMIN-1",
+            },
+        }
+    )
+    assert ev_server_off == {
+        "type": "retention_updated",
+        "channel_id": "ch-srv",
+        "retention_mode": "persistent",
+        "ttl_seconds": None,
+        "actor_user_id": "user-admin-1",
     }
 
     ev2 = parse_phase145_ws_event(

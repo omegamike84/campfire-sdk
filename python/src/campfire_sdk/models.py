@@ -3401,19 +3401,29 @@ def parse_phase145_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
     raw_payload = frame.get("payload")
     payload = raw_payload if isinstance(raw_payload, Mapping) else frame
     if event_type == "retention_updated":
-        raw_ttl = payload.get("ttl_seconds")
+        if "disappearing_ttl_seconds" in payload:
+            raw_ttl = payload.get("disappearing_ttl_seconds")
+        else:
+            raw_ttl = payload.get("ttl_seconds")
         ttl_seconds: int | None = None
         if raw_ttl is not None:
             ttl_seconds = raw_ttl if _is_strict_int(raw_ttl) else int(str(raw_ttl))
+        raw_mode = payload.get("retention_mode")
+        if raw_mode is not None and str(raw_mode).strip():
+            retention_mode = str(raw_mode)
+        else:
+            retention_mode = "disappearing" if ttl_seconds is not None else "persistent"
         out: dict[str, Any] = {
             "type": "retention_updated",
-            "retention_mode": str(payload.get("retention_mode") or "persistent"),
+            "retention_mode": retention_mode,
             "ttl_seconds": ttl_seconds,
         }
         if payload.get("channel_id") is not None:
             out["channel_id"] = str(payload["channel_id"]).strip().lower()
         if payload.get("dm_id") is not None:
             out["dm_id"] = str(payload["dm_id"]).strip().lower()
+        if payload.get("actor_user_id") is not None:
+            out["actor_user_id"] = str(payload["actor_user_id"]).strip().lower()
         return out
     raw_ids = payload.get("message_ids")
     message_ids = [str(m).strip().lower() for m in raw_ids] if isinstance(raw_ids, list) else []
