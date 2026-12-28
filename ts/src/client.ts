@@ -5113,4 +5113,96 @@ export class CampfireClient {
       .filter((r): r is Record<string, any> => Boolean(r && typeof r === "object"))
       .map((r) => parseVisitKeyEnvelope(r, normCid));
   }
+
+  // ------------------------------------------------------------------
+  // Phase 14.5 — PQXDH Prekeys & Disappearing Retention Policies
+  // ------------------------------------------------------------------
+
+  async uploadPrekeys(payload: Record<string, any>): Promise<Record<string, any>> {
+    if (!payload || typeof payload !== "object") {
+      throw new Error("payload must be an object");
+    }
+    for (const req of [
+      "device_id",
+      "signed_prekey_id",
+      "spk_x25519_pub_b64",
+      "spk_mlkem_pub_b64",
+      "spk_sig_b64",
+    ]) {
+      if (!(req in payload)) {
+        throw new Error(`Missing required prekey field: ${req}`);
+      }
+    }
+    const raw = await this.request<Record<string, any>>("POST", "/api/v1/keys/prekeys", {
+      body: { ...payload },
+    });
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getMyPrekeyCount(): Promise<Record<string, any>> {
+    const raw = await this.request<Record<string, any>>("GET", "/api/v1/keys/prekeys/me/count");
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async claimUserPrekeys(userId: string): Promise<Record<string, any>> {
+    const normUid = userId.trim().toLowerCase();
+    if (!normUid) throw new Error("userId must be non-empty");
+    const raw = await this.request<Record<string, any>>(
+      "GET",
+      `/api/v1/keys/prekeys/${encodeURIComponent(normUid)}`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async setChannelRetention(
+    channelId: string,
+    disappearingTtlSeconds: number | null,
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (
+      disappearingTtlSeconds !== null &&
+      (typeof disappearingTtlSeconds !== "number" ||
+        !Number.isInteger(disappearingTtlSeconds) ||
+        disappearingTtlSeconds < 300 ||
+        disappearingTtlSeconds > 2_592_000)
+    ) {
+      throw new RangeError(
+        `disappearingTtlSeconds must be null or an integer in [300, 2592000], got ${String(disappearingTtlSeconds)}`,
+      );
+    }
+    const body = { disappearing_ttl_seconds: disappearingTtlSeconds };
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/retention`,
+      { body },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : body;
+  }
+
+  async setDmRetention(
+    dmId: string,
+    disappearingTtlSeconds: number | null,
+  ): Promise<Record<string, any>> {
+    const normDm = dmId.trim().toLowerCase();
+    if (!normDm) throw new Error("dmId must be non-empty");
+    if (
+      disappearingTtlSeconds !== null &&
+      (typeof disappearingTtlSeconds !== "number" ||
+        !Number.isInteger(disappearingTtlSeconds) ||
+        disappearingTtlSeconds < 300 ||
+        disappearingTtlSeconds > 2_592_000)
+    ) {
+      throw new RangeError(
+        `disappearingTtlSeconds must be null or an integer in [300, 2592000], got ${String(disappearingTtlSeconds)}`,
+      );
+    }
+    const body = { disappearing_ttl_seconds: disappearingTtlSeconds };
+    const raw = await this.request<Record<string, any>>(
+      "PUT",
+      `/api/v1/dms/${encodeURIComponent(normDm)}/retention`,
+      { body },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : body;
+  }
 }

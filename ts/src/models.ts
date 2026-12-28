@@ -2985,3 +2985,91 @@ export function parsePhase14WsEvent(
     recipient_device_id: String(payload.recipient_device_id ?? "").toLowerCase(),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 14.5 — Post-Quantum Ratchets & Ephemeral Retention Events
+// ---------------------------------------------------------------------------
+
+export const PHASE145_WS_EVENTS = ["retention_updated", "messages_expired"] as const;
+export type Phase145WsEventType = (typeof PHASE145_WS_EVENTS)[number];
+
+export type RetentionMode = "persistent" | "disappearing";
+export const VALID_RETENTION_MODES: ReadonlySet<string> = new Set([
+  "persistent",
+  "disappearing",
+]);
+
+export type ParsedPhase145WsEvent =
+  | {
+      type: "retention_updated";
+      retention_mode: string;
+      ttl_seconds: number | null;
+      channel_id?: string;
+      dm_id?: string;
+    }
+  | {
+      type: "messages_expired";
+      message_ids: string[];
+      expired_count: number;
+      channel_id?: string;
+      dm_id?: string;
+      cutoff_ts?: string;
+    };
+
+export function parsePhase145WsEvent(
+  frame: Record<string, any>,
+): ParsedPhase145WsEvent | null {
+  const eventType = frame?.type;
+  if (
+    typeof eventType !== "string" ||
+    !(PHASE145_WS_EVENTS as readonly string[]).includes(eventType)
+  ) {
+    return null;
+  }
+  const payload =
+    frame.payload && typeof frame.payload === "object"
+      ? (frame.payload as Record<string, any>)
+      : frame;
+  if (eventType === "retention_updated") {
+    const rawTtl = payload.ttl_seconds;
+    const ttlSeconds =
+      rawTtl === undefined || rawTtl === null
+        ? null
+        : typeof rawTtl === "number"
+          ? rawTtl
+          : Number.parseInt(String(rawTtl), 10);
+    const out: Extract<ParsedPhase145WsEvent, { type: "retention_updated" }> = {
+      type: "retention_updated",
+      retention_mode: String(payload.retention_mode ?? "persistent"),
+      ttl_seconds: ttlSeconds,
+    };
+    if (payload.channel_id !== undefined && payload.channel_id !== null) {
+      out.channel_id = String(payload.channel_id).trim().toLowerCase();
+    }
+    if (payload.dm_id !== undefined && payload.dm_id !== null) {
+      out.dm_id = String(payload.dm_id).trim().toLowerCase();
+    }
+    return out;
+  }
+  const messageIds = Array.isArray(payload.message_ids)
+    ? payload.message_ids.map((m: unknown) => String(m).trim().toLowerCase())
+    : [];
+  const rawCount = payload.expired_count ?? messageIds.length;
+  const expiredCount =
+    typeof rawCount === "number" ? rawCount : Number.parseInt(String(rawCount), 10);
+  const result: Extract<ParsedPhase145WsEvent, { type: "messages_expired" }> = {
+    type: "messages_expired",
+    message_ids: messageIds,
+    expired_count: expiredCount,
+  };
+  if (payload.channel_id !== undefined && payload.channel_id !== null) {
+    result.channel_id = String(payload.channel_id).trim().toLowerCase();
+  }
+  if (payload.dm_id !== undefined && payload.dm_id !== null) {
+    result.dm_id = String(payload.dm_id).trim().toLowerCase();
+  }
+  if (payload.cutoff_ts !== undefined && payload.cutoff_ts !== null) {
+    result.cutoff_ts = String(payload.cutoff_ts);
+  }
+  return result;
+}

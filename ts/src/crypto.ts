@@ -3821,3 +3821,50 @@ export function parseContactCardUri(uri: string): ParsedContactCardUri {
     intro_token: normIntro,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 14.5: Raw ML-KEM-768 Helpers (for PQXDH & SPQR Double Ratchet)
+// ---------------------------------------------------------------------------
+
+/** Generate a raw ML-KEM-768 keypair (1184 B public key, 64 B compact seed private key). */
+export function mlkem768Keygen(): { publicKey: Uint8Array; privateKey: Uint8Array } {
+  const mlKp = nodeCrypto.generateKeyPairSync("ml-kem-768");
+  const publicKey = new Uint8Array(mlKp.publicKey.export({ format: "raw-public" }));
+  const privateKey = new Uint8Array(mlKp.privateKey.export({ format: "raw-seed" }));
+  return { publicKey, privateKey };
+}
+
+/** Derive the 1184 B ML-KEM-768 public key from a 2400 B expanded or 64 B seed private key. */
+export function mlkem768PublicFromPrivate(mlPriv: Uint8Array): Uint8Array {
+  const keyObj = loadMlkemPrivateKey(mlPriv);
+  return new Uint8Array(nodeCrypto.createPublicKey(keyObj).export({ format: "raw-public" }));
+}
+
+/** Encapsulate a 32 B shared secret to a 1184 B ML-KEM-768 public key. */
+export function mlkem768Encapsulate(mlPub: Uint8Array): {
+  ciphertext: Uint8Array;
+  sharedSecret: Uint8Array;
+} {
+  if (mlPub.byteLength !== MLKEM768_PUB_LEN) {
+    throw new Error(`ML-KEM-768 public key must be ${MLKEM768_PUB_LEN} B, got ${mlPub.byteLength}`);
+  }
+  const pubKeyObj = nodeCrypto.createPublicKey({
+    key: Buffer.concat([MLKEM768_SPKI_PREFIX, mlPub]),
+    format: "der",
+    type: "spki",
+  });
+  const { ciphertext, sharedKey } = nodeCrypto.encapsulate(pubKeyObj);
+  return {
+    ciphertext: new Uint8Array(ciphertext),
+    sharedSecret: new Uint8Array(sharedKey),
+  };
+}
+
+/** Decapsulate a 1088 B ML-KEM-768 ciphertext using a 2400 B expanded or 64 B seed private key. */
+export function mlkem768Decapsulate(mlPriv: Uint8Array, mlCt: Uint8Array): Uint8Array {
+  if (mlCt.byteLength !== MLKEM768_CT_LEN) {
+    throw new Error(`ML-KEM-768 ciphertext must be ${MLKEM768_CT_LEN} B, got ${mlCt.byteLength}`);
+  }
+  const privKeyObj = loadMlkemPrivateKey(mlPriv);
+  return new Uint8Array(nodeCrypto.decapsulate(privKeyObj, mlCt));
+}

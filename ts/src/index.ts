@@ -60,6 +60,42 @@ export {
   type WrappedBoothKeyEnvelope,
 } from "./crypto.ts";
 export * as bip39 from "./bip39.ts";
+export * as ratchet from "./ratchet.ts";
+export {
+  MAX_SKIPPED_CHAIN_KEYS,
+  MSG_RATCHET_AAD_PREFIX,
+  MSG_RATCHET_STEP_INFO,
+  PQXDH_SALT,
+  PREKEY_SIG_DOMAIN,
+  SENDER_CHAIN_INIT_PREFIX,
+  SPQR_CHAIN_STEP_INFO,
+  SPQR_DH_RATCHET_INFO,
+  SPQR_KEM_INTERVAL,
+  SPQR_PQ_RATCHET_INFO,
+  PqxdhPrekeyManager,
+  RatchetError,
+  ReplayOrExpiredKeyError,
+  SenderChainRatchet,
+  SkippedKeyLimitError,
+  SpqrDoubleRatchet,
+  buildMsgRatchetAad,
+  buildPrekeySigPayload,
+  defaultPqRatchetProvider,
+  derivePqxdhSk,
+  deriveSenderChainKey0,
+  stepSenderChainKey,
+  stepSpqrChain,
+  stepSpqrDhRatchet,
+  stepSpqrPqRatchet,
+  type OneTimePrekeyRecord,
+  type PqRatchetProvider,
+  type PqxdhBundle,
+  type PqxdhInitHeader,
+  type PqxdhInitResult,
+  type RatchetedMessage,
+  type SpqrCiphertext,
+  type SpqrHeader,
+} from "./ratchet.ts";
 export * from "./models.ts";
 export * from "./provider.ts";
 export * from "./portable_client.ts";

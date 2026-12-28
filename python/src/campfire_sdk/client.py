@@ -5045,3 +5045,100 @@ class CampfireClient:
             for row in data
             if isinstance(row, Mapping)
         ]
+
+    # ------------------------------------------------------------------
+    # Phase 14.5 — PQXDH Prekeys & Disappearing Retention Policies
+    # ------------------------------------------------------------------
+
+    async def upload_prekeys(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Upload or rotate a device's signed ``X25519 + ML-KEM-768`` prekey bundle."""
+        if not isinstance(payload, Mapping):
+            raise ValueError("payload must be a mapping")
+        for req in (
+            "device_id",
+            "signed_prekey_id",
+            "spk_x25519_pub_b64",
+            "spk_mlkem_pub_b64",
+            "spk_sig_b64",
+        ):
+            if req not in payload:
+                raise ValueError(f"Missing required prekey field: {req}")
+        resp = await self._request(
+            "POST",
+            "/api/v1/keys/prekeys",
+            json_body=dict(payload),
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def get_my_prekey_count(self) -> dict[str, Any]:
+        """Fetch remaining unconsumed one-time prekey count for the caller's device."""
+        resp = await self._request("GET", "/api/v1/keys/prekeys/me/count")
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def claim_user_prekeys(self, user_id: str) -> dict[str, Any]:
+        """Claim a target user's device prekey bundles (atomic OPK consume per device)."""
+        norm_uid = user_id.strip().lower()
+        if not norm_uid:
+            raise ValueError("user_id must be non-empty")
+        resp = await self._request(
+            "GET",
+            f"/api/v1/keys/prekeys/{quote(norm_uid, safe='')}",
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def set_channel_retention(
+        self,
+        channel_id: str,
+        disappearing_ttl_seconds: int | None,
+    ) -> dict[str, Any]:
+        """Set or disable disappearing message TTL for a non-DM channel (staff only)."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if disappearing_ttl_seconds is not None and (
+            isinstance(disappearing_ttl_seconds, bool)
+            or not isinstance(disappearing_ttl_seconds, int)
+            or not (300 <= disappearing_ttl_seconds <= 2_592_000)
+        ):
+            raise ValueError(
+                "disappearing_ttl_seconds must be None or an integer in [300, 2592000], "
+                f"got {disappearing_ttl_seconds!r}"
+            )
+        body: dict[str, Any] = {"disappearing_ttl_seconds": disappearing_ttl_seconds}
+        resp = await self._request(
+            "PUT",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/retention",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else body
+
+    async def set_dm_retention(
+        self,
+        dm_id: str,
+        disappearing_ttl_seconds: int | None,
+    ) -> dict[str, Any]:
+        """Set or disable disappearing message TTL for a DM thread (participant)."""
+        norm_dm = dm_id.strip().lower()
+        if not norm_dm:
+            raise ValueError("dm_id must be non-empty")
+        if disappearing_ttl_seconds is not None and (
+            isinstance(disappearing_ttl_seconds, bool)
+            or not isinstance(disappearing_ttl_seconds, int)
+            or not (300 <= disappearing_ttl_seconds <= 2_592_000)
+        ):
+            raise ValueError(
+                "disappearing_ttl_seconds must be None or an integer in [300, 2592000], "
+                f"got {disappearing_ttl_seconds!r}"
+            )
+        body: dict[str, Any] = {"disappearing_ttl_seconds": disappearing_ttl_seconds}
+        resp = await self._request(
+            "PUT",
+            f"/api/v1/dms/{quote(norm_dm, safe='')}/retention",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else body

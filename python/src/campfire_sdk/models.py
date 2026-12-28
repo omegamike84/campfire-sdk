@@ -3380,3 +3380,54 @@ def parse_phase14_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
         ),
         "recipient_device_id": str(payload.get("recipient_device_id") or "").lower(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 14.5 — Post-Quantum Ratchets & Ephemeral Retention Events
+# ---------------------------------------------------------------------------
+
+Phase145WsEventType = Literal["retention_updated", "messages_expired"]
+PHASE145_WS_EVENTS: tuple[str, ...] = ("retention_updated", "messages_expired")
+
+RetentionMode = Literal["persistent", "disappearing"]
+VALID_RETENTION_MODES: frozenset[str] = frozenset({"persistent", "disappearing"})
+
+
+def parse_phase145_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Parse Phase 14.5 retention/expiration WebSocket frames, or return ``None``."""
+    event_type = frame.get("type")
+    if not isinstance(event_type, str) or event_type not in PHASE145_WS_EVENTS:
+        return None
+    raw_payload = frame.get("payload")
+    payload = raw_payload if isinstance(raw_payload, Mapping) else frame
+    if event_type == "retention_updated":
+        raw_ttl = payload.get("ttl_seconds")
+        ttl_seconds: int | None = None
+        if raw_ttl is not None:
+            ttl_seconds = raw_ttl if _is_strict_int(raw_ttl) else int(str(raw_ttl))
+        out: dict[str, Any] = {
+            "type": "retention_updated",
+            "retention_mode": str(payload.get("retention_mode") or "persistent"),
+            "ttl_seconds": ttl_seconds,
+        }
+        if payload.get("channel_id") is not None:
+            out["channel_id"] = str(payload["channel_id"]).strip().lower()
+        if payload.get("dm_id") is not None:
+            out["dm_id"] = str(payload["dm_id"]).strip().lower()
+        return out
+    raw_ids = payload.get("message_ids")
+    message_ids = [str(m).strip().lower() for m in raw_ids] if isinstance(raw_ids, list) else []
+    raw_count = payload.get("expired_count", len(message_ids))
+    expired_count = raw_count if _is_strict_int(raw_count) else int(str(raw_count))
+    result: dict[str, Any] = {
+        "type": "messages_expired",
+        "message_ids": message_ids,
+        "expired_count": expired_count,
+    }
+    if payload.get("channel_id") is not None:
+        result["channel_id"] = str(payload["channel_id"]).strip().lower()
+    if payload.get("dm_id") is not None:
+        result["dm_id"] = str(payload["dm_id"]).strip().lower()
+    if payload.get("cutoff_ts") is not None:
+        result["cutoff_ts"] = str(payload["cutoff_ts"])
+    return result
