@@ -2563,4 +2563,99 @@ export class CampfirePortableClient {
     );
     return raw && typeof raw === "object" ? { ...raw } : {};
   }
+
+  // ------------------------------------------------------------------
+  // Phase 16 Wave 16.1 — Merkle-Batch Envelopes & PQ-TreeKEM Endpoints
+  // ------------------------------------------------------------------
+
+  async uploadEnvelopesMerkle(
+    channelId: string,
+    epoch: number,
+    senderDeviceId: string,
+    envelopes: Record<string, any>[],
+    merkleRoot: Uint8Array | string,
+    batchSig: Uint8Array | string,
+    leafCount: number,
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    const normSender = senderDeviceId.trim().toLowerCase();
+    if (!normCid || !normSender) {
+      throw new Error("channelId and senderDeviceId must be non-empty");
+    }
+    if (!Number.isInteger(epoch) || epoch < 1) {
+      throw new RangeError(`epoch must be an integer >= 1, got ${String(epoch)}`);
+    }
+    if (!Number.isInteger(leafCount) || leafCount < 1) {
+      throw new RangeError(`leafCount must be an integer >= 1, got ${String(leafCount)}`);
+    }
+    if (!envelopes.length) {
+      throw new Error("envelopes must be non-empty");
+    }
+    const merkleRootHex =
+      merkleRoot instanceof Uint8Array
+        ? hexEncode(merkleRoot)
+        : merkleRoot.trim().toLowerCase();
+    const batchSigB64 =
+      batchSig instanceof Uint8Array ? b64Encode(batchSig) : batchSig.trim();
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/keys/envelopes`,
+      {
+        body: {
+          mode: "merkle_batch",
+          epoch,
+          sender_device_id: normSender,
+          merkle_root_hex: merkleRootHex,
+          batch_sig_b64: batchSigB64,
+          leaf_count: leafCount,
+          envelopes: envelopes.map((env) => ({ ...env })),
+        },
+      },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async getChannelTreekemState(channelId: string): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/keys/tree`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async commitChannelTreekem(
+    channelId: string,
+    commitPayload: Record<string, any>,
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!commitPayload || typeof commitPayload !== "object") {
+      throw new Error("commitPayload must be an object");
+    }
+    const raw = await this.requestJson<Record<string, any>>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/keys/tree/commit`,
+      { body: { ...commitPayload } },
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  async listChannelTreekemCommits(
+    channelId: string,
+    sinceEpoch = 1,
+  ): Promise<Record<string, any>> {
+    const normCid = channelId.trim().toLowerCase();
+    if (!normCid) throw new Error("channelId must be non-empty");
+    if (!Number.isInteger(sinceEpoch) || sinceEpoch < 1) {
+      throw new RangeError(`sinceEpoch must be an integer >= 1, got ${String(sinceEpoch)}`);
+    }
+    const qs = new URLSearchParams({ since_epoch: String(sinceEpoch) });
+    const raw = await this.requestJson<Record<string, any>>(
+      "GET",
+      `/api/v1/channels/${encodeURIComponent(normCid)}/keys/tree/commits?${qs.toString()}`,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
 }

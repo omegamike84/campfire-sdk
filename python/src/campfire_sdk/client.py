@@ -5273,3 +5273,104 @@ class CampfireClient:
         )
         data = resp.json() if resp.content else {}
         return dict(data) if isinstance(data, Mapping) else {}
+
+    # ------------------------------------------------------------------
+    # Phase 16 Wave 16.1 — Merkle-Batch Envelopes & PQ-TreeKEM Endpoints
+    # ------------------------------------------------------------------
+
+    async def upload_envelopes_merkle(
+        self,
+        channel_id: str,
+        epoch: int,
+        sender_device_id: str,
+        envelopes: Sequence[Mapping[str, Any]],
+        merkle_root: bytes | str,
+        batch_sig: bytes | str,
+        leaf_count: int,
+    ) -> dict[str, Any]:
+        """Upload a ``pqc_merkle_batch_v1`` CEK envelope batch to a channel."""
+        norm_cid = channel_id.strip().lower()
+        norm_sender = sender_device_id.strip().lower()
+        if not norm_cid or not norm_sender:
+            raise ValueError("channel_id and sender_device_id must be non-empty")
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+            raise ValueError(f"epoch must be an integer >= 1, got {epoch!r}")
+        if isinstance(leaf_count, bool) or not isinstance(leaf_count, int) or leaf_count < 1:
+            raise ValueError(f"leaf_count must be an integer >= 1, got {leaf_count!r}")
+        if not envelopes:
+            raise ValueError("envelopes must be non-empty")
+        if isinstance(merkle_root, (bytes, bytearray)):
+            merkle_root_hex = bytes(merkle_root).hex()
+        else:
+            merkle_root_hex = merkle_root.strip().lower()
+        if isinstance(batch_sig, (bytes, bytearray)):
+            batch_sig_b64 = crypto.b64_encode(bytes(batch_sig))
+        else:
+            batch_sig_b64 = batch_sig.strip()
+        body: dict[str, Any] = {
+            "mode": "merkle_batch",
+            "epoch": epoch,
+            "sender_device_id": norm_sender,
+            "merkle_root_hex": merkle_root_hex,
+            "batch_sig_b64": batch_sig_b64,
+            "leaf_count": leaf_count,
+            "envelopes": [dict(env) for env in envelopes],
+        }
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/keys/envelopes",
+            json_body=body,
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def get_channel_treekem_state(self, channel_id: str) -> dict[str, Any]:
+        """Fetch a channel's current Hybrid PQ-TreeKEM public state."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        resp = await self._request(
+            "GET",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/keys/tree",
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def commit_channel_treekem(
+        self,
+        channel_id: str,
+        commit_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Submit a signed Hybrid PQ-TreeKEM commit for a channel."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if not isinstance(commit_payload, Mapping):
+            raise ValueError("commit_payload must be a mapping")
+        resp = await self._request(
+            "POST",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/keys/tree/commit",
+            json_body=dict(commit_payload),
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def list_channel_treekem_commits(
+        self,
+        channel_id: str,
+        *,
+        since_epoch: int = 1,
+    ) -> dict[str, Any]:
+        """List Hybrid PQ-TreeKEM commits for a channel starting at ``since_epoch``."""
+        norm_cid = channel_id.strip().lower()
+        if not norm_cid:
+            raise ValueError("channel_id must be non-empty")
+        if isinstance(since_epoch, bool) or not isinstance(since_epoch, int) or since_epoch < 1:
+            raise ValueError(f"since_epoch must be an integer >= 1, got {since_epoch!r}")
+        resp = await self._request(
+            "GET",
+            f"/api/v1/channels/{quote(norm_cid, safe='')}/keys/tree/commits",
+            params={"since_epoch": since_epoch},
+        )
+        data = resp.json() if resp.content else {}
+        return dict(data) if isinstance(data, Mapping) else {}
