@@ -186,6 +186,65 @@ impl Default for StoreState {
     }
 }
 
+/// Maps each active pop-out window label to its authorized `(account_key, channel_id)` scope.
+#[derive(Default)]
+pub struct PopoutScopeState(Mutex<HashMap<String, (String, String)>>);
+
+impl PopoutScopeState {
+    pub fn register(&self, label: String, account_key: String, channel_id: String) {
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(label, (account_key, channel_id));
+        }
+    }
+
+    pub fn unregister(&self, label: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(label);
+        }
+    }
+
+    pub fn authorize(&self, label: &str, account_key: &str, channel_id: &str) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(label)
+                    .map(|(ak, ch)| ak == account_key && ch == channel_id)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn get(&self, label: &str) -> Option<(String, String)> {
+        self.0.lock().ok().and_then(|map| map.get(label).cloned())
+    }
+}
+
+fn authorize_preference_read(window_label: &str, pref_key: &str) -> Result<(), String> {
+    if window_label == "main"
+        || matches!(
+            pref_key,
+            "preferences" | "pager_prefs_v1" | "desktop_prefs_v1"
+        )
+    {
+        Ok(())
+    } else {
+        Err("Command restricted to main window".into())
+    }
+}
+
+fn authorize_message_list(
+    window_label: &str,
+    scope: &PopoutScopeState,
+    account_key: &str,
+    channel_id: &str,
+) -> Result<(), String> {
+    if window_label == "main" || scope.authorize(window_label, account_key, channel_id) {
+        Ok(())
+    } else {
+        Err("Command restricted to authorized window scope".into())
+    }
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1857,9 +1916,11 @@ pub fn store_delete_meta_contact(
 
 #[tauri::command]
 pub fn store_get_preference(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pref_key: String,
 ) -> Result<Option<String>, String> {
+    authorize_preference_read(window.label(), &pref_key)?;
     with_store(&state, |s| s.get_preference(&pref_key))
 }
 
@@ -1892,11 +1953,14 @@ pub async fn store_upsert_messages(
 
 #[tauri::command]
 pub async fn store_list_messages(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
+    scope: State<'_, PopoutScopeState>,
     account_key: String,
     channel_id: String,
     limit: i64,
 ) -> Result<Vec<CachedMessageDto>, String> {
+    authorize_message_list(window.label(), &scope, &account_key, &channel_id)?;
     let store_arc = Arc::clone(&state.0);
     tokio::task::spawn_blocking(move || {
         with_store_arc(&store_arc, |s| s.list_messages(&account_key, &channel_id, limit))
@@ -2264,5 +2328,50 @@ mod tests {
         let clamped = derive_local_kek("passphrase-1", salt, 1, 1, 0).unwrap();
         let explicit_min = derive_local_kek("passphrase-1", salt, 65_536, 3, 1).unwrap();
         assert_eq!(*clamped, *explicit_min);
+    }
+
+    #[test]
+    fn popout_scope_register_authorize_mismatch_and_unregister() {
+        let scope = PopoutScopeState::default();
+        assert_eq!(scope.get("popout-1"), None);
+        assert!(!scope.authorize("popout-1", "acc-1", "ch-1"));
+
+        scope.register("popout-1".into(), "acc-1".into(), "ch-1".into());
+        assert_eq!(
+            scope.get("popout-1"),
+            Some(("acc-1".to_string(), "ch-1".to_string()))
+        );
+        assert!(scope.authorize("popout-1", "acc-1", "ch-1"));
+
+        // Cross-account and cross-channel mismatches must be rejected.
+        assert!(!scope.authorize("popout-1", "acc-2", "ch-1"));
+        assert!(!scope.authorize("popout-1", "acc-1", "ch-2"));
+        assert!(!scope.authorize("popout-2", "acc-1", "ch-1"));
+
+        // Main window always passes message list and preference checks.
+        assert!(authorize_message_list("main", &scope, "acc-2", "ch-2").is_ok());
+        assert!(authorize_preference_read("main", "anything_else").is_ok());
+
+        // Pop-out window checks enforce registered scope and preference allowlist.
+        assert!(authorize_message_list("popout-1", &scope, "acc-1", "ch-1").is_ok());
+        assert_eq!(
+            authorize_message_list("popout-1", &scope, "acc-2", "ch-1").unwrap_err(),
+            "Command restricted to authorized window scope"
+        );
+        assert!(authorize_preference_read("popout-1", "preferences").is_ok());
+        assert!(authorize_preference_read("popout-1", "pager_prefs_v1").is_ok());
+        assert!(authorize_preference_read("popout-1", "desktop_prefs_v1").is_ok());
+        assert_eq!(
+            authorize_preference_read("popout-1", "arbitrary_key").unwrap_err(),
+            "Command restricted to main window"
+        );
+
+        scope.unregister("popout-1");
+        assert_eq!(scope.get("popout-1"), None);
+        assert!(!scope.authorize("popout-1", "acc-1", "ch-1"));
+        assert_eq!(
+            authorize_message_list("popout-1", &scope, "acc-1", "ch-1").unwrap_err(),
+            "Command restricted to authorized window scope"
+        );
     }
 }
