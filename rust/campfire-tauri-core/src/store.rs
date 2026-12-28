@@ -186,14 +186,35 @@ impl Default for StoreState {
     }
 }
 
-/// Maps each active pop-out window label to its authorized `(account_key, channel_id)` scope.
+/// Authorization and routing entry for an active pop-out window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopoutScopeEntry {
+    pub account_key: String,
+    pub channel_id: String,
+    pub kind: String,
+    pub streamer_identity: Option<String>,
+}
+
+/// Maps each active pop-out window label to its authorized scope entry.
 #[derive(Default)]
-pub struct PopoutScopeState(Mutex<HashMap<String, (String, String)>>);
+pub struct PopoutScopeState(Mutex<HashMap<String, PopoutScopeEntry>>);
 
 impl PopoutScopeState {
     pub fn register(&self, label: String, account_key: String, channel_id: String) {
+        self.register_entry(
+            label,
+            PopoutScopeEntry {
+                account_key,
+                channel_id,
+                kind: "chat".to_string(),
+                streamer_identity: None,
+            },
+        );
+    }
+
+    pub fn register_entry(&self, label: String, entry: PopoutScopeEntry) {
         if let Ok(mut map) = self.0.lock() {
-            map.insert(label, (account_key, channel_id));
+            map.insert(label, entry);
         }
     }
 
@@ -209,13 +230,48 @@ impl PopoutScopeState {
             .ok()
             .and_then(|map| {
                 map.get(label)
-                    .map(|(ak, ch)| ak == account_key && ch == channel_id)
+                    .map(|e| e.account_key == account_key && e.channel_id == channel_id)
             })
             .unwrap_or(false)
     }
 
     pub fn get(&self, label: &str) -> Option<(String, String)> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|map| map.get(label).map(|e| (e.account_key.clone(), e.channel_id.clone())))
+    }
+
+    pub fn get_entry(&self, label: &str) -> Option<PopoutScopeEntry> {
         self.0.lock().ok().and_then(|map| map.get(label).cloned())
+    }
+
+    pub fn labels_for_scope(
+        &self,
+        account_key: &str,
+        channel_id: &str,
+        kind: Option<&str>,
+        streamer_identity: Option<&str>,
+    ) -> Vec<String> {
+        let mut labels: Vec<String> = self
+            .0
+            .lock()
+            .ok()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, e)| {
+                        e.account_key == account_key
+                            && e.channel_id == channel_id
+                            && kind.map_or(true, |k| e.kind == k)
+                            && streamer_identity
+                                .map_or(true, |s| e.streamer_identity.as_deref() == Some(s))
+                    })
+                    .map(|(label, _)| label.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        labels.sort();
+        labels
     }
 }
 
@@ -2373,5 +2429,96 @@ mod tests {
             authorize_message_list("popout-1", &scope, "acc-1", "ch-1").unwrap_err(),
             "Command restricted to authorized window scope"
         );
+    }
+
+    #[test]
+    fn popout_scope_entries_route_by_kind_and_streamer_identity() {
+        let scope = PopoutScopeState::default();
+
+        // Backwards-compatible register defaults kind to "chat" and streamer_identity to None.
+        scope.register("chat-1".into(), "acc-1".into(), "ch-1".into());
+        assert_eq!(
+            scope.get_entry("chat-1"),
+            Some(PopoutScopeEntry {
+                account_key: "acc-1".into(),
+                channel_id: "ch-1".into(),
+                kind: "chat".into(),
+                streamer_identity: None,
+            })
+        );
+
+        scope.register_entry(
+            "stream-alice".into(),
+            PopoutScopeEntry {
+                account_key: "acc-1".into(),
+                channel_id: "ch-1".into(),
+                kind: "stream".into(),
+                streamer_identity: Some("alice".into()),
+            },
+        );
+        scope.register_entry(
+            "stream-bob".into(),
+            PopoutScopeEntry {
+                account_key: "acc-1".into(),
+                channel_id: "ch-1".into(),
+                kind: "stream".into(),
+                streamer_identity: Some("bob".into()),
+            },
+        );
+        scope.register_entry(
+            "stream-other-ch".into(),
+            PopoutScopeEntry {
+                account_key: "acc-1".into(),
+                channel_id: "ch-2".into(),
+                kind: "stream".into(),
+                streamer_identity: Some("alice".into()),
+            },
+        );
+        scope.register_entry(
+            "stream-other-acc".into(),
+            PopoutScopeEntry {
+                account_key: "acc-2".into(),
+                channel_id: "ch-1".into(),
+                kind: "stream".into(),
+                streamer_identity: Some("alice".into()),
+            },
+        );
+
+        assert_eq!(
+            scope.labels_for_scope("acc-1", "ch-1", Some("chat"), None),
+            vec!["chat-1".to_string()]
+        );
+        assert_eq!(
+            scope.labels_for_scope("acc-1", "ch-1", Some("stream"), None),
+            vec!["stream-alice".to_string(), "stream-bob".to_string()]
+        );
+        assert_eq!(
+            scope.labels_for_scope("acc-1", "ch-1", Some("stream"), Some("alice")),
+            vec!["stream-alice".to_string()]
+        );
+        assert_eq!(
+            scope.labels_for_scope("acc-1", "ch-1", Some("stream"), Some("bob")),
+            vec!["stream-bob".to_string()]
+        );
+        assert!(scope
+            .labels_for_scope("acc-1", "ch-1", Some("chat"), Some("alice"))
+            .is_empty());
+        assert_eq!(
+            scope.labels_for_scope("acc-1", "ch-1", None, None),
+            vec![
+                "chat-1".to_string(),
+                "stream-alice".to_string(),
+                "stream-bob".to_string(),
+            ]
+        );
+        assert_eq!(
+            scope.labels_for_scope("acc-1", "ch-1", None, Some("alice")),
+            vec!["stream-alice".to_string()]
+        );
+
+        scope.unregister("stream-alice");
+        assert!(scope
+            .labels_for_scope("acc-1", "ch-1", Some("stream"), Some("alice"))
+            .is_empty());
     }
 }

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
 pub const HOTKEY_EVENT_NAME: &str = "campfire-hotkey";
+pub const MAX_BINDING_LEN: usize = 128;
 const DEFAULT_DEBOUNCE_MS: u64 = 20;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +190,11 @@ impl Accelerator {
 }
 
 pub fn parse_accelerator(raw: &str) -> Result<Accelerator, String> {
+    if raw.len() > MAX_BINDING_LEN {
+        return Err(format!(
+            "Hotkey binding exceeds maximum length of {MAX_BINDING_LEN} bytes"
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Hotkey binding cannot be empty".into());
@@ -442,7 +448,7 @@ impl HotkeyState {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn emit_hotkey(app: &AppHandle, ev: HotkeyEventDto) {
-    let _ = app.emit(HOTKEY_EVENT_NAME, ev);
+    let _ = app.emit_to("main", HOTKEY_EVENT_NAME, ev);
 }
 
 #[cfg(target_os = "linux")]
@@ -1238,6 +1244,11 @@ mod tests {
         ] {
             assert!(parse_accelerator(bad).is_err(), "expected error for '{bad}'");
         }
+
+        let huge = format!("Ctrl+{}", "A".repeat(MAX_BINDING_LEN));
+        let err = parse_accelerator(&huge).unwrap_err();
+        assert!(err.contains(&MAX_BINDING_LEN.to_string()));
+        assert!(!err.contains(&huge));
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod hotkeys;
 pub mod net;
 pub mod pqc;
 pub mod proxy;
+pub mod steam;
 pub mod store;
 
 /// Guard Tauri commands that must only be invoked from the primary application window.
