@@ -1,5 +1,6 @@
 export * as crypto from "./crypto.ts";
 export * from "./privacy.ts";
+export * from "./constellation.ts";
 export {
   BOOTH_KEY_AAD_PREFIX,
   BOOTH_KEY_SIG_DOMAIN,

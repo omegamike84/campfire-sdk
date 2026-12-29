@@ -938,3 +938,72 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
         assert!(reg.is_empty());
         assert!(reg.resolve_sig_priv_bytes(&sig_h).is_err());
     }
+
+    #[test]
+    fn verifies_pqc_constellation_v1_vectors() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let raw = include_str!("../../../../vectors/pqc_constellation_v1_vectors.json");
+        let v: Value = serde_json::from_str(raw).expect("parse pqc_constellation_v1_vectors.json");
+        let now = v["now"].as_i64().unwrap();
+
+        assert_eq!(
+            v["domains"]["voucher"].as_str().unwrap().as_bytes(),
+            CONSTELLATION_VOUCHER_SIG_DOMAIN
+        );
+        assert_eq!(
+            v["domains"]["roster"].as_str().unwrap().as_bytes(),
+            CONSTELLATION_ROSTER_SIG_DOMAIN
+        );
+        assert_eq!(
+            v["domains"]["mesh_sync"].as_str().unwrap().as_bytes(),
+            CONSTELLATION_MESH_SYNC_SIG_DOMAIN
+        );
+
+        let issuer_pub = B64
+            .decode(v["issuer"]["nexus_sig_pub_b64"].as_str().unwrap())
+            .unwrap();
+        let peer_pub = B64
+            .decode(v["peer"]["nexus_sig_pub_b64"].as_str().unwrap())
+            .unwrap();
+
+        // Voucher valid / tampered / expired
+        let v_env = &v["voucher_valid"]["envelope"];
+        assert_eq!(
+            String::from_utf8(canonical_json_compact_ascii(&v_env["voucher"]).unwrap()).unwrap(),
+            v["voucher_valid"]["canonical_json"].as_str().unwrap()
+        );
+        assert_eq!(
+            verify_constellation_voucher(v_env, &issuer_pub, now, 300).unwrap()["domain"]
+                .as_str()
+                .unwrap(),
+            "alpha.campfire.test"
+        );
+        assert!(verify_constellation_voucher(&v["voucher_tampered"]["envelope"], &issuer_pub, now, 300).is_err());
+        assert!(verify_constellation_voucher(v_env, &issuer_pub, now + 30000, 300).is_err());
+
+        // Roster valid / tampered
+        let r_env = &v["roster_valid"]["envelope"];
+        assert_eq!(
+            String::from_utf8(canonical_json_compact_ascii(&r_env["roster"]).unwrap()).unwrap(),
+            v["roster_valid"]["canonical_json"].as_str().unwrap()
+        );
+        let roster = verify_constellation_mesh_roster(r_env, &issuer_pub, now, 300).unwrap();
+        assert_eq!(roster["peers"].as_array().unwrap().len(), 1);
+        assert!(verify_constellation_mesh_roster(&v["roster_tampered"]["envelope"], &issuer_pub, now, 300).is_err());
+
+        // Mesh sync valid / tampered
+        let s_env = &v["mesh_sync_valid"]["envelope"];
+        assert_eq!(
+            String::from_utf8(canonical_json_compact_ascii(&s_env["payload"]).unwrap()).unwrap(),
+            v["mesh_sync_valid"]["canonical_json"].as_str().unwrap()
+        );
+        let sync = verify_mesh_sync_payload(&s_env["payload"], &s_env["signature"], &peer_pub, now, 300).unwrap();
+        assert_eq!(
+            sync["sender_nexus_id"].as_str().unwrap(),
+            v["peer"]["nexus_id"].as_str().unwrap()
+        );
+        let ts_env = &v["mesh_sync_tampered"]["envelope"];
+        assert!(verify_mesh_sync_payload(&ts_env["payload"], &ts_env["signature"], &peer_pub, now, 300).is_err());
+    }

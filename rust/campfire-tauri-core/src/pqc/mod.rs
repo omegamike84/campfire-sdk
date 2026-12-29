@@ -4,6 +4,7 @@
 //! Preserves 100% of `campfire_tauri_core::pqc::*` public exports and Tauri commands.
 
 pub mod commands;
+pub mod constellation;
 pub mod envelopes;
 pub mod handles;
 pub mod primitives;
@@ -13,6 +14,7 @@ pub mod ratchet_scale;
 mod tests;
 
 pub use commands::*;
+pub use constellation::*;
 pub use envelopes::*;
 pub use handles::{
     is_handle_b64, is_handle_bytes, KeyHandleRegistry, StoredSecretKey, CFKH_HANDLE_LEN, CFKH_MAGIC,

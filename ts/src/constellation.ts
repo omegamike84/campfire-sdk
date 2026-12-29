@@ -1,0 +1,326 @@
+/**
+ * Phase 19 — Constellation Supernode Mesh verification & constants (Apache-2.0).
+ *
+ * Browser / Tauri WebView safe: ZERO `node:*` imports and ZERO `Buffer` references.
+ * Byte-for-byte compatible with `campfire-sdk/vectors/pqc_constellation_v1_vectors.json`.
+ */
+
+import { b64Decode, hexEncode, utf8Encode } from "./bytes.ts";
+
+export const CONSTELLATION_VOUCHER_SIG_DOMAIN = utf8Encode("campfire-constellation-voucher-v1|");
+export const CONSTELLATION_ROSTER_SIG_DOMAIN = utf8Encode("campfire-constellation-roster-v1|");
+export const CONSTELLATION_MESH_SYNC_SIG_DOMAIN = utf8Encode("campfire-constellation-mesh-sync-v1|");
+
+export const MAX_CONSTELLATION_VOUCHER_TTL_SECONDS = 43200;
+export const MAX_MESH_ROSTER_TTL_SECONDS = 7 * 86400;
+export const MAX_MESH_ROSTER_PEERS = 16;
+export const MAX_SYNC_TOMBSTONES = 500;
+export const MAX_SYNC_LOCATORS = 1000;
+export const MAX_CONSTELLATION_HUBS = 5;
+
+export const HYBRID_SIG_PUB_LEN_CONSTELLATION = 1984;
+export const HYBRID_SIG_LEN_CONSTELLATION = 3373;
+
+const HEX96_RE = /^[0-9a-f]{96}$/;
+
+export interface ConstellationVerifierDeps {
+  verifyHybridSignature(
+    pubKey: Uint8Array,
+    message: Uint8Array,
+    signature: Uint8Array,
+    domainPrefix: Uint8Array,
+  ): Promise<boolean> | boolean;
+  sha384Hex(data: Uint8Array): Promise<string> | string;
+}
+
+export class ConstellationVerificationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConstellationVerificationError";
+  }
+}
+
+function escapeAsciiJsonString(value: string): string {
+  const raw = JSON.stringify(value);
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code > 0x7f) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+
+function serializeCanonicalAscii(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new ConstellationVerificationError("Non-finite number in canonical JSON");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") return escapeAsciiJsonString(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => serializeCanonicalAscii(item)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec).sort();
+    const parts: string[] = [];
+    for (const k of keys) {
+      const v = rec[k];
+      if (v === undefined) continue;
+      parts.push(`${escapeAsciiJsonString(k)}:${serializeCanonicalAscii(v)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  throw new ConstellationVerificationError(`Unsupported value type in canonical JSON: ${typeof value}`);
+}
+
+export function canonicalJsonCompactAscii(obj: unknown): Uint8Array {
+  return utf8Encode(serializeCanonicalAscii(obj));
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isStrictInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v);
+}
+
+function normUrl(raw: unknown, fieldName: string): string {
+  if (typeof raw !== "string") {
+    throw new ConstellationVerificationError(`${fieldName} must be a string`);
+  }
+  const cleaned = raw.trim().replace(/\/+$/, "");
+  if (!cleaned || (!cleaned.startsWith("https://") && !cleaned.startsWith("http://"))) {
+    throw new ConstellationVerificationError(`${fieldName} must be a valid http(s) URL`);
+  }
+  return cleaned;
+}
+
+function decodeExact(raw: unknown, expectedLen: number, fieldName: string): Uint8Array {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new ConstellationVerificationError(`${fieldName} must be a non-empty base64 string`);
+  }
+  let decoded: Uint8Array;
+  try {
+    decoded = b64Decode(raw);
+  } catch {
+    throw new ConstellationVerificationError(`${fieldName} is not valid base64`);
+  }
+  if (decoded.byteLength !== expectedLen) {
+    throw new ConstellationVerificationError(
+      `${fieldName} must be ${expectedLen} bytes, got ${decoded.byteLength}`,
+    );
+  }
+  return decoded;
+}
+
+export async function defaultSha384Hex(data: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  const digest = await globalThis.crypto.subtle.digest("SHA-384", copy.buffer);
+  return hexEncode(new Uint8Array(digest));
+}
+
+export async function verifyConstellationVoucher(
+  envelope: unknown,
+  issuerSigPub: Uint8Array,
+  deps: ConstellationVerifierDeps,
+  options: { now: number; maxClockSkewSeconds?: number },
+): Promise<Record<string, unknown>> {
+  const skew = options.maxClockSkewSeconds ?? 300;
+  if (!isPlainObject(envelope)) {
+    throw new ConstellationVerificationError("Voucher envelope must be an object");
+  }
+  const voucher = envelope.voucher;
+  if (!isPlainObject(voucher)) {
+    throw new ConstellationVerificationError("Voucher payload must be an object");
+  }
+  if (voucher.v !== 1) {
+    throw new ConstellationVerificationError("Unsupported voucher version");
+  }
+  const issuerId = voucher.issuer_nexus_id;
+  if (typeof issuerId !== "string" || !HEX96_RE.test(issuerId)) {
+    throw new ConstellationVerificationError("Invalid issuer_nexus_id");
+  }
+  if ((await deps.sha384Hex(issuerSigPub)).toLowerCase() !== issuerId) {
+    throw new ConstellationVerificationError("issuer_nexus_id does not match issuer public key");
+  }
+  normUrl(voucher.issuer_nexus_url, "issuer_nexus_url");
+  normUrl(voucher.api_base_url, "api_base_url");
+  if (typeof voucher.domain !== "string" || !voucher.domain.trim()) {
+    throw new ConstellationVerificationError("Voucher domain must be non-empty");
+  }
+  if (
+    typeof voucher.server_sig_fingerprint_sha384 !== "string" ||
+    !HEX96_RE.test(voucher.server_sig_fingerprint_sha384)
+  ) {
+    throw new ConstellationVerificationError("Invalid server_sig_fingerprint_sha384");
+  }
+  if (
+    voucher.community_id !== null &&
+    voucher.community_id !== undefined &&
+    (typeof voucher.community_id !== "string" || !HEX96_RE.test(voucher.community_id))
+  ) {
+    throw new ConstellationVerificationError("Invalid community_id");
+  }
+  const issuedAt = voucher.issued_at;
+  const expiresAt = voucher.expires_at;
+  if (!isStrictInt(issuedAt) || !isStrictInt(expiresAt)) {
+    throw new ConstellationVerificationError("issued_at and expires_at must be integers");
+  }
+  if (expiresAt <= issuedAt || expiresAt - issuedAt > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS) {
+    throw new ConstellationVerificationError("Invalid voucher TTL bounds");
+  }
+  if (issuedAt > options.now + skew) {
+    throw new ConstellationVerificationError("Voucher issued_at is too far in the future");
+  }
+  if (expiresAt < options.now - skew) {
+    throw new ConstellationVerificationError("Voucher has expired");
+  }
+  const sigBytes = decodeExact(envelope.signature, HYBRID_SIG_LEN_CONSTELLATION, "voucher.signature");
+  const ok = await deps.verifyHybridSignature(
+    issuerSigPub,
+    canonicalJsonCompactAscii(voucher),
+    sigBytes,
+    CONSTELLATION_VOUCHER_SIG_DOMAIN,
+  );
+  if (!ok) {
+    throw new ConstellationVerificationError("Invalid ConstellationVoucher hybrid signature");
+  }
+  return voucher;
+}
+
+export async function verifyConstellationMeshRoster(
+  envelope: unknown,
+  issuerSigPub: Uint8Array,
+  deps: ConstellationVerifierDeps,
+  options: { now: number; maxClockSkewSeconds?: number },
+): Promise<Record<string, unknown>> {
+  const skew = options.maxClockSkewSeconds ?? 300;
+  if (!isPlainObject(envelope)) {
+    throw new ConstellationVerificationError("Roster envelope must be an object");
+  }
+  const roster = envelope.roster;
+  if (!isPlainObject(roster)) {
+    throw new ConstellationVerificationError("Roster payload must be an object");
+  }
+  if (roster.v !== 1) {
+    throw new ConstellationVerificationError("Unsupported roster version");
+  }
+  const nexusId = roster.nexus_id;
+  if (typeof nexusId !== "string" || !HEX96_RE.test(nexusId)) {
+    throw new ConstellationVerificationError("Invalid roster nexus_id");
+  }
+  if ((await deps.sha384Hex(issuerSigPub)).toLowerCase() !== nexusId) {
+    throw new ConstellationVerificationError("Roster nexus_id does not match issuer key");
+  }
+  normUrl(roster.nexus_url, "roster.nexus_url");
+  const issuedAt = roster.issued_at;
+  const expiresAt = roster.expires_at;
+  if (!isStrictInt(issuedAt) || !isStrictInt(expiresAt)) {
+    throw new ConstellationVerificationError("roster.issued_at and expires_at must be integers");
+  }
+  if (expiresAt <= issuedAt || expiresAt - issuedAt > MAX_MESH_ROSTER_TTL_SECONDS) {
+    throw new ConstellationVerificationError("Invalid roster TTL bounds");
+  }
+  if (issuedAt > options.now + skew) {
+    throw new ConstellationVerificationError("Roster issued_at is too far in the future");
+  }
+  if (expiresAt < options.now - skew) {
+    throw new ConstellationVerificationError("Roster has expired");
+  }
+  const peers = roster.peers;
+  if (!Array.isArray(peers) || peers.length > MAX_MESH_ROSTER_PEERS) {
+    throw new ConstellationVerificationError("Invalid roster peers list");
+  }
+  const seen = new Set<string>();
+  for (const p of peers) {
+    if (!isPlainObject(p)) {
+      throw new ConstellationVerificationError("Each roster peer must be an object");
+    }
+    const pid = p.nexus_id;
+    if (typeof pid !== "string" || !HEX96_RE.test(pid)) {
+      throw new ConstellationVerificationError("Invalid peer nexus_id in roster");
+    }
+    if (pid === nexusId || seen.has(pid)) {
+      throw new ConstellationVerificationError("Duplicate or self-referencing peer in roster");
+    }
+    seen.add(pid);
+    normUrl(p.url, "peer.url");
+    const pubRaw = decodeExact(p.nexus_sig_pub, HYBRID_SIG_PUB_LEN_CONSTELLATION, "peer.nexus_sig_pub");
+    if ((await deps.sha384Hex(pubRaw)).toLowerCase() !== pid) {
+      throw new ConstellationVerificationError("Roster peer nexus_id does not match peer pubkey");
+    }
+    if (typeof p.accept_failover !== "boolean") {
+      throw new ConstellationVerificationError("peer.accept_failover must be boolean");
+    }
+  }
+  const sigBytes = decodeExact(envelope.signature, HYBRID_SIG_LEN_CONSTELLATION, "roster.signature");
+  const ok = await deps.verifyHybridSignature(
+    issuerSigPub,
+    canonicalJsonCompactAscii(roster),
+    sigBytes,
+    CONSTELLATION_ROSTER_SIG_DOMAIN,
+  );
+  if (!ok) {
+    throw new ConstellationVerificationError("Invalid ConstellationMeshRoster hybrid signature");
+  }
+  return roster;
+}
+
+export async function verifyMeshSyncPayload(
+  payload: unknown,
+  sigB64: unknown,
+  senderSigPub: Uint8Array,
+  deps: ConstellationVerifierDeps,
+  options: { now: number; maxClockSkewSeconds?: number },
+): Promise<Record<string, unknown>> {
+  const skew = options.maxClockSkewSeconds ?? 300;
+  if (!isPlainObject(payload)) {
+    throw new ConstellationVerificationError("Sync payload must be an object");
+  }
+  if (payload.v !== 1) {
+    throw new ConstellationVerificationError("Unsupported sync payload version");
+  }
+  const senderId = payload.sender_nexus_id;
+  if (typeof senderId !== "string" || !HEX96_RE.test(senderId)) {
+    throw new ConstellationVerificationError("Invalid sender_nexus_id");
+  }
+  if ((await deps.sha384Hex(senderSigPub)).toLowerCase() !== senderId) {
+    throw new ConstellationVerificationError("sender_nexus_id does not match sender key");
+  }
+  normUrl(payload.sender_nexus_url, "sender_nexus_url");
+  const ts = payload.timestamp;
+  if (!isStrictInt(ts) || Math.abs(options.now - ts) > skew) {
+    throw new ConstellationVerificationError("Sync payload timestamp outside clock skew window");
+  }
+  const nonce = payload.nonce;
+  if (typeof nonce !== "string" || nonce.length < 8 || nonce.length > 128) {
+    throw new ConstellationVerificationError("Invalid sync nonce");
+  }
+  if (!Array.isArray(payload.delisted_tombstones) || payload.delisted_tombstones.length > MAX_SYNC_TOMBSTONES) {
+    throw new ConstellationVerificationError("Invalid delisted_tombstones list");
+  }
+  if (!Array.isArray(payload.locators) || payload.locators.length > MAX_SYNC_LOCATORS) {
+    throw new ConstellationVerificationError("Invalid locators list");
+  }
+  const sigBytes = decodeExact(sigB64, HYBRID_SIG_LEN_CONSTELLATION, "sync.signature");
+  const ok = await deps.verifyHybridSignature(
+    senderSigPub,
+    canonicalJsonCompactAscii(payload),
+    sigBytes,
+    CONSTELLATION_MESH_SYNC_SIG_DOMAIN,
+  );
+  if (!ok) {
+    throw new ConstellationVerificationError("Invalid ConstellationMeshSyncPayload hybrid signature");
+  }
+  return payload;
+}

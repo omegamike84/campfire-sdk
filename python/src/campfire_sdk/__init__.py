@@ -1,6 +1,6 @@
 """Campfire open-source E2EE Client & Bot SDK (Apache-2.0)."""
 
-from campfire_sdk import bip39, bridge, cfcart, crypto, keeper, ratchet, scale_pq
+from campfire_sdk import bip39, bridge, cfcart, constellation, crypto, keeper, ratchet, scale_pq
 from campfire_sdk.bot import BotContext, CampfireBot, parse_slash_text
 from campfire_sdk.cfcart import (
     CFCART_ALLOWED_CAPABILITIES,
@@ -38,6 +38,19 @@ from campfire_sdk.client import (
     TofuPinStore,
     load_or_generate_bot_keys,
     validate_ws_url,
+)
+from campfire_sdk.constellation import (
+    CONSTELLATION_MESH_SYNC_SIG_DOMAIN,
+    CONSTELLATION_ROSTER_SIG_DOMAIN,
+    CONSTELLATION_VOUCHER_SIG_DOMAIN,
+    MAX_CONSTELLATION_HUBS,
+    MAX_CONSTELLATION_VOUCHER_TTL_SECONDS,
+    MAX_MESH_ROSTER_PEERS,
+    MAX_MESH_ROSTER_TTL_SECONDS,
+    ConstellationVerificationError,
+    verify_constellation_mesh_roster,
+    verify_constellation_voucher,
+    verify_mesh_sync_payload,
 )
 from campfire_sdk.crypto import (
     ALLOWED_REPLICATION_ENTRY_TYPES,
@@ -754,4 +767,16 @@ __all__ = [
     "verify_merkle_envelope_batch",
     "verify_merkle_envelope_proof",
     "verify_treekem_commit_sig",
+    "constellation",
+    "CONSTELLATION_VOUCHER_SIG_DOMAIN",
+    "CONSTELLATION_ROSTER_SIG_DOMAIN",
+    "CONSTELLATION_MESH_SYNC_SIG_DOMAIN",
+    "MAX_CONSTELLATION_VOUCHER_TTL_SECONDS",
+    "MAX_MESH_ROSTER_TTL_SECONDS",
+    "MAX_MESH_ROSTER_PEERS",
+    "MAX_CONSTELLATION_HUBS",
+    "ConstellationVerificationError",
+    "verify_constellation_voucher",
+    "verify_constellation_mesh_roster",
+    "verify_mesh_sync_payload",
 ]
