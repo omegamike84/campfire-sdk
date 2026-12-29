@@ -3,7 +3,7 @@
 This guide tells developers how to install, test, and use `campfire-sdk`.
 The guide uses simple active sentences modeled after ASD-STE100.
 
-The SDK supports post-quantum end-to-end encryption (`mlkem768-mldsa65-aes256gcm-v1`):
+The SDK supports post-quantum end-to-end encryption (`mlkem768-mldsa65-aes256gcm-v1`, `PROTOCOL.md` v0.25) across Python, TypeScript (`@campfire/sdk` and `@campfire/sdk/browser`), and Rust (`rust/campfire-tauri-core`):
 
 - **Hybrid KEM:** `X25519 + ML-KEM-768` with `HKDF-SHA384`
 - **Hybrid Signature:** `Ed25519 + ML-DSA-65`
@@ -41,7 +41,7 @@ openssl version
 3. Install the package in editable mode.
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/python
+cd campfire-sdk/python
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
@@ -56,7 +56,7 @@ Node.js 24 runs TypeScript files directly.
 2. Check the package directory.
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 ls src test
 ```
 
@@ -70,7 +70,7 @@ These tests confirm that your runtime matches `vectors/pqc_v1_vectors.json` byte
 ### Python Vector Test
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 -m campfire_sdk.cli verify-vectors
 ```
 
@@ -79,14 +79,14 @@ Expected output contains `"all_passed": true`.
 Run the full Python test suite:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 -m pytest -v python/tests
 ```
 
 ### TypeScript Vector Test
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 node --test test/*.test.ts
 ```
 
@@ -101,7 +101,7 @@ Expected output shows all tests passed and zero failures.
 Use `info` to check the server PQC suite and SHA-384 fingerprint.
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 -m campfire_sdk.cli info \
   --server https://camp.example.org
 ```
@@ -119,7 +119,7 @@ The output shows:
 Use `keygen` to generate a Hybrid `Ed25519 + ML-DSA-65` and `X25519 + ML-KEM-768` keypair.
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 -m campfire_sdk.cli keygen > bot_keys_preview.json
 chmod 600 bot_keys_preview.json
 ```
@@ -209,14 +209,14 @@ Do not put `CAMPFIRE_TOKEN` directly on the command line. Use environment variab
 Python:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 examples/python/dice_roller_bot.py
 ```
 
 TypeScript (Node 24+):
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 node ../examples/ts/dice_roller_bot.ts
 ```
 
@@ -237,14 +237,14 @@ Limits enforced by the Dice Roller bot:
 Python:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 examples/python/reminders_bot.py
 ```
 
 TypeScript (Node 24+):
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 node ../examples/ts/reminders_bot.ts
 ```
 
@@ -342,7 +342,7 @@ if __name__ == "__main__":
 Run it:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 ping_bot.py
 ```
 
@@ -350,7 +350,7 @@ Or run a script that defines `register(bot)` with the CLI:
 
 ```bash
 export CAMPFIRE_TOKEN="cfb_<your-bot-token>"
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 -m campfire_sdk.cli bot-run \
   --server "$CAMPFIRE_SERVER_URL" \
   --script ./ping_bot.py
@@ -411,7 +411,7 @@ await bot.run();
 Run it:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 node ping_bot.ts
 ```
 
@@ -429,7 +429,7 @@ chmod 600 ~/.campfire_token
 Stream WebSocket event types (uses first-frame auth):
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 -m campfire_sdk.cli listen \
   --server https://camp.example.org \
   --token-file ~/.campfire_token
@@ -441,7 +441,7 @@ Send an encrypted message when you already have the channel `CEK` and signing ke
 export CAMPFIRE_IK_SIG_PRIV_B64="<base64-private-sig-key>"
 export CAMPFIRE_CEK_HEX="<64-hex-char-cek>"
 
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 -m campfire_sdk.cli send \
   --server https://camp.example.org \
   --token-file ~/.campfire_token \
@@ -607,7 +607,7 @@ The bot drops any `toy_event` whose Hybrid PQ signature fails verification.
 Run the Dice Roller bot with `--tray` to emit `dice_tray` events:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 PYTHONPATH=python/src python3 examples/python/dice_roller_bot.py --tray
 ```
 
@@ -638,7 +638,7 @@ bot.onToyEvent("timer", async (ctx, _msg, ev) => {
 Run the TypeScript Dice Roller bot with `--tray`:
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk/ts
+cd campfire-sdk/ts
 node ../examples/ts/dice_roller_bot.ts --tray
 ```
 
@@ -658,7 +658,7 @@ Both CLI scripts use Python 3.12+ standard library only.
 5. Run `sha384` to get the digest for `scene_sha384` pinning.
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 
 # Pack a directory into a validated .cfroom bundle
 python3 creator-kit/cfroom_cli.py pack ./my_room_export ./my_room.cfroom
@@ -682,7 +682,7 @@ Add `--json` to `pack`, `validate`, or `inspect` for machine-readable output.
 3. Run `export_cfroom_2d.py` to build and validate the `.cfroom` bundle.
 
 ```bash
-cd /home/michael/Projects/campfire/campfire-sdk
+cd campfire-sdk
 
 python3 creator-kit/tiled/export_cfroom_2d.py \
   ./my_map.tmj \

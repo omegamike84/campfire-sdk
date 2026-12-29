@@ -991,7 +991,10 @@ def build_toy_event_envelope(toy_event: ToyEvent) -> MessageEnvelope:
 
 
 def parse_message_envelope(plaintext: bytes, *, unpad: bool = True) -> MessageEnvelope:
-    """Parse a decrypted message JSON envelope with ``cf_pad_v1`` unpadding and plain-``body`` fallback."""
+    """Parse a decrypted message JSON envelope with ``cf_pad_v1`` unpadding.
+
+    Falls back to plain-``body`` when the payload is not a JSON object.
+    """
     if unpad:
         from campfire_sdk.crypto import unpad_message_payload
 
@@ -1103,6 +1106,7 @@ class ServerInfo:
     home_domain: str = "campfire.local"
     federation_enabled: bool = False
     dm_federation_policy: str = "peered_only"
+    constellation_nexus_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1113,6 +1117,7 @@ class WellKnownServerInfo:
     pqc_suite_version: str
     server_sig_fingerprint_sha384: str
     federation_enabled: bool
+    constellation_nexus_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1359,6 +1364,8 @@ class DmThread:
     participants: tuple[DmParticipant, ...] = ()
     disappearing_ttl_seconds: int | None = None
     retention_mode: str = "archive"
+    peer_trust_tier: str | None = None
+    is_peered_domain: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1707,20 +1714,36 @@ class DmCallState:
 
 @dataclass(frozen=True, slots=True)
 class FederatedCallJoinInfo:
-    """Remote host join parameters + scoped ``cfp1.`` Guest Passport for federated DM calls."""
+    """Remote host join parameters + scoped ``cfp1.`` Guest Passport or relayed proxy join."""
 
     host_domain: str
     host_api_base_url: str
-    passport: str
     dm_id: str
+    passport: str = ""
+    relay_only: bool = False
+    proxied_join: dict[str, Any] | None = None
+    relay_ice_servers: tuple[dict[str, Any], ...] = ()
+    proxied_ws_path: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FederatedCallJoinInfo:
+        raw_proxy = data.get("proxied_join")
+        raw_ice = data.get("relay_ice_servers")
+        ice_tuple = (
+            tuple(dict(item) for item in raw_ice if isinstance(item, dict))
+            if isinstance(raw_ice, list | tuple)
+            else ()
+        )
+        raw_ws_path = data.get("proxied_ws_path")
         return cls(
             host_domain=str(data["host_domain"]),
             host_api_base_url=str(data["host_api_base_url"]),
-            passport=str(data["passport"]),
             dm_id=str(data["dm_id"]),
+            passport=str(data.get("passport") or ""),
+            relay_only=bool(data.get("relay_only", False)),
+            proxied_join=dict(raw_proxy) if isinstance(raw_proxy, dict) else None,
+            relay_ice_servers=ice_tuple,
+            proxied_ws_path=str(raw_ws_path) if raw_ws_path else None,
         )
 
 
@@ -1749,6 +1772,8 @@ class DmCallJoinResult:
     is_federated: bool = False
     host_domain: str | None = None
     room_snapshot: dict[str, Any] = field(default_factory=dict)
+    relay_only: bool = False
+    relay_ice_servers: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2953,6 +2978,7 @@ PHASE14_WS_EVENTS: frozenset[str] = frozenset(
 ReachabilityTier = Literal[
     "friends_only",
     "peered_servers",
+    "constellation_servers",
     "message_requests",
     "contact_card_only",
 ]
@@ -2960,6 +2986,7 @@ VALID_REACHABILITY_TIERS: frozenset[str] = frozenset(
     {
         "friends_only",
         "peered_servers",
+        "constellation_servers",
         "message_requests",
         "contact_card_only",
     }
@@ -3779,3 +3806,37 @@ def parse_phase15_ws_event(frame: Mapping[str, Any]) -> dict[str, Any] | None:
             raw_seq = payload["monotonic_seq"]
             out["monotonic_seq"] = raw_seq if _is_strict_int(raw_seq) else int(str(raw_seq))
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class JoinChannelResult:
+    """Response for ``POST /api/v1/channels/{channel_id}/join`` with optional SFrame MEK."""
+
+    livekit_url: str
+    token: str
+    room_name: str
+    expires_in_seconds: int
+    reservation_expires_in_seconds: int
+    current_key_epoch: int
+    room_snapshot: dict[str, Any]
+    mek: bytes | None = None
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        mek: bytes | None = None,
+    ) -> JoinChannelResult:
+        raw_snapshot = data.get("room_snapshot")
+        snapshot = dict(raw_snapshot) if isinstance(raw_snapshot, Mapping) else {}
+        return cls(
+            livekit_url=str(data["livekit_url"]),
+            token=str(data["token"]),
+            room_name=str(data["room_name"]),
+            expires_in_seconds=int(data["expires_in_seconds"]),
+            reservation_expires_in_seconds=int(data["reservation_expires_in_seconds"]),
+            current_key_epoch=int(data["current_key_epoch"]),
+            room_snapshot=snapshot,
+            mek=mek,
+        )

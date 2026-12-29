@@ -195,6 +195,7 @@ def test_phase14_domain_constants_and_reexports() -> None:
         {
             "friends_only",
             "peered_servers",
+            "constellation_servers",
             "message_requests",
             "contact_card_only",
         }

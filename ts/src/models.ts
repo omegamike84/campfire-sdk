@@ -794,6 +794,7 @@ export interface ServerInfo {
   home_domain?: string;
   federation_enabled?: boolean;
   dm_federation_policy?: string;
+  constellation_nexus_ids?: string[];
 }
 
 export interface WellKnownServerInfo {
@@ -803,6 +804,7 @@ export interface WellKnownServerInfo {
   pqc_suite_version: string;
   server_sig_fingerprint_sha384: string;
   federation_enabled: boolean;
+  constellation_nexus_ids?: string[];
 }
 
 export interface FederationPeer {
@@ -958,6 +960,7 @@ export interface Channel {
   theme_tag: string | null;
   is_listed?: boolean;
   is_archived?: boolean;
+  federation_access?: string;
   active_bridges?: BridgeBadge[];
 }
 
@@ -1190,6 +1193,8 @@ export interface DmThread {
   participants: DmParticipant[];
   disappearing_ttl_seconds?: number | null;
   retention_mode?: string;
+  peer_trust_tier?: "local" | "peered" | "constellation" | "lease" | "open";
+  is_peered_domain?: boolean;
 }
 
 export interface BotCommandInvocation {
@@ -1537,8 +1542,12 @@ export interface DmCallState {
 export interface FederatedCallJoinInfo {
   host_domain: string;
   host_api_base_url: string;
-  passport: string;
+  passport?: string;
   dm_id: string;
+  relay_only?: boolean;
+  proxied_join?: Record<string, unknown> | null;
+  relay_ice_servers?: IceServerConfig[];
+  proxied_ws_path?: string | null;
 }
 
 export interface DmCallAcceptResult {
@@ -1563,6 +1572,8 @@ export interface DmCallJoinResult {
   is_federated: boolean;
   host_domain: string | null;
   room_snapshot: Record<string, unknown>;
+  relay_only?: boolean;
+  relay_ice_servers?: IceServerConfig[];
 }
 
 export interface IceServerConfig {
@@ -1655,6 +1666,7 @@ export interface NotificationPreferences {
   push_enabled: boolean;
   sparks_enabled: boolean;
   campfire_lit_enabled: boolean;
+  quiet_hours_enabled?: boolean;
   quiet_hours_start: string | null;
   quiet_hours_end: string | null;
   timezone: string;
@@ -1742,6 +1754,7 @@ export function parseNotificationPreferences(
     push_enabled: Boolean(raw.push_enabled ?? false),
     sparks_enabled: Boolean(raw.notify_sparks ?? raw.sparks_enabled ?? true),
     campfire_lit_enabled: Boolean(raw.notify_campfire_lit ?? raw.campfire_lit_enabled ?? true),
+    quiet_hours_enabled: Boolean(raw.quiet_hours_enabled),
     quiet_hours_start:
       raw.quiet_hours_start !== null && raw.quiet_hours_start !== undefined
         ? String(raw.quiet_hours_start)
@@ -2586,15 +2599,59 @@ export const PHASE14_WS_EVENTS: ReadonlySet<string> = new Set([
 export type ReachabilityTier =
   | "friends_only"
   | "peered_servers"
+  | "constellation_servers"
   | "message_requests"
   | "contact_card_only";
 
 export const VALID_REACHABILITY_TIERS: ReadonlySet<string> = new Set([
   "friends_only",
   "peered_servers",
+  "constellation_servers",
   "message_requests",
   "contact_card_only",
 ]);
+
+export type DmFederationPolicy = "local_only" | "peered_only" | "constellation" | "open";
+
+export interface ConstellationHub {
+  id: string;
+  nexus_url: string;
+  nexus_id: string | null;
+  endorsed_mesh_peers_count: number;
+  active_failover_url: string | null;
+  active_failover_nexus_id: string | null;
+  send_telemetry: boolean;
+  list_publicly: boolean;
+  enable_constellation_dms: boolean;
+  has_cached_voucher: boolean;
+  voucher_expires_at: string | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateConstellationHubInput {
+  nexus_url: string;
+  send_telemetry?: boolean;
+  list_publicly?: boolean;
+  enable_constellation_dms?: boolean;
+  bootstrap?: boolean;
+}
+
+export interface UpdateConstellationHubInput {
+  send_telemetry?: boolean;
+  list_publicly?: boolean;
+  enable_constellation_dms?: boolean;
+}
+
+export interface ConstellationSyncResult {
+  synced: number;
+  failed_over: number;
+  failed_back: number;
+  delisted: number;
+  errors: string[];
+}
 
 export type FederationAccess = "local_only" | "peered_only" | "open_guests";
 

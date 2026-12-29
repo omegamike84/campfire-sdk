@@ -24,6 +24,7 @@ import httpx
 import websockets
 
 from campfire_sdk import crypto
+from campfire_sdk._phase17_wave1 import _Phase17Wave1Mixin
 from campfire_sdk.models import (
     MAX_TABLE_SLICES_PER_BATCH,
     VALID_ACTIVITY_VISIBILITIES,
@@ -586,7 +587,7 @@ def _http_to_ws_url(base_url: str) -> str:
     return f"{scheme}://{parsed.netloc}/api/v1/ws"
 
 
-class CampfireClient:
+class CampfireClient(_Phase17Wave1Mixin):
     """Async zero-knowledge REST + first-frame-auth WebSocket client for Campfire."""
 
     def __init__(
@@ -629,6 +630,7 @@ class CampfireClient:
         self._cek_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
         self._device_key_cache: OrderedDict[str, DeviceKey] = OrderedDict()
         self._dm_ratchets: dict[str, Any] = {}
+        self._pqxdh_responder: Any = None
         self._treekem_states: dict[str, Any] = {}
         self._pinned_community_root: dict[str, Any] | None = None
         self._migration_seq: int = 0
@@ -2066,6 +2068,9 @@ class CampfireClient:
             enc_aad = frame.aad
             chain_index = int(frame.header.msg_index)
             ratchet_header_dict = frame.header.to_dict()
+            pending_init = getattr(dm_ratchet, "pending_pqxdh_init", None)
+            if isinstance(pending_init, Mapping):
+                ratchet_header_dict["pqxdh_init"] = dict(pending_init)
         else:
             encrypted = crypto.encrypt_message(
                 cek=cek,
@@ -2603,6 +2608,24 @@ class CampfireClient:
         raw_ratchet_hdr = row.get("ratchet_header")
         has_ratchet = row.get("chain_index") is not None or raw_ratchet_hdr is not None
         dm_ratchet = self.get_dm_ratchet(channel_id) if has_ratchet else None
+        if (
+            has_ratchet
+            and dm_ratchet is None
+            and isinstance(raw_ratchet_hdr, Mapping)
+            and isinstance(raw_ratchet_hdr.get("pqxdh_init"), Mapping)
+            and self._pqxdh_responder is not None
+        ):
+            import inspect
+
+            init_meta = raw_ratchet_hdr["pqxdh_init"]
+            resp_dev = str(init_meta.get("resp_device_id") or "").strip().lower()
+            if resp_dev and self.device_id and resp_dev == self.device_id.strip().lower():
+                bootstrapped = self._pqxdh_responder(channel_id, init_meta)
+                if inspect.isawaitable(bootstrapped):
+                    bootstrapped = await bootstrapped
+                if bootstrapped is not None:
+                    self.set_dm_ratchet(channel_id, bootstrapped)
+                    dm_ratchet = bootstrapped
         if has_ratchet and (dm_ratchet is None or not isinstance(raw_ratchet_hdr, Mapping)):
             raise crypto.CampfireCryptoError(
                 f"unsupported_ratchet_envelope: message {msg_id} uses Phase 14.5 ratchet headers"
@@ -2803,6 +2826,16 @@ class CampfireClient:
             participants=participants,
             disappearing_ttl_seconds=r.get("disappearing_ttl_seconds"),
             retention_mode=str(r.get("retention_mode") or "archive"),
+            peer_trust_tier=(
+                str(r["peer_trust_tier"])
+                if isinstance(r.get("peer_trust_tier"), str)
+                else None
+            ),
+            is_peered_domain=(
+                r["is_peered_domain"]
+                if isinstance(r.get("is_peered_domain"), bool)
+                else None
+            ),
         )
 
     async def list_dms(self) -> list[DmThread]:
@@ -2893,16 +2926,24 @@ class CampfireClient:
             for r in rows
         ]
 
-    async def send_friend_request(self, handle: str) -> dict[str, Any]:
-        """Send a friend request to a local ``username`` or federated ``username@domain``."""
+    async def send_friend_request(
+        self, handle: str, *, intro_token: str | None = None
+    ) -> dict[str, Any]:
+        """Send a friend request to a handle or ``campfire://contact/...`` URI."""
+        raw = handle.strip()
+        parsed_intro: str | None = None
+        if raw.lower().startswith("campfire://contact/"):
+            parsed_cc = crypto.parse_contact_card_uri(raw)
+            norm_handle = parsed_cc.handle.strip().lower()
+            parsed_intro = parsed_cc.intro_token.strip() or None
+        else:
+            norm_handle = raw.lower()
+        eff_intro = (intro_token.strip() if intro_token else None) or parsed_intro
+        body: dict[str, Any] = {"handle": norm_handle}
+        if eff_intro:
+            body["intro_token"] = eff_intro
         return dict(
-            (
-                await self._request(
-                    "POST",
-                    "/api/v1/friends/request",
-                    json_body={"handle": handle.strip().lower()},
-                )
-            ).json()
+            (await self._request("POST", "/api/v1/friends/request", json_body=body)).json()
         )
 
     # ------------------------------------------------------------------
@@ -3517,39 +3558,73 @@ class CampfireClient:
         For federated calls, exchanges ``federated_join.passport`` against an isolated
         host client so the home server's bearer token is NEVER sent cross-origin.
         """
+        relay_only = False
+        relay_ice_servers: tuple[dict[str, Any], ...] = ()
         if federated_join is not None:
             if federated_join.dm_id.strip().lower() != dm_id.strip().lower():
                 raise CampfireClientError(
                     "federated_join.dm_id does not match requested dm_id"
                 )
-            host_base = self._validate_cross_origin_host_url(
-                federated_join.host_api_base_url,
-                federated_join.host_domain,
-                allow_loopback_http=allow_loopback_http,
-                allowlist_hosts=allowlist_hosts,
-            )
-            # Strict cross-origin isolation: fresh client with zero home credentials.
-            host_client = CampfireClient(
-                host_base,
-                tofu_store=self.tofu,
-                transport=host_transport,
-            )
-            try:
-                await host_client.exchange_guest_passport(
-                    federated_join.passport,
-                    apply_token=True,
-                )
-                data = (
-                    await host_client._request(
-                        "POST",
-                        f"/api/v1/channels/{quote(federated_join.dm_id, safe='')}/join",
+            if federated_join.relay_only or federated_join.proxied_join is not None:
+                data = dict(federated_join.proxied_join or {})
+                ws_path = str(
+                    federated_join.proxied_ws_path or data.get("proxied_ws_path") or ""
+                ).strip()
+                if not ws_path.startswith("/api/v1/dms/") or ".." in ws_path.split("/"):
+                    raise CampfireClientError(
+                        "Relayed federated DM call join missing valid proxied_ws_path"
                     )
-                ).json()
-            finally:
-                await host_client.close()
-            target_dm_id = federated_join.dm_id
-            is_fed = True
-            host_domain: str | None = federated_join.host_domain.strip().lower()
+                base_url = self.base_url.rstrip("/")
+                if base_url.startswith("https://"):
+                    ws_base = "wss://" + base_url[len("https://") :]
+                elif base_url.startswith("http://"):
+                    ws_base = "ws://" + base_url[len("http://") :]
+                else:
+                    raise CampfireClientError(
+                        "Unsupported home server base_url scheme for WS relay"
+                    )
+                data["livekit_url"] = f"{ws_base}{ws_path}"
+                target_dm_id = federated_join.dm_id
+                is_fed = True
+                host_domain = federated_join.host_domain.strip().lower()
+                relay_only = True
+                raw_ice = (
+                    federated_join.relay_ice_servers
+                    or data.get("relay_ice_servers")
+                    or ()
+                )
+                relay_ice_servers = tuple(
+                    dict(entry) for entry in raw_ice if isinstance(entry, dict)
+                )
+            else:
+                host_base = self._validate_cross_origin_host_url(
+                    federated_join.host_api_base_url,
+                    federated_join.host_domain,
+                    allow_loopback_http=allow_loopback_http,
+                    allowlist_hosts=allowlist_hosts,
+                )
+                # Strict cross-origin isolation: fresh client with zero home credentials.
+                host_client = CampfireClient(
+                    host_base,
+                    tofu_store=self.tofu,
+                    transport=host_transport,
+                )
+                try:
+                    await host_client.exchange_guest_passport(
+                        federated_join.passport,
+                        apply_token=True,
+                    )
+                    data = (
+                        await host_client._request(
+                            "POST",
+                            f"/api/v1/channels/{quote(federated_join.dm_id, safe='')}/join",
+                        )
+                    ).json()
+                finally:
+                    await host_client.close()
+                target_dm_id = federated_join.dm_id
+                is_fed = True
+                host_domain = federated_join.host_domain.strip().lower()
         else:
             data = (
                 await self._request("POST", f"/api/v1/channels/{quote(dm_id, safe='')}/join")
@@ -3557,6 +3632,12 @@ class CampfireClient:
             target_dm_id = dm_id
             is_fed = False
             host_domain = None
+            relay_only = bool(data.get("relay_only", False))
+            raw_ice = data.get("relay_ice_servers") or ()
+            if isinstance(raw_ice, list | tuple):
+                relay_ice_servers = tuple(
+                    dict(entry) for entry in raw_ice if isinstance(entry, dict)
+                )
 
         current_epoch = int(data["current_key_epoch"])
         mek_epoch = epoch if epoch is not None else current_epoch
@@ -3581,6 +3662,8 @@ class CampfireClient:
             room_snapshot=(
                 dict(data["room_snapshot"]) if isinstance(data.get("room_snapshot"), dict) else {}
             ),
+            relay_only=relay_only,
+            relay_ice_servers=relay_ice_servers,
         )
 
     async def start_stream(
@@ -5876,6 +5959,10 @@ class CampfireClient:
     def set_dm_ratchet(self, channel_id: str, ratchet: Any) -> None:
         """Attach an active ``SpqrDoubleRatchet`` session for a 1:1 DM."""
         self._dm_ratchets[channel_id.strip().lower()] = ratchet
+
+    def set_pqxdh_responder(self, handler: Any) -> None:
+        """Register an optional responder callback for session-opening ``pqxdh_init`` headers."""
+        self._pqxdh_responder = handler
 
     def get_dm_ratchet(self, channel_id: str) -> Any | None:
         return self._dm_ratchets.get(channel_id.strip().lower())

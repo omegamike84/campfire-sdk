@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main, dev]
@@ -11,12 +14,38 @@ jobs:
     name: TypeScript SDK (Node 24)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
       - name: Run TypeScript SDK tests & PQC vectors
-        run: cd ts && node --test test/*.test.ts
+        run: cd ts && npm test
+
+  rust-tauri-core:
+    name: Rust Tauri Core (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Linux build dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libasound2-dev \
+            libssl-dev \
+            pkg-config \
+            cmake
+      - name: Setup NASM for Windows
+        if: matrix.os == 'windows-latest'
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Run campfire-tauri-core tests
+        run: cargo test --locked --manifest-path rust/campfire-tauri-core/Cargo.toml
 
   python:
     name: Python SDK (OpenSSL 3.5+)
@@ -24,7 +53,7 @@ jobs:
     container:
       image: python:3.12-slim-trixie
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install SDK and test dependencies
         run: pip install --no-cache-dir -e "./python[dev]" ruff
       - name: Lint Python SDK and examples

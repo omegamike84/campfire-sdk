@@ -1,0 +1,526 @@
+//! Native Linux audio output (speaker) detection and per-app stream routing.
+//!
+//! WebKitGTK (GStreamer) exposes microphones and cameras via
+//! `navigator.mediaDevices.enumerateDevices()`, but does not populate
+//! `audiooutput` sinks or route them via `setSinkId`. On Linux desktops running
+//! PipeWire (`pipewire-pulse`) or PulseAudio, this module discovers real output
+//! sinks via `pactl` (with `pw-dump` fallback) and moves only this app's own
+//! playback streams (`sink-inputs` owned by `campfire-pager` or its
+//! `WebKitWebProcess` children) to the selected sink.
+
+use serde::Serialize;
+#[cfg(any(target_os = "linux", test))]
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AudioOutputDeviceDto {
+    pub id: String,
+    pub label: String,
+    pub is_default: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_safe_sink_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'+' | b'=' | b'-'))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_json_sinks(raw: &str, default_sink: Option<&str>) -> Result<Vec<AudioOutputDeviceDto>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid pactl JSON: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "Expected JSON array from pactl list sinks".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !is_safe_sink_name(name) {
+            continue;
+        }
+        let props = item.get("properties");
+        let label = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                props
+                    .and_then(|p| p.get("device.description"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                props
+                    .and_then(|p| p.get("node.description"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(name)
+            .trim()
+            .to_string();
+        out.push(AudioOutputDeviceDto {
+            id: name.to_string(),
+            label,
+            is_default: default_sink.map(|d| d == name).unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_text_sinks(raw: &str, default_sink: Option<&str>) -> Vec<AudioOutputDeviceDto> {
+    let mut out = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_desc: Option<String> = None;
+
+    let flush = |out: &mut Vec<AudioOutputDeviceDto>,
+                 name_opt: &mut Option<String>,
+                 desc_opt: &mut Option<String>| {
+        if let Some(name) = name_opt.take() {
+            let desc = desc_opt.take().filter(|s| !s.is_empty());
+            if is_safe_sink_name(&name) {
+                out.push(AudioOutputDeviceDto {
+                    is_default: default_sink.map(|d| d == name).unwrap_or(false),
+                    label: desc.unwrap_or_else(|| name.clone()),
+                    id: name,
+                });
+            }
+        } else {
+            desc_opt.take();
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Sink #") {
+            flush(&mut out, &mut cur_name, &mut cur_desc);
+        } else if let Some(rest) = trimmed.strip_prefix("Name:") {
+            if cur_name.is_none() {
+                let name = rest.trim();
+                if !name.is_empty() {
+                    cur_name = Some(name.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Description:") {
+            if cur_desc.is_none() {
+                let desc = rest.trim();
+                if !desc.is_empty() {
+                    cur_desc = Some(desc.to_string());
+                }
+            }
+        }
+    }
+    flush(&mut out, &mut cur_name, &mut cur_desc);
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pw_dump_sinks(raw: &str) -> Result<Vec<AudioOutputDeviceDto>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid pw-dump JSON: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "Expected JSON array from pw-dump".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        if item.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(props) = item.get("info").and_then(|i| i.get("props")) else {
+            continue;
+        };
+        if props.get("media.class").and_then(|v| v.as_str()) != Some("Audio/Sink") {
+            continue;
+        }
+        let Some(name) = props.get("node.name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !is_safe_sink_name(name) {
+            continue;
+        }
+        let label = props
+            .get("node.description")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                props
+                    .get("node.nick")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(name)
+            .trim()
+            .to_string();
+        out.push(AudioOutputDeviceDto {
+            id: name.to_string(),
+            label,
+            is_default: false,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_sink_inputs_for_pids(raw: &str, pids: &HashSet<u32>) -> Vec<u32> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(index) = item.get("index").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
+        let pid_val = item.get("properties").and_then(|p| p.get("application.process.id"));
+        let pid = match pid_val {
+            Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+            Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().ok(),
+            _ => None,
+        };
+        if let Some(p) = pid {
+            if pids.contains(&p) {
+                out.push(index);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_text_sink_inputs_for_pids(raw: &str, pids: &HashSet<u32>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur_idx: Option<u32> = None;
+    let mut cur_pid: Option<u32> = None;
+
+    let flush = |out: &mut Vec<u32>, idx_opt: &mut Option<u32>, pid_opt: &mut Option<u32>| {
+        if let (Some(idx), Some(pid)) = (idx_opt.take(), pid_opt.take()) {
+            if pids.contains(&pid) {
+                out.push(idx);
+            }
+        } else {
+            idx_opt.take();
+            pid_opt.take();
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            flush(&mut out, &mut cur_idx, &mut cur_pid);
+            cur_idx = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = trimmed.strip_prefix("application.process.id =") {
+            let cleaned = rest.trim().trim_matches('"');
+            cur_pid = cleaned.parse::<u32>().ok();
+        }
+    }
+    flush(&mut out, &mut cur_idx, &mut cur_pid);
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn dedupe_and_disambiguate(sinks: Vec<AudioOutputDeviceDto>) -> Vec<AudioOutputDeviceDto> {
+    let mut seen_ids = HashSet::new();
+    let mut unique = Vec::new();
+    for s in sinks {
+        if seen_ids.insert(s.id.clone()) {
+            unique.push(s);
+        }
+    }
+    let mut label_counts = std::collections::HashMap::<String, usize>::new();
+    for s in &unique {
+        *label_counts.entry(s.label.clone()).or_insert(0) += 1;
+    }
+    for s in &mut unique {
+        if label_counts.get(&s.label).copied().unwrap_or(0) > 1 {
+            s.label = format!("{} ({})", s.label, s.id);
+        }
+    }
+    unique
+}
+
+#[cfg(target_os = "linux")]
+fn run_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn get_default_sink_name() -> Option<String> {
+    let raw = run_cmd_stdout("pactl", &["get-default-sink"])?;
+    let name = raw.trim();
+    if is_safe_sink_name(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux_output_sinks() -> Vec<AudioOutputDeviceDto> {
+    let default_sink = get_default_sink_name();
+    if let Some(json) = run_cmd_stdout("pactl", &["-f", "json", "list", "sinks"]) {
+        if let Ok(sinks) = parse_pactl_json_sinks(&json, default_sink.as_deref()) {
+            if !sinks.is_empty() {
+                return dedupe_and_disambiguate(sinks);
+            }
+        }
+    }
+    if let Some(text) = run_cmd_stdout("pactl", &["list", "sinks"]) {
+        let sinks = parse_pactl_text_sinks(&text, default_sink.as_deref());
+        if !sinks.is_empty() {
+            return dedupe_and_disambiguate(sinks);
+        }
+    }
+    if let Some(pw) = run_cmd_stdout("pw-dump", &[]) {
+        if let Ok(sinks) = parse_pw_dump_sinks(&pw) {
+            if !sinks.is_empty() {
+                return dedupe_and_disambiguate(sinks);
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_process_tree_pids(root_pid: u32) -> HashSet<u32> {
+    let mut children_map = std::collections::HashMap::<u32, Vec<u32>>::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let stat_path = entry.path().join("stat");
+            let Ok(stat) = std::fs::read_to_string(stat_path) else {
+                continue;
+            };
+            // Process comm may contain spaces or parentheses; parse after the final ')'.
+            let Some(close_idx) = stat.rfind(')') else {
+                continue;
+            };
+            let mut fields = stat[close_idx + 1..].split_whitespace();
+            let _state = fields.next();
+            if let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) {
+                children_map.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    let mut result = HashSet::new();
+    let mut stack = vec![root_pid];
+    while let Some(pid) = stack.pop() {
+        if result.insert(pid) {
+            if let Some(kids) = children_map.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_output_sink(label_or_id: &str) -> Result<usize, String> {
+    let requested = label_or_id.trim();
+    let target_sink = if requested.is_empty() || requested.eq_ignore_ascii_case("default") {
+        get_default_sink_name().ok_or_else(|| "Could not determine system default output sink".to_string())?
+    } else {
+        let sinks = list_linux_output_sinks();
+        if let Some(found) = sinks.iter().find(|s| s.id == requested || s.label == requested) {
+            found.id.clone()
+        } else if is_safe_sink_name(requested) {
+            return Err(format!("Output device not found: {requested}"));
+        } else {
+            return Err("Invalid audio output device identifier".to_string());
+        }
+    };
+    if !is_safe_sink_name(&target_sink) {
+        return Err("Invalid target sink name".to_string());
+    }
+
+    let pids = collect_process_tree_pids(std::process::id());
+    let sink_inputs = if let Some(json) = run_cmd_stdout("pactl", &["-f", "json", "list", "sink-inputs"]) {
+        parse_pactl_sink_inputs_for_pids(&json, &pids)
+    } else if let Some(text) = run_cmd_stdout("pactl", &["list", "sink-inputs"]) {
+        parse_pactl_text_sink_inputs_for_pids(&text, &pids)
+    } else {
+        return Ok(0);
+    };
+
+    let mut moved = 0usize;
+    for idx in sink_inputs {
+        let idx_str = idx.to_string();
+        if let Ok(status) = std::process::Command::new("pactl")
+            .args(["move-sink-input", &idx_str, &target_sink])
+            .status()
+        {
+            if status.success() {
+                moved += 1;
+            }
+        }
+    }
+    Ok(moved)
+}
+
+#[tauri::command]
+pub async fn media_list_output_devices(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<AudioOutputDeviceDto>, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(list_linux_output_sinks)
+            .await
+            .map_err(|e| format!("Audio device scan failed: {e}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn media_apply_output_device(
+    window: tauri::WebviewWindow,
+    label_or_id: String,
+) -> Result<usize, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || apply_linux_output_sink(&label_or_id))
+            .await
+            .map_err(|e| format!("Audio output switch failed: {e}"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = label_or_id;
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pactl_json_sinks_and_marks_default() {
+        let raw = r#"[
+          {
+            "name": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+            "description": "Built-in Audio Analog Stereo",
+            "properties": { "device.description": "Fallback Desc" }
+          },
+          {
+            "name": "alsa_output.usb-Headset-00.analog-stereo",
+            "description": "",
+            "properties": { "device.description": "USB Gaming Headset" }
+          },
+          {
+            "name": "--bad-flag",
+            "description": "Rejected"
+          }
+        ]"#;
+        let sinks = parse_pactl_json_sinks(raw, Some("alsa_output.usb-Headset-00.analog-stereo")).unwrap();
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(sinks[0].label, "Built-in Audio Analog Stereo");
+        assert!(!sinks[0].is_default);
+        assert_eq!(sinks[1].label, "USB Gaming Headset");
+        assert!(sinks[1].is_default);
+    }
+
+    #[test]
+    fn parses_pactl_text_sinks_fallback() {
+        let raw = "\
+Sink #42
+\tState: SUSPENDED
+\tName: alsa_output.pci-0000_01_00.1.hdmi-stereo
+\tDescription: HDMI / DisplayPort
+Sink #43
+\tName: bluez_output.AA_BB_CC.a2dp-sink
+\tDescription: Wireless Headphones
+";
+        let sinks = parse_pactl_text_sinks(raw, Some("bluez_output.AA_BB_CC.a2dp-sink"));
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(sinks[0].id, "alsa_output.pci-0000_01_00.1.hdmi-stereo");
+        assert_eq!(sinks[0].label, "HDMI / DisplayPort");
+        assert!(!sinks[0].is_default);
+        assert_eq!(sinks[1].id, "bluez_output.AA_BB_CC.a2dp-sink");
+        assert!(sinks[1].is_default);
+    }
+
+    #[test]
+    fn parses_pw_dump_audio_sinks_only() {
+        let raw = r#"[
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Sink",
+                "node.name": "alsa_output.desk",
+                "node.description": "Desk Speakers"
+              }
+            }
+          },
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Source",
+                "node.name": "alsa_input.mic",
+                "node.description": "Desk Mic"
+              }
+            }
+          }
+        ]"#;
+        let sinks = parse_pw_dump_sinks(raw).unwrap();
+        assert_eq!(sinks.len(), 1);
+        assert_eq!(sinks[0].id, "alsa_output.desk");
+        assert_eq!(sinks[0].label, "Desk Speakers");
+    }
+
+    #[test]
+    fn filters_sink_inputs_by_process_tree_pids() {
+        let mut pids = HashSet::new();
+        pids.insert(1001);
+        pids.insert(1002);
+
+        let json_raw = r#"[
+          { "index": 11, "properties": { "application.process.id": "1002" } },
+          { "index": 12, "properties": { "application.process.id": 1001 } },
+          { "index": 13, "properties": { "application.process.id": "9999" } }
+        ]"#;
+        assert_eq!(parse_pactl_sink_inputs_for_pids(json_raw, &pids), vec![11, 12]);
+
+        let text_raw = "\
+Sink Input #21
+\tProperties:
+\t\tapplication.process.id = \"9999\"
+Sink Input #22
+\tProperties:
+\t\tapplication.process.id = \"1002\"
+";
+        assert_eq!(parse_pactl_text_sink_inputs_for_pids(text_raw, &pids), vec![22]);
+    }
+
+    #[test]
+    fn rejects_unsafe_sink_names() {
+        assert!(is_safe_sink_name("alsa_output.pci-0000_00_1f.3.analog-stereo"));
+        assert!(is_safe_sink_name("bluez_output.AA:BB:CC:DD.a2dp-sink"));
+        assert!(!is_safe_sink_name(""));
+        assert!(!is_safe_sink_name("-r"));
+        assert!(!is_safe_sink_name("sink;rm -rf /"));
+        assert!(!is_safe_sink_name("sink with spaces"));
+    }
+}

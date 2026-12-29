@@ -1,6 +1,6 @@
 """Campfire open-source E2EE Client & Bot SDK (Apache-2.0)."""
 
-from campfire_sdk import bip39, bridge, cfcart, crypto, keeper, ratchet, scale_pq
+from campfire_sdk import bip39, bridge, cfcart, constellation, crypto, keeper, ratchet, scale_pq
 from campfire_sdk.bot import BotContext, CampfireBot, parse_slash_text
 from campfire_sdk.cfcart import (
     CFCART_ALLOWED_CAPABILITIES,
@@ -38,6 +38,21 @@ from campfire_sdk.client import (
     TofuPinStore,
     load_or_generate_bot_keys,
     validate_ws_url,
+)
+from campfire_sdk.constellation import (
+    CONSTELLATION_MESH_SYNC_SIG_DOMAIN,
+    CONSTELLATION_ROSTER_SIG_DOMAIN,
+    CONSTELLATION_VOUCHER_SIG_DOMAIN,
+    MAX_CONSTELLATION_HUBS,
+    MAX_CONSTELLATION_VOUCHER_TTL_SECONDS,
+    MAX_MESH_ROSTER_PEERS,
+    MAX_MESH_ROSTER_TTL_SECONDS,
+    ConstellationVerificationError,
+    is_non_peered_federated_dm,
+    select_safe_ice_config,
+    verify_constellation_mesh_roster,
+    verify_constellation_voucher,
+    verify_mesh_sync_payload,
 )
 from campfire_sdk.crypto import (
     ALLOWED_REPLICATION_ENTRY_TYPES,
@@ -160,6 +175,7 @@ from campfire_sdk.models import (
     PHASE14_WS_EVENTS,
     PHASE15_WS_EVENTS,
     PHASE145_WS_EVENTS,
+    PHASE165_WS_EVENTS,
     TABLETOP_WS_EVENTS,
     TOY_ACTIONS,
     TOY_IDS,
@@ -241,6 +257,7 @@ from campfire_sdk.models import (
     HearthStatus,
     HearthTrace,
     IceServerConfig,
+    JoinChannelResult,
     KeeperStatus,
     ListedRoomSummary,
     LitChannel,
@@ -259,6 +276,7 @@ from campfire_sdk.models import (
     Phase14WsEventType,
     Phase15WsEventType,
     Phase145WsEventType,
+    Phase165WsEventType,
     PortalBinding,
     PresencePosture,
     PresenceStatus,
@@ -303,8 +321,6 @@ from campfire_sdk.models import (
     parse_phase15_ws_event,
     parse_phase145_ws_event,
     parse_phase165_ws_event,
-    PHASE165_WS_EVENTS,
-    Phase165WsEventType,
     parse_tabletop_ws_event,
     resolve_archived_origin,
     resolve_bridged_author,
@@ -567,6 +583,7 @@ __all__ = [
     "HearthStatus",
     "HearthTrace",
     "IceServerConfig",
+    "JoinChannelResult",
     "ImportSummary",
     "ListedRoomSummary",
     "LitChannel",
@@ -752,4 +769,18 @@ __all__ = [
     "verify_merkle_envelope_batch",
     "verify_merkle_envelope_proof",
     "verify_treekem_commit_sig",
+    "constellation",
+    "CONSTELLATION_VOUCHER_SIG_DOMAIN",
+    "CONSTELLATION_ROSTER_SIG_DOMAIN",
+    "CONSTELLATION_MESH_SYNC_SIG_DOMAIN",
+    "MAX_CONSTELLATION_VOUCHER_TTL_SECONDS",
+    "MAX_MESH_ROSTER_TTL_SECONDS",
+    "MAX_MESH_ROSTER_PEERS",
+    "MAX_CONSTELLATION_HUBS",
+    "ConstellationVerificationError",
+    "is_non_peered_federated_dm",
+    "select_safe_ice_config",
+    "verify_constellation_voucher",
+    "verify_constellation_mesh_roster",
+    "verify_mesh_sync_payload",
 ]
