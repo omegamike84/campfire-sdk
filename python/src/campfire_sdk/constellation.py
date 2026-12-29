@@ -21,6 +21,7 @@ from campfire_sdk.crypto import (
 CONSTELLATION_VOUCHER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-voucher-v1|"
 CONSTELLATION_ROSTER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-roster-v1|"
 CONSTELLATION_MESH_SYNC_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-mesh-sync-v1|"
+CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-locator-v1|"
 
 MAX_CONSTELLATION_VOUCHER_TTL_SECONDS: Final[int] = 43200
 MAX_MESH_ROSTER_TTL_SECONDS: Final[int] = 7 * 86400
@@ -220,6 +221,61 @@ def verify_mesh_sync_payload(
             "Invalid ConstellationMeshSyncPayload hybrid signature"
         )
     return payload
+
+
+def verify_locator_attestation(
+    envelope: dict[str, Any],
+    *,
+    now: int,
+    max_clock_skew_seconds: int = 300,
+) -> dict[str, Any]:
+    """Verify a PQ-signed server locator attestation envelope."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(envelope, dict):
+        raise ConstellationVerificationError("Locator attestation envelope must be an object")
+    att = envelope.get("attestation")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(att, dict) or att.get("v") != 1:
+        raise ConstellationVerificationError("Unsupported locator attestation payload")
+    domain = att.get("domain")
+    if not isinstance(domain, str) or not domain.strip():
+        raise ConstellationVerificationError("Locator attestation domain must be non-empty")
+    norm_domain = domain.strip().lower().rstrip(".")
+    api_url = _norm_url(att.get("api_base_url"), "attestation.api_base_url")
+    host = (urlsplit(api_url).hostname or "").strip().lower().rstrip(".")
+    if not host or (host != norm_domain and not host.endswith(f".{norm_domain}")):
+        raise ConstellationVerificationError("Locator attestation api_base_url host mismatch")
+    cid = att.get("community_id")
+    if cid is not None and (not isinstance(cid, str) or not _HEX96_RE.fullmatch(cid)):
+        raise ConstellationVerificationError("Invalid locator attestation community_id")
+    pub_raw = _decode_exact(
+        att.get("server_sig_pub"), HYBRID_SIG_PUB_LEN, "attestation.server_sig_pub"
+    )
+    fp = att.get("server_sig_fingerprint_sha384")
+    if not isinstance(fp, str) or not _HEX96_RE.fullmatch(fp):
+        raise ConstellationVerificationError("Invalid locator attestation fingerprint")
+    if sig_fingerprint_sha384(pub_raw).hex() != fp:
+        raise ConstellationVerificationError("Locator attestation pubkey mismatch")
+    issued_at = att.get("issued_at")
+    expires_at = att.get("expires_at")
+    if not isinstance(issued_at, int) or isinstance(issued_at, bool):
+        raise ConstellationVerificationError("attestation.issued_at must be an integer")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise ConstellationVerificationError("attestation.expires_at must be an integer")
+    if expires_at <= issued_at or expires_at - issued_at > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS:
+        raise ConstellationVerificationError("Invalid locator attestation TTL bounds")
+    if issued_at > now + max_clock_skew_seconds or expires_at < now - max_clock_skew_seconds:
+        raise ConstellationVerificationError("Locator attestation expired or not yet valid")
+    sig_bytes = _decode_exact(sig_b64, HYBRID_SIG_LEN, "attestation.signature")
+    if not sig_verify(
+        pub_raw,
+        canonical_json_compact_ascii(att),
+        sig_bytes,
+        domain_prefix=CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
+    ):
+        raise ConstellationVerificationError("Invalid locator attestation hybrid signature")
+    return att
 
 
 def is_non_peered_federated_dm(dm: dict[str, Any] | Any) -> bool:

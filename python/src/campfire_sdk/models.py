@@ -1106,6 +1106,7 @@ class ServerInfo:
     home_domain: str = "campfire.local"
     federation_enabled: bool = False
     dm_federation_policy: str = "peered_only"
+    constellation_nexus_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1116,6 +1117,7 @@ class WellKnownServerInfo:
     pqc_suite_version: str
     server_sig_fingerprint_sha384: str
     federation_enabled: bool
+    constellation_nexus_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

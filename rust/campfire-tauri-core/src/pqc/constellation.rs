@@ -11,6 +11,8 @@ use std::collections::HashSet;
 pub const CONSTELLATION_VOUCHER_SIG_DOMAIN: &[u8] = b"campfire-constellation-voucher-v1|";
 pub const CONSTELLATION_ROSTER_SIG_DOMAIN: &[u8] = b"campfire-constellation-roster-v1|";
 pub const CONSTELLATION_MESH_SYNC_SIG_DOMAIN: &[u8] = b"campfire-constellation-mesh-sync-v1|";
+pub const CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN: &[u8] =
+    b"campfire-constellation-locator-v1|";
 
 pub const MAX_CONSTELLATION_VOUCHER_TTL_SECONDS: i64 = 43200;
 pub const MAX_MESH_ROSTER_TTL_SECONDS: i64 = 7 * 86400;
@@ -345,4 +347,84 @@ pub fn verify_mesh_sync_payload(
         return Err("Invalid ConstellationMeshSyncPayload hybrid signature".into());
     }
     Ok(payload.clone())
+}
+
+pub fn verify_locator_attestation(
+    envelope: &Value,
+    now: i64,
+    max_clock_skew_seconds: i64,
+) -> Result<Value, String> {
+    let env = envelope
+        .as_object()
+        .ok_or("Locator attestation envelope must be an object")?;
+    let att = env
+        .get("attestation")
+        .ok_or("Locator attestation payload missing")?;
+    let amap = att
+        .as_object()
+        .ok_or("Locator attestation payload must be an object")?;
+    if amap.get("v").and_then(Value::as_i64) != Some(1) {
+        return Err("Unsupported locator attestation version".into());
+    }
+    let domain = amap
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or("Locator attestation domain must be non-empty")?;
+    let api_url = amap
+        .get("api_base_url")
+        .and_then(Value::as_str)
+        .ok_or("Invalid attestation.api_base_url")?;
+    if !is_http_url(api_url) {
+        return Err("attestation.api_base_url must be http(s)".into());
+    }
+    let parsed_host = url::Url::parse(api_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+        .unwrap_or_default();
+    if parsed_host.is_empty()
+        || (parsed_host != domain && !parsed_host.ends_with(&format!(".{domain}")))
+    {
+        return Err("Locator attestation api_base_url host mismatch".into());
+    }
+    let pub_val = amap
+        .get("server_sig_pub")
+        .ok_or("Missing attestation.server_sig_pub")?;
+    let pub_bytes = decode_b64_exact(pub_val, HYBRID_SIG_PUB_LEN, "attestation.server_sig_pub")?;
+    let fp = amap
+        .get("server_sig_fingerprint_sha384")
+        .and_then(Value::as_str)
+        .ok_or("Invalid attestation.server_sig_fingerprint_sha384")?;
+    if !is_hex96(fp) || fp != hex::encode(sha384_bytes(&pub_bytes)) {
+        return Err("Locator attestation pubkey does not match fingerprint".into());
+    }
+    let issued_at = amap
+        .get("issued_at")
+        .and_then(Value::as_i64)
+        .ok_or("attestation.issued_at must be an integer")?;
+    let expires_at = amap
+        .get("expires_at")
+        .and_then(Value::as_i64)
+        .ok_or("attestation.expires_at must be an integer")?;
+    if expires_at <= issued_at || expires_at - issued_at > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS {
+        return Err("Invalid locator attestation TTL bounds".into());
+    }
+    if issued_at > now + max_clock_skew_seconds || expires_at < now - max_clock_skew_seconds {
+        return Err("Locator attestation expired or not yet valid".into());
+    }
+    let sig_val = env
+        .get("signature")
+        .ok_or("Missing attestation.signature")?;
+    let sig_bytes = decode_b64_exact(sig_val, HYBRID_SIG_LEN, "attestation.signature")?;
+    let msg = canonical_json_compact_ascii(att)?;
+    if !hybrid_verify(
+        &pub_bytes,
+        CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
+        &msg,
+        &sig_bytes,
+    ) {
+        return Err("Invalid locator attestation hybrid signature".into());
+    }
+    Ok(att.clone())
 }

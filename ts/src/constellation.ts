@@ -10,6 +10,9 @@ import { b64Decode, hexEncode, utf8Encode } from "./bytes.ts";
 export const CONSTELLATION_VOUCHER_SIG_DOMAIN = utf8Encode("campfire-constellation-voucher-v1|");
 export const CONSTELLATION_ROSTER_SIG_DOMAIN = utf8Encode("campfire-constellation-roster-v1|");
 export const CONSTELLATION_MESH_SYNC_SIG_DOMAIN = utf8Encode("campfire-constellation-mesh-sync-v1|");
+export const CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN = utf8Encode(
+  "campfire-constellation-locator-v1|",
+);
 
 export const MAX_CONSTELLATION_VOUCHER_TTL_SECONDS = 43200;
 export const MAX_MESH_ROSTER_TTL_SECONDS = 7 * 86400;
@@ -323,6 +326,69 @@ export async function verifyMeshSyncPayload(
     throw new ConstellationVerificationError("Invalid ConstellationMeshSyncPayload hybrid signature");
   }
   return payload;
+}
+
+export async function verifyLocatorAttestation(
+  envelope: Record<string, any>,
+  deps: ConstellationCryptoDeps,
+  options: { now: number; maxClockSkewSeconds?: number },
+): Promise<Record<string, any>> {
+  const skew = options.maxClockSkewSeconds ?? 300;
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    throw new ConstellationVerificationError("Locator attestation envelope must be an object");
+  }
+  const att = envelope.attestation;
+  if (!att || typeof att !== "object" || Array.isArray(att) || att.v !== 1) {
+    throw new ConstellationVerificationError("Unsupported locator attestation payload");
+  }
+  const domain = typeof att.domain === "string" ? att.domain.trim().toLowerCase().replace(/\.$/, "") : "";
+  if (!domain) {
+    throw new ConstellationVerificationError("Locator attestation domain must be non-empty");
+  }
+  const apiUrl = normUrl(att.api_base_url, "attestation.api_base_url");
+  let host = "";
+  try {
+    host = new URL(apiUrl).hostname.trim().toLowerCase().replace(/\.$/, "");
+  } catch {
+    throw new ConstellationVerificationError("Invalid attestation.api_base_url");
+  }
+  if (!host || (host !== domain && !host.endsWith(`.${domain}`))) {
+    throw new ConstellationVerificationError("Locator attestation api_base_url host mismatch");
+  }
+  const cid = att.community_id;
+  if (cid !== null && cid !== undefined && (typeof cid !== "string" || !HEX96_RE.test(cid))) {
+    throw new ConstellationVerificationError("Invalid locator attestation community_id");
+  }
+  const pubBytes = decodeExact(att.server_sig_pub, HYBRID_SIG_PUB_LEN_CONSTELLATION, "attestation.server_sig_pub");
+  const fp = att.server_sig_fingerprint_sha384;
+  if (typeof fp !== "string" || !HEX96_RE.test(fp)) {
+    throw new ConstellationVerificationError("Invalid locator attestation fingerprint");
+  }
+  if ((await deps.sha384Hex(pubBytes)).toLowerCase() !== fp) {
+    throw new ConstellationVerificationError("Locator attestation pubkey mismatch");
+  }
+  const issuedAt = att.issued_at;
+  const expiresAt = att.expires_at;
+  if (!isStrictInt(issuedAt) || !isStrictInt(expiresAt)) {
+    throw new ConstellationVerificationError("attestation timestamps must be integers");
+  }
+  if (expiresAt <= issuedAt || expiresAt - issuedAt > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS) {
+    throw new ConstellationVerificationError("Invalid locator attestation TTL bounds");
+  }
+  if (issuedAt > options.now + skew || expiresAt < options.now - skew) {
+    throw new ConstellationVerificationError("Locator attestation expired or not yet valid");
+  }
+  const sigBytes = decodeExact(envelope.signature, HYBRID_SIG_LEN_CONSTELLATION, "attestation.signature");
+  const ok = await deps.verifyHybridSignature(
+    pubBytes,
+    canonicalJsonCompactAscii(att),
+    sigBytes,
+    CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
+  );
+  if (!ok) {
+    throw new ConstellationVerificationError("Invalid locator attestation hybrid signature");
+  }
+  return att;
 }
 
 export type DmTrustTier = "local" | "peered" | "constellation" | "lease" | "open";

@@ -794,6 +794,7 @@ export interface ServerInfo {
   home_domain?: string;
   federation_enabled?: boolean;
   dm_federation_policy?: string;
+  constellation_nexus_ids?: string[];
 }
 
 export interface WellKnownServerInfo {
@@ -803,6 +804,7 @@ export interface WellKnownServerInfo {
   pqc_suite_version: string;
   server_sig_fingerprint_sha384: string;
   federation_enabled: boolean;
+  constellation_nexus_ids?: string[];
 }
 
 export interface FederationPeer {

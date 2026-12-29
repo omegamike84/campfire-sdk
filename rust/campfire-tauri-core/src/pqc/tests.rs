@@ -1045,6 +1045,39 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
     }
 
     #[test]
+    fn r2_locator_attestation_verifies_and_rejects_tamper() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let (pub_k, priv_k) = sig_keygen().unwrap();
+        let fp = hex::encode(sha384_bytes(&pub_k));
+        let now = 1_800_000_000i64;
+        let att = serde_json::json!({
+            "v": 1,
+            "domain": "guild.example",
+            "community_id": Value::Null,
+            "api_base_url": "https://api.guild.example",
+            "server_sig_pub": B64.encode(&pub_k),
+            "server_sig_fingerprint_sha384": fp,
+            "issued_at": now,
+            "expires_at": now + 3600,
+        });
+        let msg = canonical_json_compact_ascii(&att).unwrap();
+        let sig = hybrid_sign(&priv_k, CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN, &msg).unwrap();
+        let env = serde_json::json!({
+            "attestation": att,
+            "signature": B64.encode(&sig),
+        });
+        assert_eq!(
+            verify_locator_attestation(&env, now, 300).unwrap()["domain"].as_str(),
+            Some("guild.example")
+        );
+        let mut bad = env.clone();
+        bad["attestation"]["api_base_url"] = Value::String("https://evil.other".into());
+        assert!(verify_locator_attestation(&bad, now, 300).is_err());
+    }
+
+    #[test]
     fn r1_seal_unseal_ratchet_treekem_prekey_and_spqr_handles() {
         use base64::engine::general_purpose::STANDARD as B64;
         use base64::Engine;
