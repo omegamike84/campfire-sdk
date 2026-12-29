@@ -325,12 +325,16 @@ async function deriveObjectKeyPortable(
   cek: Uint8Array,
   nonce: Uint8Array,
   objUuid: string,
+  cryptoProvider?: CampfireCryptoProvider,
 ): Promise<Uint8Array> {
+  const info = utf8Encode(`campfire-obj-key-v1:${objUuid}`);
+  if (cryptoProvider?.hkdfSha384) {
+    return cryptoProvider.hkdfSha384(cek, nonce, info, 32);
+  }
   const cekCopy = new Uint8Array(cek.byteLength);
   cekCopy.set(cek);
   const nonceCopy = new Uint8Array(nonce.byteLength);
   nonceCopy.set(nonce);
-  const info = utf8Encode(`campfire-obj-key-v1:${objUuid}`);
   const infoCopy = new Uint8Array(info.byteLength);
   infoCopy.set(info);
   const key = await globalThis.crypto.subtle.importKey("raw", cekCopy, "HKDF", false, [
@@ -2179,7 +2183,7 @@ export class CampfirePortableClient<
         ? { v: 1, kind: "text", body: bodyOrEnvelope }
         : bodyOrEnvelope;
     const nonce = await this.crypto.randomBytes(AES256GCM_NONCE_LEN);
-    const kObj = await deriveObjectKeyPortable(cek, nonce, messageId);
+    const kObj = await deriveObjectKeyPortable(cek, nonce, messageId, this.crypto);
     const aad = utf8Encode(
       `campfire-msg-edit-aad-v1|${channelId}|${messageId}|${this.userId}|${epoch}`,
     );
@@ -2356,7 +2360,7 @@ export class CampfirePortableClient<
       if (requireValidSignature && !sigOk && !deniableAccepted) {
         throw new PortableClientError(`Invalid Hybrid PQ edit signature for ${msgId}`);
       }
-      const kObj = await deriveObjectKeyPortable(cek, nonce, msgId);
+      const kObj = await deriveObjectKeyPortable(cek, nonce, msgId, this.crypto);
       plaintext = unpadMessagePayload(await this.crypto.aeadDecrypt(kObj, nonce, ciphertext, editAad));
       kObj.fill(0);
     } else {

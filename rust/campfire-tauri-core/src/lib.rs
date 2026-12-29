@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod autostart;
+pub mod fs_stream;
 pub mod hotkeys;
 pub mod media;
 pub mod net;

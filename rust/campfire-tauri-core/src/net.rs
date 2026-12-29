@@ -3,6 +3,7 @@
 //! Eliminates WebView CORS restrictions and enables per-server custom CA PEM
 //! trust for LAN / Tailscale `tls internal` Campfire deployments.
 
+use crate::fs_stream::{pick_save_destination_for_rust, write_bytes_atomic, ApprovedFilePathsState};
 use crate::pqc::{
     aead_decrypt, aead_encrypt, build_attachment_aad, pad_attachment_payload, random_bytes_vec,
     sha384_bytes, unpad_attachment_payload, AES256GCM_KEY_LEN, AES256GCM_NONCE_LEN,
@@ -843,6 +844,223 @@ pub async fn net_download_and_decrypt_attachment(
     .map_err(|e| format!("Attachment decrypt task failed: {e}"))??;
 
     Ok(tauri::ipc::Response::new(plaintext))
+}
+
+#[derive(Deserialize)]
+pub struct PathUploadParamsDto {
+    pub file_token: String,
+    pub url: String,
+    pub auth_header: Option<String>,
+    pub channel_id: String,
+    pub attachment_id: Option<String>,
+    pub is_preview: Option<bool>,
+    pub file_key_b64: Option<String>,
+    pub pad: Option<bool>,
+    pub max_plaintext_bytes: Option<usize>,
+}
+
+/// Zero-RAM file-path upload: reads the capability-approved file directly from disk in Rust,
+/// encrypts (`cf_pad_v1` + AES-256-GCM), and uploads over PQ-TLS 1.3 without touching WebView RAM.
+#[tauri::command]
+pub async fn net_encrypt_and_upload_attachment_from_path(
+    window: tauri::WebviewWindow,
+    state: State<'_, NetState>,
+    paths: State<'_, ApprovedFilePathsState>,
+    params: PathUploadParamsDto,
+) -> Result<StreamedUploadResultDto, String> {
+    crate::require_main_window(&window)?;
+    let origin = state.validate_registered_origin(&params.url).await?;
+    let entry = paths.resolve_read(&params.file_token, true)?;
+    let cap = params
+        .max_plaintext_bytes
+        .unwrap_or(MAX_ATTACHMENT_PLAINTEXT_BYTES)
+        .min(MAX_ATTACHMENT_PLAINTEXT_BYTES);
+    let attachment_id = params
+        .attachment_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let is_preview = params.is_preview.unwrap_or(false);
+    let pad = params.pad.unwrap_or(true);
+    let ch_clone = params.channel_id.clone();
+    let aid_clone = attachment_id.clone();
+    let fk_clone = params.file_key_b64.clone();
+    let file_path = entry.path;
+
+    let prepared = tokio::task::spawn_blocking(move || -> Result<PreparedAttachmentUpload, String> {
+        let meta = std::fs::metadata(&file_path)
+            .map_err(|e| format!("Failed inspecting file: {e}"))?;
+        if meta.len() == 0 {
+            return Err("Attachment file cannot be empty".into());
+        }
+        if meta.len() > cap as u64 {
+            return Err(format!(
+                "Attachment file ({} B) exceeds limit ({cap} B)",
+                meta.len()
+            ));
+        }
+        let raw = Zeroizing::new(
+            std::fs::read(&file_path).map_err(|e| format!("Failed reading attachment file: {e}"))?,
+        );
+        prepare_attachment_upload(
+            &raw,
+            &ch_clone,
+            &aid_clone,
+            is_preview,
+            fk_clone.as_deref(),
+            pad,
+            params.max_plaintext_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("File encrypt task failed: {e}"))??;
+
+    let client = state.get_http_client(&origin).await?;
+    let mut builder = client
+        .post(&params.url)
+        .timeout(Duration::from_secs(120))
+        .header("content-type", "application/octet-stream");
+    if let Some(auth) = params.auth_header.as_deref().filter(|s| !s.trim().is_empty()) {
+        validate_header_no_crlf(auth, "authorization")?;
+        builder = builder.header("authorization", auth);
+    }
+    if !is_preview {
+        validate_header_no_crlf(&attachment_id, "x-attachment-id")?;
+        builder = builder.header("x-attachment-id", &attachment_id);
+    }
+    let mut resp = builder
+        .body(prepared.ciphertext)
+        .send()
+        .await
+        .map_err(|e| format!("Attachment upload failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let mut body_bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Attachment upload response read error: {e}"))?
+    {
+        if body_bytes.len() + chunk.len() > MAX_DEFAULT_RESPONSE_BYTES {
+            return Err("Attachment upload response exceeded 2 MiB cap".into());
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    Ok(StreamedUploadResultDto {
+        attachment_id,
+        file_key_b64: prepared.file_key_b64,
+        nonce_b64: prepared.nonce_b64,
+        sha384_hex: prepared.sha384_hex,
+        pad_v: prepared.pad_v,
+        status,
+        server_body: String::from_utf8_lossy(&body_bytes).to_string(),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct PathDownloadParamsDto {
+    pub url: String,
+    pub auth_header: Option<String>,
+    pub channel_id: String,
+    pub attachment_id: String,
+    pub file_key_b64: String,
+    pub nonce_b64: String,
+    pub is_preview: bool,
+    pub expected_sha384_hex: Option<String>,
+    pub pad_v: Option<u8>,
+    pub max_plaintext_bytes: Option<usize>,
+    pub max_response_bytes: Option<usize>,
+    pub timeout_ms: Option<u64>,
+    pub suggested_filename: Option<String>,
+    pub save_token: Option<String>,
+}
+
+/// Zero-RAM file-path download: fetches ciphertext over PQ-TLS 1.3, decrypts/unpads/verifies
+/// SHA-384 in Rust, and writes atomically to disk without buffering plaintext in WebView RAM.
+#[tauri::command]
+pub async fn net_download_and_decrypt_attachment_to_path(
+    window: tauri::WebviewWindow,
+    state: State<'_, NetState>,
+    paths: State<'_, ApprovedFilePathsState>,
+    params: PathDownloadParamsDto,
+) -> Result<Option<String>, String> {
+    crate::require_main_window(&window)?;
+    let origin = state.validate_registered_origin(&params.url).await?;
+    let paths_clone = paths.inner().clone();
+    let suggested = params
+        .suggested_filename
+        .clone()
+        .unwrap_or_else(|| "attachment.bin".into());
+    let save_token = params.save_token.clone();
+
+    let dest_path = tokio::task::spawn_blocking(move || -> Result<Option<std::path::PathBuf>, String> {
+        if let Some(tok) = save_token.filter(|s| !s.trim().is_empty()) {
+            Ok(Some(paths_clone.resolve_write(&tok, true)?.path))
+        } else {
+            pick_save_destination_for_rust(&suggested)
+        }
+    })
+    .await
+    .map_err(|e| format!("Save dialog task failed: {e}"))??;
+    let Some(dest_path) = dest_path else {
+        return Ok(None);
+    };
+
+    let client = state.get_http_client(&origin).await?;
+    let timeout_ms = params.timeout_ms.unwrap_or(120_000).clamp(500, 120_000);
+    let mut builder = client
+        .get(&params.url)
+        .timeout(Duration::from_millis(timeout_ms));
+    if let Some(auth) = params.auth_header.as_deref().filter(|s| !s.trim().is_empty()) {
+        validate_header_no_crlf(auth, "authorization")?;
+        builder = builder.header("authorization", auth);
+    }
+    let max_cap = params
+        .max_response_bytes
+        .map(|n| n.clamp(1024, MAX_ATTACHMENT_RESPONSE_BYTES))
+        .unwrap_or(MAX_ATTACHMENT_RESPONSE_BYTES);
+    let mut resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("Attachment download failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Attachment download HTTP {}", status.as_u16()));
+    }
+    let mut ciphertext = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Attachment download read error: {e}"))?
+    {
+        if ciphertext.len() + chunk.len() > max_cap {
+            return Err(format!("Attachment response exceeded {max_cap} byte cap"));
+        }
+        ciphertext.extend_from_slice(&chunk);
+    }
+
+    let pad_v = params.pad_v.unwrap_or(0);
+    let dest_name = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let plaintext = Zeroizing::new(finish_attachment_download(
+            &ciphertext,
+            &params.channel_id,
+            &params.attachment_id,
+            &params.file_key_b64,
+            &params.nonce_b64,
+            params.is_preview,
+            params.expected_sha384_hex.as_deref(),
+            pad_v,
+            params.max_plaintext_bytes,
+        )?);
+        write_bytes_atomic(&dest_path, &plaintext)
+    })
+    .await
+    .map_err(|e| format!("Attachment save task failed: {e}"))??;
+
+    Ok(Some(dest_name))
 }
 
 #[tauri::command]

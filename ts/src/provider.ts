@@ -82,6 +82,13 @@ export interface CampfireCryptoProvider {
   randomBytes(length: number): Promise<Uint8Array>;
   sha256?(data: Uint8Array): Promise<Uint8Array>;
   sha384(data: Uint8Array): Promise<Uint8Array>;
+  hkdfSha384?(
+    ikm: Uint8Array,
+    salt: Uint8Array,
+    info: Uint8Array,
+    length: number,
+  ): Promise<Uint8Array>;
+  releaseKeyHandle?(handle: Uint8Array): Promise<void>;
 
   aeadEncrypt(
     key: Uint8Array,

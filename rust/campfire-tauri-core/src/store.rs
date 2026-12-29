@@ -11,7 +11,11 @@
 //!   reports `keyring_available: false` and cleanly guides setup into `master_passphrase` mode.
 //! - `master_key` and `search_key` are stored in `Zeroizing<[u8; 32]>` and wiped on lock/drop.
 
-use crate::pqc::{aead_decrypt, aead_encrypt, hkdf_sha384, random_bytes_vec, AES256GCM_NONCE_LEN};
+use crate::fs_stream::{ApprovedFilePathsState, P2pStreamState};
+use crate::pqc::{
+    aead_decrypt, aead_encrypt, hkdf_sha384, random_bytes_vec, KeyHandleRegistry,
+    AES256GCM_NONCE_LEN,
+};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -38,7 +42,8 @@ const LOCAL_ARGON2_PAR: u32 = 4;
 
 const SEARCH_INDEX_HKDF_SALT: &[u8] = b"campfire-local-search-index-v1";
 const SEARCH_TOKEN_HMAC_LEN: usize = 16;
-const MAX_TOKENS_PER_MESSAGE: usize = 256;
+const MAX_TOKENS_PER_MESSAGE: usize = 128;
+const COMPACT_PREFIX_MAX_LEN: usize = 6;
 const DEFAULT_SEARCH_MAX_SCAN_INDEXED: usize = 500;
 const DEFAULT_SEARCH_MAX_SCAN_FALLBACK: usize = 1000;
 const PREF_ENC_PREFIX: &str = "enc:v1:";
@@ -460,7 +465,7 @@ fn extract_word_runs(text: &str) -> Vec<String> {
     words
 }
 
-/// Emit lowercase full alphanumeric words (>=2 chars) plus prefixes of length 3..=8,
+/// Emit lowercase full alphanumeric words (>=2 chars) plus compact prefixes of length 3..=6,
 /// capped at `MAX_TOKENS_PER_MESSAGE` unique tokens per message.
 fn tokenize_for_index(search_text: &str, author_name: &str) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -479,7 +484,7 @@ fn tokenize_for_index(search_text: &str, author_name: &str) -> Vec<String> {
                 for (idx, ch) in word.chars().enumerate() {
                     prefix.push(ch);
                     let plen = idx + 1;
-                    if (3..=8).contains(&plen) && plen < char_count {
+                    if (3..=COMPACT_PREFIX_MAX_LEN).contains(&plen) && plen < char_count {
                         if seen.insert(prefix.clone()) {
                             tokens.push(prefix.clone());
                             if tokens.len() >= MAX_TOKENS_PER_MESSAGE {
@@ -487,7 +492,7 @@ fn tokenize_for_index(search_text: &str, author_name: &str) -> Vec<String> {
                             }
                         }
                     }
-                    if plen >= 8 {
+                    if plen >= COMPACT_PREFIX_MAX_LEN {
                         break;
                     }
                 }
@@ -571,7 +576,11 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             channel_id TEXT NOT NULL,
             message_id TEXT NOT NULL,
             token_hmac BLOB NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (account_key, channel_id, message_id, token_hmac),
+            FOREIGN KEY (account_key, channel_id, message_id)
+                REFERENCES cached_messages (account_key, channel_id, message_id)
+                ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_cmt_token_created
             ON cached_message_tokens (token_hmac, created_at DESC);
@@ -579,7 +588,56 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             ON cached_message_tokens (account_key, channel_id, message_id);
         ",
     )
-    .map_err(|e| format!("SQLite schema init failed: {e}"))
+    .map_err(|e| format!("SQLite schema init failed: {e}"))?;
+
+    // Migrate legacy cached_message_tokens tables lacking ON DELETE CASCADE.
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cached_message_tokens'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed inspecting token table schema: {e}"))?;
+    if let Some(sql) = existing_sql {
+        if !sql.to_ascii_uppercase().contains("ON DELETE CASCADE") {
+            conn.execute_batch(
+                "
+                BEGIN;
+                CREATE TABLE cached_message_tokens_v2 (
+                    account_key TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    token_hmac BLOB NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (account_key, channel_id, message_id, token_hmac),
+                    FOREIGN KEY (account_key, channel_id, message_id)
+                        REFERENCES cached_messages (account_key, channel_id, message_id)
+                        ON DELETE CASCADE
+                );
+                INSERT OR IGNORE INTO cached_message_tokens_v2
+                    (account_key, channel_id, message_id, token_hmac, created_at)
+                SELECT t.account_key, t.channel_id, t.message_id, t.token_hmac, t.created_at
+                FROM cached_message_tokens t
+                INNER JOIN cached_messages m
+                  ON m.account_key = t.account_key
+                 AND m.channel_id = t.channel_id
+                 AND m.message_id = t.message_id;
+                DROP TABLE cached_message_tokens;
+                ALTER TABLE cached_message_tokens_v2 RENAME TO cached_message_tokens;
+                CREATE INDEX IF NOT EXISTS idx_cmt_token_created
+                    ON cached_message_tokens (token_hmac, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_cmt_msg
+                    ON cached_message_tokens (account_key, channel_id, message_id);
+                COMMIT;
+                ",
+            )
+            .map_err(|e| format!("SQLite token CASCADE migration failed: {e}"))?;
+        }
+    }
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| format!("SQLite foreign_keys pragma failed: {e}"))?;
+    Ok(())
 }
 
 fn probe_keyring_read(service: &str) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
@@ -801,7 +859,7 @@ impl StoreInner {
                     let tokens = tokenize_for_index(&m.search_text, &m.author_name);
                     let mut ins = tx
                         .prepare_cached(
-                            "INSERT INTO cached_message_tokens (account_key, channel_id, message_id, token_hmac, created_at)
+                            "INSERT OR IGNORE INTO cached_message_tokens (account_key, channel_id, message_id, token_hmac, created_at)
                              VALUES (?1, ?2, ?3, ?4, ?5)",
                         )
                         .map_err(|e| e.to_string())?;
@@ -1265,7 +1323,7 @@ impl StoreInner {
             let tokens = tokenize_for_index(&m.search_text, &m.author_name);
             let mut ins = tx
                 .prepare_cached(
-                    "INSERT INTO cached_message_tokens (account_key, channel_id, message_id, token_hmac, created_at)
+                    "INSERT OR IGNORE INTO cached_message_tokens (account_key, channel_id, message_id, token_hmac, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1368,12 +1426,7 @@ impl StoreInner {
         message_id: &str,
     ) -> Result<(), String> {
         let _ = self.require_key()?;
-        self.conn
-            .execute(
-                "DELETE FROM cached_message_tokens WHERE account_key = ?1 AND channel_id = ?2 AND message_id = ?3",
-                params![account_key, channel_id, message_id],
-            )
-            .map_err(|e| e.to_string())?;
+        // ON DELETE CASCADE automatically cleans up matching rows in cached_message_tokens.
         self.conn
             .execute(
                 "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id = ?2 AND message_id = ?3",
@@ -1381,6 +1434,34 @@ impl StoreInner {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Delete cached messages (and cascaded blind tokens) for any channels no longer
+    /// present in `active_channel_ids` for `account_key`. Guards against empty lists so
+    /// an offline sync error cannot wipe local history.
+    pub fn prune_departed_channels(
+        &self,
+        account_key: &str,
+        active_channel_ids: &[String],
+    ) -> Result<usize, String> {
+        let _ = self.require_key()?;
+        if active_channel_ids.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = vec!["?"; active_channel_ids.len()].join(", ");
+        let sql = format!(
+            "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id NOT IN ({placeholders})"
+        );
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + active_channel_ids.len());
+        params_vec.push(rusqlite::types::Value::Text(account_key.to_string()));
+        for cid in active_channel_ids {
+            params_vec.push(rusqlite::types::Value::Text(cid.clone()));
+        }
+        let deleted = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(params_vec))
+            .map_err(|e| e.to_string())?;
+        Ok(deleted)
     }
 
     fn lookup_indexed_candidates(
@@ -1526,8 +1607,18 @@ impl StoreInner {
             false
         }
 
-        // 1. Indexed blind-token lookup
+        // 1. Indexed blind-token lookup (map >6-char query terms to 6-char prefix to match compact index)
         if !query_tokens.is_empty() {
+            let index_tokens: Vec<String> = query_tokens
+                .iter()
+                .map(|w| {
+                    if w.chars().count() > COMPACT_PREFIX_MAX_LEN {
+                        w.chars().take(COMPACT_PREFIX_MAX_LEN).collect()
+                    } else {
+                        w.clone()
+                    }
+                })
+                .collect();
             let accounts: Vec<String> = match account_key {
                 Some(ak) => vec![ak.to_string()],
                 None => {
@@ -1544,7 +1635,7 @@ impl StoreInner {
             let mut candidates: Vec<(String, String, String, String)> = Vec::new();
             for ak in accounts {
                 let mut part =
-                    self.lookup_indexed_candidates(sk, &ak, channel_id, &query_tokens, idx_scan_cap)?;
+                    self.lookup_indexed_candidates(sk, &ak, channel_id, &index_tokens, idx_scan_cap)?;
                 candidates.append(&mut part);
             }
             candidates.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
@@ -1925,27 +2016,40 @@ pub async fn store_switch_to_passphrase(
 }
 
 #[tauri::command]
-pub fn store_switch_to_os_keyring(
+pub async fn store_switch_to_os_keyring(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
 ) -> Result<KeystoreStatusDto, String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.switch_to_os_keyring())
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.switch_to_os_keyring()))
+        .await
+        .map_err(|e| format!("Store keyring switch task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_lock(
+pub async fn store_lock(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
+    handles: State<'_, KeyHandleRegistry>,
+    paths: State<'_, ApprovedFilePathsState>,
+    p2p: State<'_, P2pStreamState>,
 ) -> Result<KeystoreStatusDto, String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| Ok(s.lock()))
+    handles.clear_all();
+    paths.clear_all();
+    p2p.clear_all();
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| Ok(s.lock())))
+        .await
+        .map_err(|e| format!("Store lock task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_upsert_account(
+pub async fn store_upsert_account(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
+    handles: State<'_, KeyHandleRegistry>,
     account_key: String,
     server_url: String,
     username: String,
@@ -1953,119 +2057,195 @@ pub fn store_upsert_account(
     payload_json: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| {
-        s.upsert_account(&account_key, &server_url, &username, enabled, &payload_json)
+    let store_arc = Arc::clone(&state.0);
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        // Resolve any CFKHv1 opaque key handles back to real keys inside Zeroizing buffer before sealing.
+        let unsealed = reg.unseal_account_payload_json(&payload_json)?;
+        with_store_arc(&store_arc, |s| {
+            s.upsert_account(&account_key, &server_url, &username, enabled, &unsealed)
+        })
     })
+    .await
+    .map_err(|e| format!("Store upsert account task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_list_accounts(
+pub async fn store_list_accounts(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
 ) -> Result<Vec<AccountSummaryDto>, String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.list_accounts())
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.list_accounts()))
+        .await
+        .map_err(|e| format!("Store list accounts task failed: {e}"))?
+}
+
+/// Decrypt accounts in Rust, register private/CEK keys inside `KeyHandleRegistry`, and return
+/// only 24-byte `CFKHv1` opaque handles inside `payload_json` so raw keys never enter V8 heap.
+#[tauri::command]
+pub async fn store_list_accounts_sealed(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    handles: State<'_, KeyHandleRegistry>,
+) -> Result<Vec<AccountSummaryDto>, String> {
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut rows = with_store_arc(&store_arc, |s| s.list_accounts())?;
+        for row in &mut rows {
+            let sealed = reg.seal_account_payload_json(&row.payload_json)?;
+            row.payload_json = sealed;
+        }
+        Ok(rows)
+    })
+    .await
+    .map_err(|e| format!("Store list sealed accounts task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_delete_account(
+pub async fn store_delete_account(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     account_key: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.delete_account(&account_key))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.delete_account(&account_key))
+    })
+    .await
+    .map_err(|e| format!("Store delete account task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_get_pin(
+pub async fn store_get_pin(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pin_key: String,
 ) -> Result<Option<String>, String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.get_pin(&pin_key))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.get_pin(&pin_key)))
+        .await
+        .map_err(|e| format!("Store get pin task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_set_pin(
+pub async fn store_set_pin(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pin_key: String,
     fingerprint: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.set_pin(&pin_key, &fingerprint))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.set_pin(&pin_key, &fingerprint))
+    })
+    .await
+    .map_err(|e| format!("Store set pin task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_delete_pin(
+pub async fn store_delete_pin(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pin_key: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.delete_pin(&pin_key))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.delete_pin(&pin_key)))
+        .await
+        .map_err(|e| format!("Store delete pin task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_list_pins(
+pub async fn store_list_pins(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
 ) -> Result<HashMap<String, String>, String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.list_pins())
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.list_pins()))
+        .await
+        .map_err(|e| format!("Store list pins task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_upsert_meta_contact(
+pub async fn store_upsert_meta_contact(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     id: String,
     payload_json: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.upsert_meta_contact(&id, &payload_json))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.upsert_meta_contact(&id, &payload_json))
+    })
+    .await
+    .map_err(|e| format!("Store upsert meta contact task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_list_meta_contacts(
+pub async fn store_list_meta_contacts(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
 ) -> Result<Vec<MetaContactDto>, String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.list_meta_contacts())
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.list_meta_contacts()))
+        .await
+        .map_err(|e| format!("Store list meta contacts task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_delete_meta_contact(
+pub async fn store_delete_meta_contact(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     id: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.delete_meta_contact(&id))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.delete_meta_contact(&id))
+    })
+    .await
+    .map_err(|e| format!("Store delete meta contact task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_get_preference(
+pub async fn store_get_preference(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pref_key: String,
 ) -> Result<Option<String>, String> {
     authorize_preference_read(window.label(), &pref_key)?;
-    with_store(&state, |s| s.get_preference(&pref_key))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.get_preference(&pref_key))
+    })
+    .await
+    .map_err(|e| format!("Store get preference task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_set_preference(
+pub async fn store_set_preference(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pref_key: String,
     value_json: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| s.set_preference(&pref_key, &value_json))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.set_preference(&pref_key, &value_json))
+    })
+    .await
+    .map_err(|e| format!("Store set preference task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2103,7 +2283,7 @@ pub async fn store_list_messages(
 }
 
 #[tauri::command]
-pub fn store_delete_cached_message(
+pub async fn store_delete_cached_message(
     window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     account_key: String,
@@ -2111,9 +2291,32 @@ pub fn store_delete_cached_message(
     message_id: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    with_store(&state, |s| {
-        s.delete_cached_message(&account_key, &channel_id, &message_id)
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| {
+            s.delete_cached_message(&account_key, &channel_id, &message_id)
+        })
     })
+    .await
+    .map_err(|e| format!("Store delete message task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn store_prune_channels(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    account_key: String,
+    active_channel_ids: Vec<String>,
+) -> Result<usize, String> {
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| {
+            s.prune_departed_channels(&account_key, &active_channel_ids)
+        })
+    })
+    .await
+    .map_err(|e| format!("Store prune channels task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2747,6 +2950,88 @@ mod tests {
 
         s.lock();
         assert!(s.delete_pin("server:https://two.example").is_err());
+
+        drop(s);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn token_index_cascade_migration_prune_and_compact_prefix_recall() {
+        let dir = temp_dir("cascade_prune");
+        let db_path = dir.join("pager.db");
+        fs::create_dir_all(&dir).unwrap();
+        // Seed a legacy DB without ON DELETE CASCADE on cached_message_tokens.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE cached_messages (
+                    account_key TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    ciphertext BLOB NOT NULL,
+                    PRIMARY KEY (account_key, channel_id, message_id)
+                );
+                CREATE TABLE cached_message_tokens (
+                    account_key TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    token_hmac BLOB NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+        }
+        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        // Confirm schema migrated to include ON DELETE CASCADE.
+        let sql: String = s
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='cached_message_tokens'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.to_ascii_uppercase().contains("ON DELETE CASCADE"));
+
+        // Verify compact prefix tokens (cap 128, prefix lengths 3..=6).
+        let toks = tokenize_for_index("cryptographic", "alice");
+        assert!(toks.contains(&"cryptographic".to_string()));
+        assert!(toks.contains(&"cry".to_string()));
+        assert!(toks.contains(&"crypto".to_string()));
+        assert!(!toks.contains(&"cryptog".to_string()));
+        assert!(!toks.contains(&"cryptogr".to_string()));
+
+        // Insert messages across two channels and verify >6-char prefix search recall.
+        let m1 = make_msg("acc1", "ch-keep", "m1", "2026-12-28T00:00:01Z", "cryptographic handshake", "alice");
+        let m2 = make_msg("acc1", "ch-drop", "m2", "2026-12-28T00:00:02Z", "departed channel secret", "bob");
+        s.upsert_messages(&[m1, m2], Some(500)).unwrap();
+
+        let hits = s.search_messages_scoped("cryptogra", Some("acc1"), None, 10, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "m1");
+
+        // Deleting a message cascades to cached_message_tokens.
+        let before_drop: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM cached_message_tokens WHERE channel_id = 'ch-drop'", [], |r| r.get(0))
+            .unwrap();
+        assert!(before_drop > 0);
+        assert_eq!(s.prune_departed_channels("acc1", &[]).unwrap(), 0); // safety guard
+        assert_eq!(s.prune_departed_channels("acc1", &["ch-keep".to_string()]).unwrap(), 1);
+        let after_drop: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM cached_message_tokens WHERE channel_id = 'ch-drop'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_drop, 0);
+        let kept: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM cached_messages WHERE channel_id = 'ch-keep'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
 
         drop(s);
         let _ = fs::remove_dir_all(dir);
