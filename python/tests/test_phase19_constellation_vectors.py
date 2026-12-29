@@ -99,6 +99,18 @@ def test_select_safe_ice_config_and_reachability() -> None:
         is_non_peered_federated_dm({"peer_trust_tier": "peered", "is_peered_domain": True}) is False
     )
     assert is_non_peered_federated_dm({"peer_trust_tier": "constellation"}) is True
+    # Fail-closed on missing, empty, or ambiguous DM metadata.
+    assert is_non_peered_federated_dm(None) is True
+    assert is_non_peered_federated_dm({}) is True
+    assert is_non_peered_federated_dm({"peer_trust_tier": "unknown"}) is True
+    assert (
+        select_safe_ice_config([{"urls": "stun:stun.example.org:3478"}], None)["mode"]
+        == "blocked_no_turn"
+    )
+    assert (
+        select_safe_ice_config([{"urls": "stun:stun.example.org:3478"}], {})["mode"]
+        == "blocked_no_turn"
+    )
 
     direct = select_safe_ice_config(
         servers, {"peer_trust_tier": "peered", "is_peered_domain": True}

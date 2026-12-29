@@ -345,16 +345,26 @@ export interface SafeIceSelection {
   fallbackReason: string | null;
 }
 
+/**
+ * Fail-closed check: returns `true` (treat as non-peered) whenever DM metadata
+ * is missing, empty, or does not explicitly confirm `local` or `peered` trust.
+ */
 export function isNonPeeredFederatedDm(dm: DmTrustLike | null | undefined): boolean {
-  if (!dm) return false;
+  if (!dm || typeof dm !== "object") return true;
   if (dm.is_peered_domain === false) return true;
   if (typeof dm.peer_trust_tier === "string") {
     const tier = dm.peer_trust_tier.trim().toLowerCase();
     if (tier === "constellation" || tier === "lease" || tier === "open") {
       return true;
     }
+    if (tier === "local" || tier === "peered") {
+      return false;
+    }
   }
-  return false;
+  if (dm.is_peered_domain === true) {
+    return false;
+  }
+  return true;
 }
 
 function filterTurnServers(iceServers: readonly IceServerLike[]): IceServerLike[] {

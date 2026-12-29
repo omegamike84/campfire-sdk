@@ -98,6 +98,18 @@ test("Phase 19 selectSafeIceConfig protects IP privacy on non-peered DMs", () =>
   assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "peered", is_peered_domain: true }), false);
   assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "constellation", is_peered_domain: false }), true);
   assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "lease" }), true);
+  // Fail-closed on missing, empty, or ambiguous DM metadata.
+  assert.equal(isNonPeeredFederatedDm(null), true);
+  assert.equal(isNonPeeredFederatedDm(undefined), true);
+  assert.equal(isNonPeeredFederatedDm({}), true);
+  assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "unknown" }), true);
+
+  const blockedMissing = selectSafeIceConfig([{ urls: "stun:stun.example.org:3478" }], undefined);
+  assert.equal(blockedMissing.mode, "blocked_no_turn");
+  assert.equal(blockedMissing.rtcConfig, null);
+  const blockedEmpty = selectSafeIceConfig([{ urls: "stun:stun.example.org:3478" }], {});
+  assert.equal(blockedEmpty.mode, "blocked_no_turn");
+  assert.equal(blockedEmpty.rtcConfig, null);
 
   const direct = selectSafeIceConfig(servers, { peer_trust_tier: "peered", is_peered_domain: true });
   assert.equal(direct.mode, "direct");

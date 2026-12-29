@@ -223,9 +223,9 @@ def verify_mesh_sync_payload(
 
 
 def is_non_peered_federated_dm(dm: dict[str, Any] | Any) -> bool:
-    """Return True when a DM thread connects to a non-peered remote server."""
+    """Fail-closed check: return True when DM metadata is missing or non-peered."""
     if dm is None:
-        return False
+        return True
     is_peered = (
         dm.get("is_peered_domain")
         if isinstance(dm, dict)
@@ -236,7 +236,13 @@ def is_non_peered_federated_dm(dm: dict[str, Any] | Any) -> bool:
     )
     if is_peered is False:
         return True
-    return isinstance(tier, str) and tier.strip().lower() in {"constellation", "lease", "open"}
+    if isinstance(tier, str):
+        norm = tier.strip().lower()
+        if norm in {"constellation", "lease", "open"}:
+            return True
+        if norm in {"local", "peered"} and is_peered is not False:
+            return False
+    return is_peered is not True
 
 
 def _filter_turn_servers(ice_servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
