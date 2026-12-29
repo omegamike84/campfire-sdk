@@ -330,7 +330,7 @@ export async function verifyMeshSyncPayload(
 
 export async function verifyLocatorAttestation(
   envelope: Record<string, any>,
-  deps: ConstellationCryptoDeps,
+  deps: ConstellationVerifierDeps,
   options: { now: number; maxClockSkewSeconds?: number },
 ): Promise<Record<string, any>> {
   const skew = options.maxClockSkewSeconds ?? 300;

@@ -476,6 +476,17 @@ export async function endDmCallImpl(this: PortableClientThis, dmId: string, call
   );
 }
 
+function toHomeRelayWsUrl(baseUrl: string, proxiedWsPath: string): string {
+  const cleanedPath = proxiedWsPath.trim();
+  if (!cleanedPath.startsWith("/api/v1/dms/") || cleanedPath.split("/").includes("..")) {
+    throw new PortableClientError("Relayed federated DM call missing valid proxied_ws_path");
+  }
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  if (base.startsWith("https://")) return `wss://${base.slice("https://".length)}${cleanedPath}`;
+  if (base.startsWith("http://")) return `ws://${base.slice("http://".length)}${cleanedPath}`;
+  throw new PortableClientError("Unsupported home server baseUrl scheme for WS relay");
+}
+
 export async function joinDmCallImpl(this: PortableClientThis, 
     dmId: string,
     options: { federatedJoin?: FederatedCallJoinInfo | null } = {},
@@ -484,7 +495,18 @@ export async function joinDmCallImpl(this: PortableClientThis,
   let joinResp: Record<string, any>;
   let isFederated = false;
   let hostDomain: string | null = null;
-  if (fj && !isOriginMatch(this.baseUrl, fj.host_api_base_url)) {
+  let relayOnly = false;
+  let relayIceServers: IceServerConfig[] = [];
+  if (fj && (fj.relay_only || fj.proxied_join)) {
+    joinResp = { ...(fj.proxied_join ?? {}) };
+    const wsPath = String(fj.proxied_ws_path ?? joinResp.proxied_ws_path ?? "").trim();
+    joinResp.livekit_url = toHomeRelayWsUrl(this.baseUrl, wsPath);
+    isFederated = true;
+    hostDomain = fj.host_domain;
+    relayOnly = true;
+    const rawIce = fj.relay_ice_servers ?? joinResp.relay_ice_servers;
+    relayIceServers = Array.isArray(rawIce) ? (rawIce as IceServerConfig[]) : [];
+  } else if (fj && !isOriginMatch(this.baseUrl, fj.host_api_base_url)) {
     const hostBase = validateFederatedHostApiUrl(fj.host_api_base_url, fj.host_domain);
     isFederated = true;
     hostDomain = fj.host_domain;
@@ -492,7 +514,7 @@ export async function joinDmCallImpl(this: PortableClientThis,
     const exch = await this.fetchImpl(`${hostBase}/api/v1/federation/guest/exchange`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ passport: fj.passport }),
+      body: JSON.stringify({ passport: fj.passport ?? "" }),
     });
     if (!exch.ok) {
       if (exch.body) await exch.body.cancel().catch(() => {});
@@ -518,6 +540,10 @@ export async function joinDmCallImpl(this: PortableClientThis,
       "POST",
       `/api/v1/channels/${encodeURIComponent(dmId)}/join`,
     );
+    relayOnly = Boolean(joinResp.relay_only);
+    relayIceServers = Array.isArray(joinResp.relay_ice_servers)
+      ? (joinResp.relay_ice_servers as IceServerConfig[])
+      : [];
   }
   const epoch = Number(joinResp.current_key_epoch ?? 1);
   const cek = this.getChannelCek(dmId, epoch);
@@ -533,6 +559,8 @@ export async function joinDmCallImpl(this: PortableClientThis,
     is_federated: isFederated,
     host_domain: hostDomain,
     room_snapshot: (joinResp.room_snapshot ?? {}) as Record<string, unknown>,
+    relay_only: relayOnly,
+    relay_ice_servers: relayIceServers,
   };
 }
 

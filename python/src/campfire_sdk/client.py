@@ -3558,39 +3558,73 @@ class CampfireClient(_Phase17Wave1Mixin):
         For federated calls, exchanges ``federated_join.passport`` against an isolated
         host client so the home server's bearer token is NEVER sent cross-origin.
         """
+        relay_only = False
+        relay_ice_servers: tuple[dict[str, Any], ...] = ()
         if federated_join is not None:
             if federated_join.dm_id.strip().lower() != dm_id.strip().lower():
                 raise CampfireClientError(
                     "federated_join.dm_id does not match requested dm_id"
                 )
-            host_base = self._validate_cross_origin_host_url(
-                federated_join.host_api_base_url,
-                federated_join.host_domain,
-                allow_loopback_http=allow_loopback_http,
-                allowlist_hosts=allowlist_hosts,
-            )
-            # Strict cross-origin isolation: fresh client with zero home credentials.
-            host_client = CampfireClient(
-                host_base,
-                tofu_store=self.tofu,
-                transport=host_transport,
-            )
-            try:
-                await host_client.exchange_guest_passport(
-                    federated_join.passport,
-                    apply_token=True,
-                )
-                data = (
-                    await host_client._request(
-                        "POST",
-                        f"/api/v1/channels/{quote(federated_join.dm_id, safe='')}/join",
+            if federated_join.relay_only or federated_join.proxied_join is not None:
+                data = dict(federated_join.proxied_join or {})
+                ws_path = str(
+                    federated_join.proxied_ws_path or data.get("proxied_ws_path") or ""
+                ).strip()
+                if not ws_path.startswith("/api/v1/dms/") or ".." in ws_path.split("/"):
+                    raise CampfireClientError(
+                        "Relayed federated DM call join missing valid proxied_ws_path"
                     )
-                ).json()
-            finally:
-                await host_client.close()
-            target_dm_id = federated_join.dm_id
-            is_fed = True
-            host_domain: str | None = federated_join.host_domain.strip().lower()
+                base_url = self.base_url.rstrip("/")
+                if base_url.startswith("https://"):
+                    ws_base = "wss://" + base_url[len("https://") :]
+                elif base_url.startswith("http://"):
+                    ws_base = "ws://" + base_url[len("http://") :]
+                else:
+                    raise CampfireClientError(
+                        "Unsupported home server base_url scheme for WS relay"
+                    )
+                data["livekit_url"] = f"{ws_base}{ws_path}"
+                target_dm_id = federated_join.dm_id
+                is_fed = True
+                host_domain = federated_join.host_domain.strip().lower()
+                relay_only = True
+                raw_ice = (
+                    federated_join.relay_ice_servers
+                    or data.get("relay_ice_servers")
+                    or ()
+                )
+                relay_ice_servers = tuple(
+                    dict(entry) for entry in raw_ice if isinstance(entry, dict)
+                )
+            else:
+                host_base = self._validate_cross_origin_host_url(
+                    federated_join.host_api_base_url,
+                    federated_join.host_domain,
+                    allow_loopback_http=allow_loopback_http,
+                    allowlist_hosts=allowlist_hosts,
+                )
+                # Strict cross-origin isolation: fresh client with zero home credentials.
+                host_client = CampfireClient(
+                    host_base,
+                    tofu_store=self.tofu,
+                    transport=host_transport,
+                )
+                try:
+                    await host_client.exchange_guest_passport(
+                        federated_join.passport,
+                        apply_token=True,
+                    )
+                    data = (
+                        await host_client._request(
+                            "POST",
+                            f"/api/v1/channels/{quote(federated_join.dm_id, safe='')}/join",
+                        )
+                    ).json()
+                finally:
+                    await host_client.close()
+                target_dm_id = federated_join.dm_id
+                is_fed = True
+                host_domain = federated_join.host_domain.strip().lower()
         else:
             data = (
                 await self._request("POST", f"/api/v1/channels/{quote(dm_id, safe='')}/join")
@@ -3598,6 +3632,12 @@ class CampfireClient(_Phase17Wave1Mixin):
             target_dm_id = dm_id
             is_fed = False
             host_domain = None
+            relay_only = bool(data.get("relay_only", False))
+            raw_ice = data.get("relay_ice_servers") or ()
+            if isinstance(raw_ice, list | tuple):
+                relay_ice_servers = tuple(
+                    dict(entry) for entry in raw_ice if isinstance(entry, dict)
+                )
 
         current_epoch = int(data["current_key_epoch"])
         mek_epoch = epoch if epoch is not None else current_epoch
@@ -3622,6 +3662,8 @@ class CampfireClient(_Phase17Wave1Mixin):
             room_snapshot=(
                 dict(data["room_snapshot"]) if isinstance(data.get("room_snapshot"), dict) else {}
             ),
+            relay_only=relay_only,
+            relay_ice_servers=relay_ice_servers,
         )
 
     async def start_stream(

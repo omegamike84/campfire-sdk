@@ -1714,20 +1714,36 @@ class DmCallState:
 
 @dataclass(frozen=True, slots=True)
 class FederatedCallJoinInfo:
-    """Remote host join parameters + scoped ``cfp1.`` Guest Passport for federated DM calls."""
+    """Remote host join parameters + scoped ``cfp1.`` Guest Passport or relayed proxy join."""
 
     host_domain: str
     host_api_base_url: str
-    passport: str
     dm_id: str
+    passport: str = ""
+    relay_only: bool = False
+    proxied_join: dict[str, Any] | None = None
+    relay_ice_servers: tuple[dict[str, Any], ...] = ()
+    proxied_ws_path: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FederatedCallJoinInfo:
+        raw_proxy = data.get("proxied_join")
+        raw_ice = data.get("relay_ice_servers")
+        ice_tuple = (
+            tuple(dict(item) for item in raw_ice if isinstance(item, dict))
+            if isinstance(raw_ice, list | tuple)
+            else ()
+        )
+        raw_ws_path = data.get("proxied_ws_path")
         return cls(
             host_domain=str(data["host_domain"]),
             host_api_base_url=str(data["host_api_base_url"]),
-            passport=str(data["passport"]),
             dm_id=str(data["dm_id"]),
+            passport=str(data.get("passport") or ""),
+            relay_only=bool(data.get("relay_only", False)),
+            proxied_join=dict(raw_proxy) if isinstance(raw_proxy, dict) else None,
+            relay_ice_servers=ice_tuple,
+            proxied_ws_path=str(raw_ws_path) if raw_ws_path else None,
         )
 
 
@@ -1756,6 +1772,8 @@ class DmCallJoinResult:
     is_federated: bool = False
     host_domain: str | None = None
     room_snapshot: dict[str, Any] = field(default_factory=dict)
+    relay_only: bool = False
+    relay_ice_servers: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

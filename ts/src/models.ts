@@ -1542,8 +1542,12 @@ export interface DmCallState {
 export interface FederatedCallJoinInfo {
   host_domain: string;
   host_api_base_url: string;
-  passport: string;
+  passport?: string;
   dm_id: string;
+  relay_only?: boolean;
+  proxied_join?: Record<string, unknown> | null;
+  relay_ice_servers?: IceServerConfig[];
+  proxied_ws_path?: string | null;
 }
 
 export interface DmCallAcceptResult {
@@ -1568,6 +1572,8 @@ export interface DmCallJoinResult {
   is_federated: boolean;
   host_domain: string | null;
   room_snapshot: Record<string, unknown>;
+  relay_only?: boolean;
+  relay_ice_servers?: IceServerConfig[];
 }
 
 export interface IceServerConfig {
