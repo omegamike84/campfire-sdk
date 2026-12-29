@@ -12,6 +12,7 @@ pub mod pqc;
 pub mod proxy;
 pub mod steam;
 pub mod store;
+pub mod updater;
 
 /// Guard Tauri commands that must only be invoked from the primary application window.
 pub fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
