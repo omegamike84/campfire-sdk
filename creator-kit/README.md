@@ -11,16 +11,16 @@ You do not need Blender or Godot to run `cfroom_cli.py` or `tiled/export_cfroom_
 | Path | Purpose |
 | :--- | :--- |
 | `cfroom_cli.py` | Pure-stdlib CLI: `pack`, `validate`, `inspect`, and `sha384` (matches Godot `CfroomValidator`). |
-| `blender/campfire_room_markers.py` | Blender 4.x addon to place markers and export `.glb` and `manifest.json`. |
+| `blender/campfire_room_markers.py` | Blender 4.x addon that places markers and exports `.glb` and `manifest.json`. |
 | `tiled/campfire_2d_template.tmj` | Starter `16×16` px Tiled JSON map (`Ground`, `Props`, `Collisions`, `Markers`). |
 | `tiled/campfire_2d_32px_template.tmj` | Starter `32×32` px Tiled JSON map with the same layers and markers. |
 | `tiled/export_cfroom_2d.py` | Converts a Tiled `.tmj` and PNG/WebP tilesets into a validated `.cfroom` and `manifest.json`. |
 
 ---
 
-## Download the Code
+## Clone the Repository
 
-Clone the `main` branch of `campfire-sdk`:
+Clone `campfire-sdk` (`main` for releases, or `dev` for active development):
 
 ```bash
 git clone --branch main https://github.com/omegamike84/campfire-sdk.git
@@ -31,11 +31,11 @@ To use a specific release tag instead of `main`, run `git checkout <release-tag>
 
 ---
 
-## Install
+## Install and Compile
 
 ### CLI Tools
 
-Install Python `3.12+`. No build or `pip install` step is needed.
+Install Python `3.12+`. No compile or `pip install` step is needed.
 
 Check your Python version:
 
@@ -69,7 +69,7 @@ git pull --ff-only origin main
 
 To upgrade to a tagged release instead, run `git checkout <release-tag>`.
 
-2. CLI scripts update right after `git pull`.
+2. CLI scripts update immediately after `git pull`.
 3. If you use the Blender addon:
    - Open Blender → **Edit → Preferences → Add-ons**.
    - Remove the old **Campfire Room Markers** addon.
@@ -110,7 +110,7 @@ Pass `--json` to `pack`, `validate`, or `inspect` for machine-readable CI output
    - Keep total RGBA8 texture VRAM at **`<= 64 MiB`**.
    - Embed all textures and buffers inside the `.glb`. Do not use external URIs.
 2. Add markers at the 3D cursor:
-   - **Spawns:** Click **Add Spawn** to make `Spawn_01` .. `Spawn_16`.
+   - **Spawns:** Click **Add Spawn** to create `Spawn_01` .. `Spawn_16`.
    - **Seats:** Pick a type (`log`, `bench`, `stool`, `chair`, `stump`, `generic`) and click **Add Seat**.
    - **Audio Zones:** Set Zone ID and diameter, then click **Add AudioZone**. Scale sets width, depth, and height.
    - **Screens:** Click **Add Screen** to add a 16:9 `Screen_main` plane (`4.0m × 2.25m`).
@@ -119,14 +119,14 @@ Pass `--json` to `pack`, `validate`, or `inspect` for machine-readable CI output
 3. Fill in `Scene ID` (lowercase `^[a-z0-9_]{1,64}$`), `Display Name`, `Theme Tag`, and `Export Folder`.
 4. Click **Export .glb + manifest.json**.
 5. Optional: Add `preview.png` (or `.webp`) and `meta.json` (author and license credits) to the export folder.
-6. Pack and compute the digest:
+6. Pack the room and compute its digest:
 
 ```bash
 python3 creator-kit/cfroom_cli.py pack ./campfire_export ./my_custom_room.cfroom
 python3 creator-kit/cfroom_cli.py sha384 ./my_custom_room.cfroom
 ```
 
-**Note:** Blender is Z-up (`+Y` forward, `+Z` up). glTF `Y-up` export maps `(x, y, z)` in Blender to `(x, z, -y)` in Godot. The addon converts marker coordinates in `manifest.json` automatically.
+**Note:** Blender is Z-up (`+Y` forward, `+Z` up). glTF `Y-up` export maps `(x, y, z)` in Blender to `(x, z, -y)` in Godot. The addon converts marker coordinates in `manifest.json` on export.
 
 ---
 
@@ -231,3 +231,9 @@ Every `.cfroom` pack shared in the Campfire Workshop or public hubs must obey th
   ]
 }
 ```
+
+---
+
+## License
+
+Apache License 2.0 — see [`../LICENSE`](../LICENSE).
