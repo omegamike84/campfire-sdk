@@ -432,17 +432,17 @@ pub async fn pqc_derive_password_keys(
             time_cost: None,
             parallelism: None,
         });
-        let (m, a, v) = derive_password_keys(
+        let (_m, a, v) = derive_password_keys(
             &pw,
             &salt,
             p.memory_kib.unwrap_or(ARGON2_MEMORY_KIB),
             p.time_cost.unwrap_or(ARGON2_TIME_COST),
             p.parallelism.unwrap_or(ARGON2_PARALLELISM),
         )?;
-        let (m, a, v) = (Zeroizing::new(m), Zeroizing::new(a), Zeroizing::new(v));
+        let (_m, a, v) = (Zeroizing::new(_m), Zeroizing::new(a), Zeroizing::new(v));
         let vault_h = reg.insert_vault_wrap_key(&v)?;
         Ok(DerivedKeysDto {
-            master_b64: b64_enc(&m),
+            master_b64: String::new(),
             primary_secret_b64: b64_enc(&a),
             vault_key_b64: b64_enc(&vault_h),
         })
@@ -469,17 +469,17 @@ pub async fn pqc_derive_recovery_keys(
             time_cost: None,
             parallelism: None,
         });
-        let (m, a, v) = derive_recovery_keys(
+        let (_m, a, v) = derive_recovery_keys(
             &rec,
             &salt,
             p.memory_kib.unwrap_or(ARGON2_MEMORY_KIB),
             p.time_cost.unwrap_or(ARGON2_TIME_COST),
             p.parallelism.unwrap_or(ARGON2_PARALLELISM),
         )?;
-        let (m, a, v) = (Zeroizing::new(m), Zeroizing::new(a), Zeroizing::new(v));
+        let (_m, a, v) = (Zeroizing::new(_m), Zeroizing::new(a), Zeroizing::new(v));
         let vault_h = reg.insert_vault_wrap_key(&v)?;
         Ok(DerivedKeysDto {
-            master_b64: b64_enc(&m),
+            master_b64: String::new(),
             primary_secret_b64: b64_enc(&a),
             vault_key_b64: b64_enc(&vault_h),
         })

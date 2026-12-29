@@ -12,6 +12,7 @@ import {
   canonicalJsonCompactAscii,
   defaultSha384Hex,
   isNonPeeredFederatedDm,
+  parseContactCardInput,
   selectSafeIceConfig,
   verifyConstellationMeshRoster,
   verifyConstellationVoucher,
@@ -128,4 +129,24 @@ test("Phase 19 selectSafeIceConfig protects IP privacy on non-peered DMs", () =>
   assert.equal(blocked.mode, "blocked_no_turn");
   assert.equal(blocked.rtcConfig, null);
   assert.equal(blocked.fallbackReason, "non_peered_dm_requires_turn_relay");
+});
+
+test("H2 parseContactCardInput preserves intro_token case and rejects bad URIs", () => {
+  const plain = parseContactCardInput("  Alice@Example.ORG ");
+  assert.deepEqual(plain, {
+    handle: "alice@example.org",
+    introToken: null,
+    fingerprintSha384: null,
+  });
+
+  const fp = "ab".repeat(48);
+  const parsed = parseContactCardInput(
+    `campfire://contact/Alice@Beta.Test?fp=${fp.toUpperCase()}&intro=AbCdEf_123-XyZ`,
+  );
+  assert.equal(parsed.handle, "alice@beta.test");
+  assert.equal(parsed.introToken, "AbCdEf_123-XyZ");
+  assert.equal(parsed.fingerprintSha384, fp);
+
+  assert.throws(() => parseContactCardInput("campfire://contact/not-a-federated-handle?intro=tok"));
+  assert.throws(() => parseContactCardInput("campfire://contact/alice@b.test?fp=bad&intro=tok"));
 });

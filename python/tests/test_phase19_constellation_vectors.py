@@ -128,3 +128,49 @@ def test_select_safe_ice_config_and_reachability() -> None:
     )
     assert blocked["mode"] == "blocked_no_turn"
     assert blocked["rtc_config"] is None
+
+
+def test_dm_thread_trust_parsing_fail_closed_and_contact_card_uri() -> None:
+    from campfire_sdk.client import CampfireClient
+    from campfire_sdk.models import DmThread
+
+    # Default DmThread fails closed (None, not local/True).
+    default_dm = DmThread(
+        dm_id="d1",
+        channel_id="c1",
+        peer_id="u1",
+        peer_username="bob",
+        peer_handle="bob@remote.test",
+        peer_display_name="Bob",
+        current_key_epoch=1,
+    )
+    assert default_dm.peer_trust_tier is None
+    assert default_dm.is_peered_domain is None
+    assert is_non_peered_federated_dm(default_dm) is True
+
+    # _parse_dm_thread preserves peer_trust_tier & is_peered_domain from /api/v1/dms.
+    parsed_const = CampfireClient._parse_dm_thread(
+        {
+            "dm_id": "d2",
+            "channel_id": "c2",
+            "peer": {"id": "u2", "username": "bob", "handle": "bob@b.test", "display_name": "Bob"},
+            "peer_trust_tier": "constellation",
+            "is_peered_domain": False,
+        }
+    )
+    assert parsed_const.peer_trust_tier == "constellation"
+    assert parsed_const.is_peered_domain is False
+    assert is_non_peered_federated_dm(parsed_const) is True
+
+    parsed_peered = CampfireClient._parse_dm_thread(
+        {
+            "dm_id": "d3",
+            "channel_id": "c3",
+            "peer": {"id": "u3", "username": "cal", "handle": "cal@c.test", "display_name": "Cal"},
+            "peer_trust_tier": "peered",
+            "is_peered_domain": True,
+        }
+    )
+    assert parsed_peered.peer_trust_tier == "peered"
+    assert parsed_peered.is_peered_domain is True
+    assert is_non_peered_federated_dm(parsed_peered) is False

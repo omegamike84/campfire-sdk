@@ -1362,8 +1362,8 @@ class DmThread:
     participants: tuple[DmParticipant, ...] = ()
     disappearing_ttl_seconds: int | None = None
     retention_mode: str = "archive"
-    peer_trust_tier: str = "local"
-    is_peered_domain: bool = True
+    peer_trust_tier: str | None = None
+    is_peered_domain: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

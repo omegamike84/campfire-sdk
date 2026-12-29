@@ -2804,6 +2804,16 @@ class CampfireClient(_Phase17Wave1Mixin):
             participants=participants,
             disappearing_ttl_seconds=r.get("disappearing_ttl_seconds"),
             retention_mode=str(r.get("retention_mode") or "archive"),
+            peer_trust_tier=(
+                str(r["peer_trust_tier"])
+                if isinstance(r.get("peer_trust_tier"), str)
+                else None
+            ),
+            is_peered_domain=(
+                r["is_peered_domain"]
+                if isinstance(r.get("is_peered_domain"), bool)
+                else None
+            ),
         )
 
     async def list_dms(self) -> list[DmThread]:
@@ -2894,16 +2904,24 @@ class CampfireClient(_Phase17Wave1Mixin):
             for r in rows
         ]
 
-    async def send_friend_request(self, handle: str) -> dict[str, Any]:
-        """Send a friend request to a local ``username`` or federated ``username@domain``."""
+    async def send_friend_request(
+        self, handle: str, *, intro_token: str | None = None
+    ) -> dict[str, Any]:
+        """Send a friend request to a handle or ``campfire://contact/...`` URI."""
+        raw = handle.strip()
+        parsed_intro: str | None = None
+        if raw.lower().startswith("campfire://contact/"):
+            parsed_cc = crypto.parse_contact_card_uri(raw)
+            norm_handle = parsed_cc.handle.strip().lower()
+            parsed_intro = parsed_cc.intro_token.strip() or None
+        else:
+            norm_handle = raw.lower()
+        eff_intro = (intro_token.strip() if intro_token else None) or parsed_intro
+        body: dict[str, Any] = {"handle": norm_handle}
+        if eff_intro:
+            body["intro_token"] = eff_intro
         return dict(
-            (
-                await self._request(
-                    "POST",
-                    "/api/v1/friends/request",
-                    json_body={"handle": handle.strip().lower()},
-                )
-            ).json()
+            (await self._request("POST", "/api/v1/friends/request", json_body=body)).json()
         )
 
     # ------------------------------------------------------------------

@@ -19,6 +19,7 @@ import {
   zeroBytes,
 } from "./bytes.ts";
 import { padMessagePayload, unpadMessagePayload } from "./privacy.ts";
+import { parseContactCardInput } from "./constellation.ts";
 import {
   CEK_MERKLE_BATCH_SIG_DOMAIN,
   buildCekEnvelopeAadPortable,
@@ -971,10 +972,15 @@ export class CampfirePortableClient<
 
   async listFriends(): Promise<FriendEntry[]> { return messagingOps.listFriendsImpl.call(this as any); }
 
-  async sendFriendRequest(handle: string): Promise<Record<string, any>> {
-    return this.requestJson("POST", "/api/v1/friends/request", {
-      body: { handle: handle.trim().toLowerCase() },
-    });
+  async sendFriendRequest(
+    handle: string,
+    opts?: { introToken?: string },
+  ): Promise<Record<string, any>> {
+    const parsed = parseContactCardInput(handle);
+    const intro = (opts?.introToken ?? parsed.introToken ?? "").trim();
+    const body: Record<string, any> = { handle: parsed.handle };
+    if (intro) body.intro_token = intro;
+    return this.requestJson("POST", "/api/v1/friends/request", { body });
   }
 
   async acceptFriendRequest(peerUserId: string): Promise<Record<string, any>> {
@@ -1022,6 +1028,8 @@ export class CampfirePortableClient<
       participants,
       disappearing_ttl_seconds: r.disappearing_ttl_seconds ?? null,
       retention_mode: typeof r.retention_mode === "string" && r.retention_mode ? r.retention_mode : "archive",
+      peer_trust_tier: typeof r.peer_trust_tier === "string" ? r.peer_trust_tier : undefined,
+      is_peered_domain: typeof r.is_peered_domain === "boolean" ? r.is_peered_domain : undefined,
     };
   }
 

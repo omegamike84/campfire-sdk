@@ -389,6 +389,52 @@ function filterTurnServers(iceServers: readonly IceServerLike[]): IceServerLike[
   return out;
 }
 
+export interface ParsedContactCardInput {
+  handle: string;
+  introToken: string | null;
+  fingerprintSha384: string | null;
+}
+
+/**
+ * Browser-safe parser for Add Friend inputs accepting either a plain handle
+ * (`user` / `user@domain`) or a `campfire://contact/<handle>?fp=...&intro=...` URI.
+ * Preserves case on `intro_token`!
+ */
+export function parseContactCardInput(raw: string): ParsedContactCardInput {
+  const trimmed = String(raw ?? "").trim();
+  if (!/^campfire:\/\/contact\//i.test(trimmed)) {
+    return {
+      handle: trimmed.toLowerCase(),
+      introToken: null,
+      fingerprintSha384: null,
+    };
+  }
+  const rest = trimmed.slice("campfire://contact/".length);
+  const qIdx = rest.indexOf("?");
+  const rawHandle = (qIdx >= 0 ? rest.slice(0, qIdx) : rest).trim();
+  let decodedHandle = rawHandle;
+  try {
+    decodedHandle = decodeURIComponent(rawHandle);
+  } catch {
+    throw new Error("Invalid percent-encoding in contact card handle");
+  }
+  const handle = decodedHandle.trim().toLowerCase();
+  if (!handle || !handle.includes("@")) {
+    throw new Error("Contact card URI must contain a federated user@domain handle");
+  }
+  const params = new URLSearchParams(qIdx >= 0 ? rest.slice(qIdx + 1) : "");
+  const introRaw = (params.get("intro") ?? "").trim();
+  const fpRaw = (params.get("fp") ?? "").trim().toLowerCase();
+  if (fpRaw && !/^[0-9a-f]{96}$/.test(fpRaw)) {
+    throw new Error("Contact card fingerprint must be 96 lowercase hex characters");
+  }
+  return {
+    handle,
+    introToken: introRaw || null,
+    fingerprintSha384: fpRaw || null,
+  };
+}
+
 /**
  * Select an IP-privacy-safe ICE configuration for a DM WebRTC connection.
  * Non-peered federated DMs MUST NEVER emit `host` or `srflx` candidates.

@@ -19,7 +19,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const CFKH_MAGIC: [u8; 8] = *b"CFKHv1\0\0";
 pub const CFKH_HANDLE_LEN: usize = 24;
-const MAX_KEY_HANDLES: usize = 4096;
+const MAX_KEY_HANDLES: usize = 65536;
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub enum StoredSecretKey {
@@ -99,12 +99,15 @@ impl KeyHandleRegistry {
             .write()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
         // Deduplicate identical secret material to avoid exhausting MAX_KEY_HANDLES on re-seal.
-        // Never promote a non-exportable handle (`vault_exportable = false`) to exportable.
-        for (existing_id, existing) in map.iter() {
+        // Upgrade vault_exportable when proven by vault unwrap (`seal_vault_json`).
+        for (existing_id, existing) in map.iter_mut() {
             if existing.key.same_kind(&key)
                 && existing.key.as_bytes().len() == key.as_bytes().len()
                 && bool::from(existing.key.as_bytes().ct_eq(key.as_bytes()))
             {
+                if vault_exportable && !existing.vault_exportable {
+                    existing.vault_exportable = true;
+                }
                 return Ok(encode_handle(existing_id));
             }
         }

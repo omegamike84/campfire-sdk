@@ -408,31 +408,41 @@ impl P2pStreamState {
             .inner
             .lock()
             .map_err(|_| "P2pStreamState lock poisoned".to_string())?;
-        let entry = map
-            .get_mut(transfer_id)
-            .ok_or_else(|| "Unknown P2P transfer ID".to_string())?;
-        let next = entry
-            .received_bytes
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| "P2P transfer size overflow".to_string())?;
-        if next > MAX_P2P_FILE_BYTES {
-            return Err(format!("P2P transfer exceeded {MAX_P2P_FILE_BYTES} bytes"));
+        let err = (|| -> Result<u64, String> {
+            let entry = map
+                .get_mut(transfer_id)
+                .ok_or_else(|| "Unknown P2P transfer ID".to_string())?;
+            let next = entry
+                .received_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "P2P transfer size overflow".to_string())?;
+            if next > MAX_P2P_FILE_BYTES {
+                return Err(format!("P2P transfer exceeded {MAX_P2P_FILE_BYTES} bytes"));
+            }
+            if entry.expected_size > 0 && next > entry.expected_size {
+                return Err(format!(
+                    "P2P transfer exceeded declared size ({next} > {})",
+                    entry.expected_size
+                ));
+            }
+            let file = entry
+                .file
+                .as_mut()
+                .ok_or_else(|| "P2P transfer file already closed".to_string())?;
+            file.write_all(chunk)
+                .map_err(|e| format!("P2P temp write failed: {e}"))?;
+            entry.hasher.update(chunk);
+            entry.received_bytes = next;
+            Ok(next)
+        })();
+        if err.is_err() {
+            // Immediately drop & unlink partial temp file on write/bounds failure.
+            if let Some(mut stale) = map.remove(transfer_id) {
+                stale.file.take();
+                let _ = fs::remove_file(&stale.temp_path);
+            }
         }
-        if entry.expected_size > 0 && next > entry.expected_size {
-            return Err(format!(
-                "P2P transfer exceeded declared size ({next} > {})",
-                entry.expected_size
-            ));
-        }
-        let file = entry
-            .file
-            .as_mut()
-            .ok_or_else(|| "P2P transfer file already closed".to_string())?;
-        file.write_all(chunk)
-            .map_err(|e| format!("P2P temp write failed: {e}"))?;
-        entry.hasher.update(chunk);
-        entry.received_bytes = next;
-        Ok(next)
+        err
     }
 
     pub fn finalize_to_path(&self, transfer_id: &str, dest_path: &Path) -> Result<String, String> {
@@ -901,10 +911,11 @@ mod tests {
         assert!(st.finalize_to_path("tx-bad", &bad_dest).is_err());
         assert!(!bad_dest.exists());
 
-        // Exceeding declared size must fail.
+        // Exceeding declared size must fail AND immediately remove entry from map.
         st.open_recv("tx-over", "o.bin", 4, &bad_digest).unwrap();
         assert!(st.write_chunk("tx-over", b"12345").is_err());
-        st.abort("tx-over");
+        assert!(st.write_chunk("tx-over", b"1").is_err());
+        assert!(st.inner.lock().unwrap().get("tx-over").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

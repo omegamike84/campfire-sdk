@@ -1007,3 +1007,39 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
         let ts_env = &v["mesh_sync_tampered"]["envelope"];
         assert!(verify_mesh_sync_payload(&ts_env["payload"], &ts_env["signature"], &peer_pub, now, 300).is_err());
     }
+
+    #[test]
+    fn h2_vault_export_upgrade_after_account_seal() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let reg = KeyHandleRegistry::new();
+        let sig_raw = vec![0x11u8; 64];
+        let kem_raw = vec![0x22u8; 96];
+        let acct_json = serde_json::json!({
+            "ik_sig_priv_b64": B64.encode(&sig_raw),
+            "dk_kem_priv_b64": B64.encode(&kem_raw),
+        })
+        .to_string();
+        // Simulate app restart: store_list_accounts_sealed registers handles with vault_exportable=false.
+        let sealed_acct = reg.seal_account_payload_json(&acct_json).unwrap();
+        let acct_val: Value = serde_json::from_str(&sealed_acct).unwrap();
+        let sig_h = acct_val["ik_sig_priv_b64"].as_str().unwrap();
+        // Before vault unwrap, unsealing vault JSON MUST fail (non-exportable).
+        let vault_raw = serde_json::json!({
+            "ik_sig_priv_b64": sig_h,
+            "dk_kem_priv_b64": acct_val["dk_kem_priv_b64"].as_str().unwrap(),
+        });
+        assert!(reg.unseal_vault_json(&serde_json::to_vec(&vault_raw).unwrap()).is_err());
+        // After proving vault unwrap (seal_vault_json), handle upgrades to vault_exportable=true.
+        let raw_vault_for_unwrap = serde_json::json!({
+            "ik_sig_priv_b64": B64.encode(&sig_raw),
+            "dk_kem_priv_b64": B64.encode(&kem_raw),
+        });
+        let re_sealed = reg
+            .seal_vault_json(&serde_json::to_vec(&raw_vault_for_unwrap).unwrap())
+            .unwrap();
+        let unsealed = reg.unseal_vault_json(&re_sealed).unwrap();
+        let unsealed_val: Value = serde_json::from_slice(&unsealed).unwrap();
+        assert_eq!(unsealed_val["ik_sig_priv_b64"].as_str().unwrap(), B64.encode(&sig_raw));
+    }

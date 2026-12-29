@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import * as crypto from "./crypto.ts";
+import { parseContactCardInput } from "./constellation.ts";
 import {
   buildEmbedEnvelope,
   buildTextEnvelope,
@@ -537,6 +538,8 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
       participants,
       disappearing_ttl_seconds: r.disappearing_ttl_seconds ?? null,
       retention_mode: typeof r.retention_mode === "string" && r.retention_mode ? r.retention_mode : "archive",
+      peer_trust_tier: typeof r.peer_trust_tier === "string" ? r.peer_trust_tier : undefined,
+      is_peered_domain: typeof r.is_peered_domain === "boolean" ? r.is_peered_domain : undefined,
     };
   }
 
@@ -550,11 +553,16 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
 
   async listFriends(): Promise<FriendEntry[]> { return nodeCryptoOps.listFriendsImpl.call(this); }
 
-  /** Send a friend request to a local `username` or federated `username@domain` handle. */
-  async sendFriendRequest(handle: string): Promise<Record<string, unknown>> {
-    return this.request<Record<string, unknown>>("POST", "/api/v1/friends/request", {
-      body: { handle: handle.trim().toLowerCase() },
-    });
+  /** Send a friend request to a local `username`, `username@domain`, or `campfire://contact/...` URI. */
+  async sendFriendRequest(
+    handle: string,
+    opts?: { introToken?: string },
+  ): Promise<Record<string, unknown>> {
+    const parsed = parseContactCardInput(handle);
+    const intro = (opts?.introToken ?? parsed.introToken ?? "").trim();
+    const body: Record<string, unknown> = { handle: parsed.handle };
+    if (intro) body.intro_token = intro;
+    return this.request<Record<string, unknown>>("POST", "/api/v1/friends/request", { body });
   }
 
   async acceptFriendRequest(peerUserId: string): Promise<Record<string, unknown>> { return nodeCryptoOps.acceptFriendRequestImpl.call(this, peerUserId); }
