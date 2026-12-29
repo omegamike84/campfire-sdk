@@ -476,6 +476,85 @@ export interface PortableTreeKemState {
   nodePrivs: Map<number, Uint8Array>;
 }
 
+export interface SerializedPortableTreeKemState {
+  version: 1;
+  channel_id: string;
+  epoch: number;
+  leaf_count: number;
+  own_leaf_idx: number;
+  node_privs: Record<string, string>;
+}
+
+export function serializePortableTreeKemState(
+  state: PortableTreeKemState,
+): SerializedPortableTreeKemState {
+  const nodePrivs: Record<string, string> = {};
+  for (const [idx, priv] of state.nodePrivs.entries()) {
+    if (!Number.isInteger(idx) || idx < 0) {
+      throw new RangeError(`Invalid TreeKEM node index: ${String(idx)}`);
+    }
+    nodePrivs[String(idx)] = b64Encode(priv);
+  }
+  return {
+    version: 1,
+    channel_id: state.channelId.trim().toLowerCase(),
+    epoch: state.epoch,
+    leaf_count: state.leafCount,
+    own_leaf_idx: state.ownLeafIdx,
+    node_privs: nodePrivs,
+  };
+}
+
+export function deserializePortableTreeKemState(raw: unknown): PortableTreeKemState {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("TreeKEM state must be an object");
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.version !== 1) {
+    throw new Error(`Unsupported TreeKEM state version: ${String(rec.version)}`);
+  }
+  const channelId = typeof rec.channel_id === "string" ? rec.channel_id.trim().toLowerCase() : "";
+  if (!channelId) throw new Error("TreeKEM state channel_id must be a non-empty string");
+  const epoch = Number(rec.epoch);
+  const leafCount = Number(rec.leaf_count);
+  const ownLeafIdx = Number(rec.own_leaf_idx);
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new Error(`Invalid TreeKEM state epoch: ${String(rec.epoch)}`);
+  }
+  if (!Number.isInteger(leafCount) || leafCount < 1) {
+    throw new Error(`Invalid TreeKEM state leaf_count: ${String(rec.leaf_count)}`);
+  }
+  if (!Number.isInteger(ownLeafIdx) || ownLeafIdx < 0 || ownLeafIdx >= leafCount) {
+    throw new Error(`Invalid TreeKEM state own_leaf_idx: ${String(rec.own_leaf_idx)}`);
+  }
+  const rawPrivs = rec.node_privs;
+  if (!rawPrivs || typeof rawPrivs !== "object" || Array.isArray(rawPrivs)) {
+    throw new Error("TreeKEM state node_privs must be an object");
+  }
+  const nodePrivs = new Map<number, Uint8Array>();
+  for (const [k, v] of Object.entries(rawPrivs as Record<string, unknown>)) {
+    if (!/^\d+$/.test(k) || typeof v !== "string" || !v) {
+      throw new Error(`Invalid TreeKEM node_privs entry: ${k}`);
+    }
+    const idx = Number(k);
+    if (!Number.isSafeInteger(idx) || idx < 0) {
+      throw new Error(`Invalid TreeKEM node index: ${k}`);
+    }
+    const decoded = b64Decode(v);
+    if (decoded.byteLength === 0) {
+      throw new Error(`Empty TreeKEM node private key at index ${k}`);
+    }
+    nodePrivs.set(idx, decoded);
+  }
+  return {
+    channelId,
+    epoch,
+    leafCount,
+    ownLeafIdx,
+    nodePrivs,
+  };
+}
+
 function treekemCapacity(leafCount: number): number {
   let cap = 1;
   while (cap < leafCount) cap <<= 1;

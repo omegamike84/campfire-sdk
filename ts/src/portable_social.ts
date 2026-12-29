@@ -153,7 +153,7 @@ export function listChannelMembers(
 ): Promise<ChannelMemberEntry[] | ChannelMemberPage> {
   const params = new URLSearchParams();
   if (options.paginated) params.set("paginated", "true");
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  params.set("limit", String(options.limit ?? 200));
   if (options.afterId) params.set("after_id", options.afterId);
   const qs = params.toString();
   return ctx.requestJson<ChannelMemberEntry[] | ChannelMemberPage>(

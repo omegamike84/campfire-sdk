@@ -78,8 +78,20 @@ export interface KdfParams {
   parallelism?: number;
 }
 
+export const CFKH_MAGIC = new Uint8Array([0x43, 0x46, 0x4b, 0x48, 0x76, 0x31, 0x00, 0x00]); // "CFKHv1\0\0"
+export const CFKH_HANDLE_LEN = 24;
+
+export function isOpaqueKeyHandle(bytes: Uint8Array | null | undefined): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== CFKH_HANDLE_LEN) return false;
+  for (let i = 0; i < CFKH_MAGIC.byteLength; i += 1) {
+    if (bytes[i] !== CFKH_MAGIC[i]) return false;
+  }
+  return true;
+}
+
 export interface CampfireCryptoProvider {
   randomBytes(length: number): Promise<Uint8Array>;
+  randomCek?(): Promise<Uint8Array>;
   sha256?(data: Uint8Array): Promise<Uint8Array>;
   sha384(data: Uint8Array): Promise<Uint8Array>;
   hkdfSha384?(

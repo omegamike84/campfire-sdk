@@ -25,6 +25,11 @@ export interface AccountDeleteResponse {
   affected_channels: string[];
 }
 
+export interface RecoveryParamsResponse {
+  recovery_salt: string;
+  kdf_params_json: Record<string, unknown>;
+}
+
 export interface RecoveryChallengeParams {
   username: string;
   recovery_auth_secret_b64: string;
@@ -146,6 +151,17 @@ export function deleteAccount(
     body.totp_code = payload.totp_code;
   }
   return ctx.requestJson<AccountDeleteResponse>("DELETE", "/api/v1/auth/me", { body });
+}
+
+/** `POST /api/v1/auth/recovery/params` — enumeration-safe recovery salt & KDF lookup. */
+export function recoveryParams(
+  ctx: PortableDomainContext,
+  username: string,
+): Promise<RecoveryParamsResponse> {
+  return ctx.requestJson<RecoveryParamsResponse>("POST", "/api/v1/auth/recovery/params", {
+    body: { username },
+    auth: false,
+  });
 }
 
 /** `POST /api/v1/auth/recovery/challenge` */

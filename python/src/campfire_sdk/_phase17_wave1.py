@@ -66,6 +66,16 @@ class _Phase17Wave1Mixin:
             body["totp_code"] = totp_code
         return dict((await self._request("DELETE", "/api/v1/auth/me", json_body=body)).json())
 
+    async def recovery_params(self, username: str) -> dict[str, Any]:
+        """Fetch enumeration-safe recovery salt via ``POST /api/v1/auth/recovery/params``."""
+        resp = await self._request(
+            "POST",
+            "/api/v1/auth/recovery/params",
+            json_body={"username": username},
+            auth=False,
+        )
+        return dict(resp.json())
+
     async def recovery_challenge(
         self,
         *,

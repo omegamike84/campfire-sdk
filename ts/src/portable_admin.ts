@@ -171,8 +171,13 @@ export function createInvite(
   ctx: PortableDomainContext,
   payload: { grants_role?: string; expires_in_hours?: number | null; max_uses?: number | null } = {},
 ): Promise<Record<string, any>> {
+  const body = {
+    grants_role: payload.grants_role === undefined ? "member" : payload.grants_role,
+    expires_in_hours: payload.expires_in_hours === undefined ? 72 : payload.expires_in_hours,
+    max_uses: payload.max_uses === undefined ? 1 : payload.max_uses,
+  };
   return ctx.requestJson<Record<string, any>>("POST", "/api/v1/invites", {
-    body: { ...payload },
+    body,
   });
 }
 

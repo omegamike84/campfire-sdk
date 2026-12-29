@@ -16,6 +16,8 @@ export const PORTABLE_SPQR_DH_RATCHET_INFO = utf8Encode("campfire-dm-dh-ratchet-
 export const PORTABLE_SPQR_PQ_RATCHET_INFO = utf8Encode("campfire-dm-pq-ratchet-v1");
 export const PORTABLE_SPQR_CHAIN_STEP_INFO = utf8Encode("campfire-dm-chain-v1");
 export const PORTABLE_SPQR_AAD_PREFIX = utf8Encode("campfire-dm-ratchet-aad-v1|");
+export const PORTABLE_PREKEY_SIG_DOMAIN = utf8Encode("campfire-prekey-sig-v1|");
+export const PORTABLE_PQXDH_SALT = utf8Encode("campfire-pqxdh-v1");
 export const PORTABLE_SPQR_KEM_INTERVAL = 16;
 export const PORTABLE_MAX_SKIPPED_CHAIN_KEYS = 256;
 
@@ -118,6 +120,248 @@ async function x25519Dh(priv: Uint8Array, peerPub: Uint8Array): Promise<Uint8Arr
   );
   if (isAllZero(bits)) throw new Error("X25519 low-order point rejected");
   return bits;
+}
+
+export function buildPortablePrekeySigPayload(
+  deviceId: string,
+  signedPrekeyId: number,
+  spkX25519Pub: Uint8Array,
+  spkMlkemPub: Uint8Array,
+): Uint8Array {
+  const dev = deviceId.trim().toLowerCase();
+  if (!dev || dev.includes("|")) throw new Error("Invalid device_id in prekey payload");
+  if (!Number.isInteger(signedPrekeyId) || signedPrekeyId < 1) {
+    throw new Error(`signed_prekey_id must be >= 1, got ${String(signedPrekeyId)}`);
+  }
+  if (spkX25519Pub.byteLength !== X25519_LEN) {
+    throw new Error(`spk_x25519_pub must be ${X25519_LEN} bytes`);
+  }
+  if (spkMlkemPub.byteLength !== MLKEM768_PUB_LEN) {
+    throw new Error(`spk_mlkem_pub must be ${MLKEM768_PUB_LEN} bytes`);
+  }
+  return concatBytes(utf8Encode(`${dev}|${signedPrekeyId}|`), spkX25519Pub, spkMlkemPub);
+}
+
+export async function derivePortablePqxdhSk(params: {
+  dhEkSpk: Uint8Array;
+  dhIkSpk: Uint8Array;
+  kemSsSpk: Uint8Array;
+  dmId: string;
+  initDeviceId: string;
+  respDeviceId: string;
+  dhEkOpk?: Uint8Array | null;
+  kemSsOpk?: Uint8Array | null;
+}): Promise<Uint8Array> {
+  if (isAllZero(params.dhEkSpk) || isAllZero(params.dhIkSpk)) {
+    throw new Error("Rejected all-zero X25519 shared secret in PQXDH");
+  }
+  const hasOpkDh = params.dhEkOpk !== undefined && params.dhEkOpk !== null;
+  const hasOpkKem = params.kemSsOpk !== undefined && params.kemSsOpk !== null;
+  if (hasOpkDh !== hasOpkKem) {
+    throw new Error("dhEkOpk and kemSsOpk must both be provided or both omitted");
+  }
+  let ikm: Uint8Array;
+  if (hasOpkDh && hasOpkKem) {
+    if (isAllZero(params.dhEkOpk!)) {
+      throw new Error("Rejected all-zero X25519 OPK shared secret in PQXDH");
+    }
+    ikm = concatBytes(params.dhEkSpk, params.dhIkSpk, params.kemSsSpk, params.dhEkOpk!, params.kemSsOpk!);
+  } else {
+    ikm = concatBytes(params.dhEkSpk, params.dhIkSpk, params.kemSsSpk);
+  }
+  const info = utf8Encode(
+    `${params.dmId.trim().toLowerCase()}|${params.initDeviceId.trim().toLowerCase()}|${params.respDeviceId.trim().toLowerCase()}`,
+  );
+  try {
+    return await hkdf384(ikm, PORTABLE_PQXDH_SALT, info, KEY_LEN);
+  } finally {
+    zeroBytes(ikm);
+  }
+}
+
+export interface PortablePrekeyLocalState {
+  device_id: string;
+  signed_prekey_id: number;
+  spk_x25519_pub_b64: string;
+  spk_x25519_priv_b64: string;
+  spk_mlkem_pub_b64: string;
+  spk_mlkem_priv_b64: string;
+  one_time_prekeys: Record<
+    string,
+    {
+      opk_id: number;
+      x25519_pub_b64: string;
+      x25519_priv_b64: string;
+      mlkem_pub_b64: string;
+      mlkem_priv_b64: string;
+    }
+  >;
+}
+
+export async function generatePortablePrekeyBundle(params: {
+  deviceId: string;
+  ikSigPriv: Uint8Array;
+  hybridSign: (ikSigPriv: Uint8Array, domain: Uint8Array, message: Uint8Array) => Promise<Uint8Array>;
+  mlkem: PortableMlkemProvider;
+  signedPrekeyId?: number;
+  opkCount?: number;
+  startOpkId?: number;
+}): Promise<{ uploadPayload: Record<string, any>; localState: PortablePrekeyLocalState }> {
+  const dev = params.deviceId.trim().toLowerCase();
+  const spkId = params.signedPrekeyId ?? 1;
+  const opkCount = params.opkCount ?? 32;
+  const startOpkId = params.startOpkId ?? 1;
+  if (!Number.isInteger(spkId) || spkId < 1) throw new RangeError("signedPrekeyId must be >= 1");
+  if (!Number.isInteger(opkCount) || opkCount < 0 || opkCount > 200) {
+    throw new RangeError("opkCount must be in [0, 200]");
+  }
+  const spkX = await x25519Keygen();
+  const spkMl = await params.mlkem.mlkemKeygen();
+  const sigPayload = buildPortablePrekeySigPayload(dev, spkId, spkX.publicKey, spkMl.publicKey);
+  const spkSig = await params.hybridSign(params.ikSigPriv, PORTABLE_PREKEY_SIG_DOMAIN, sigPayload);
+
+  const uploadOpks: Array<Record<string, any>> = [];
+  const localOpks: PortablePrekeyLocalState["one_time_prekeys"] = {};
+  for (let i = 0; i < opkCount; i += 1) {
+    const opkId = startOpkId + i;
+    const ox = await x25519Keygen();
+    const oml = await params.mlkem.mlkemKeygen();
+    uploadOpks.push({
+      opk_id: opkId,
+      opk_x25519_pub_b64: b64Encode(ox.publicKey),
+      opk_mlkem_pub_b64: b64Encode(oml.publicKey),
+    });
+    localOpks[String(opkId)] = {
+      opk_id: opkId,
+      x25519_pub_b64: b64Encode(ox.publicKey),
+      x25519_priv_b64: b64Encode(ox.privateKey),
+      mlkem_pub_b64: b64Encode(oml.publicKey),
+      mlkem_priv_b64: b64Encode(oml.privateKey),
+    };
+  }
+
+  return {
+    uploadPayload: {
+      device_id: dev,
+      signed_prekey_id: spkId,
+      spk_x25519_pub_b64: b64Encode(spkX.publicKey),
+      spk_mlkem_pub_b64: b64Encode(spkMl.publicKey),
+      spk_sig_b64: b64Encode(spkSig),
+      one_time_prekeys: uploadOpks,
+    },
+    localState: {
+      device_id: dev,
+      signed_prekey_id: spkId,
+      spk_x25519_pub_b64: b64Encode(spkX.publicKey),
+      spk_x25519_priv_b64: b64Encode(spkX.privateKey),
+      spk_mlkem_pub_b64: b64Encode(spkMl.publicKey),
+      spk_mlkem_priv_b64: b64Encode(spkMl.privateKey),
+      one_time_prekeys: localOpks,
+    },
+  };
+}
+
+export async function initiatePortablePqxdh(params: {
+  dmId: string;
+  initDeviceId: string;
+  respBundle: Record<string, any>;
+  respIkSigPub: Uint8Array;
+  hybridVerify: (
+    ikSigPub: Uint8Array,
+    domain: Uint8Array,
+    message: Uint8Array,
+    signature: Uint8Array,
+  ) => Promise<boolean>;
+  mlkem: PortableMlkemProvider;
+}): Promise<{
+  ratchet: PortableSpqrDoubleRatchet;
+  initMetadata: Record<string, any>;
+}> {
+  const respDeviceId = String(params.respBundle.device_id ?? "").trim().toLowerCase();
+  const spkId = Number(params.respBundle.signed_prekey_id);
+  const spkXPub = b64Decode(String(params.respBundle.spk_x25519_pub_b64 ?? ""));
+  const spkMlPub = b64Decode(String(params.respBundle.spk_mlkem_pub_b64 ?? ""));
+  const spkSig = b64Decode(String(params.respBundle.spk_sig_b64 ?? ""));
+  const payload = buildPortablePrekeySigPayload(respDeviceId, spkId, spkXPub, spkMlPub);
+  const ok = await params.hybridVerify(
+    params.respIkSigPub,
+    PORTABLE_PREKEY_SIG_DOMAIN,
+    payload,
+    spkSig,
+  );
+  if (!ok) {
+    throw new Error(`Invalid signed prekey signature for device ${respDeviceId}`);
+  }
+  const ekX = await x25519Keygen();
+  const ikEphemeralX = await x25519Keygen();
+  const dhEkSpk = await x25519Dh(ekX.privateKey, spkXPub);
+  const dhIkSpk = await x25519Dh(ikEphemeralX.privateKey, spkXPub);
+  const spkEncap = await params.mlkem.mlkemEncapsulate(spkMlPub);
+
+  const rawOpk =
+    params.respBundle.one_time_prekey ??
+    (Array.isArray(params.respBundle.one_time_prekeys)
+      ? params.respBundle.one_time_prekeys[0]
+      : null);
+  let opkId: number | null = null;
+  let opkKemCtB64: string | null = null;
+  let dhEkOpk: Uint8Array | null = null;
+  let kemSsOpk: Uint8Array | null = null;
+  if (rawOpk && typeof rawOpk === "object") {
+    opkId = Number(rawOpk.opk_id);
+    const opkXPub = b64Decode(String(rawOpk.opk_x25519_pub_b64 ?? ""));
+    const opkMlPub = b64Decode(String(rawOpk.opk_mlkem_pub_b64 ?? ""));
+    dhEkOpk = await x25519Dh(ekX.privateKey, opkXPub);
+    const opkEncap = await params.mlkem.mlkemEncapsulate(opkMlPub);
+    opkKemCtB64 = b64Encode(opkEncap.ciphertext);
+    kemSsOpk = opkEncap.sharedSecret;
+  }
+
+  let rootKey: Uint8Array;
+  try {
+    rootKey = await derivePortablePqxdhSk({
+      dhEkSpk,
+      dhIkSpk,
+      kemSsSpk: spkEncap.sharedSecret,
+      dmId: params.dmId,
+      initDeviceId: params.initDeviceId,
+      respDeviceId,
+      dhEkOpk,
+      kemSsOpk,
+    });
+  } finally {
+    zeroBytes(ekX.privateKey);
+    zeroBytes(ikEphemeralX.privateKey);
+    zeroBytes(dhEkSpk);
+    zeroBytes(dhIkSpk);
+    zeroBytes(spkEncap.sharedSecret);
+    if (dhEkOpk) zeroBytes(dhEkOpk);
+    if (kemSsOpk) zeroBytes(kemSsOpk);
+  }
+
+  const ratchet = await PortableSpqrDoubleRatchet.initAlice({
+    dmId: params.dmId,
+    mlkem: params.mlkem,
+    sharedSecret: rootKey,
+    remoteDhPub: spkXPub,
+    remotePqPub: spkMlPub,
+  });
+  zeroBytes(rootKey);
+
+  return {
+    ratchet,
+    initMetadata: {
+      dm_id: params.dmId.trim().toLowerCase(),
+      init_device_id: params.initDeviceId.trim().toLowerCase(),
+      resp_device_id: respDeviceId,
+      signed_prekey_id: spkId,
+      opk_id: opkId,
+      ek_x25519_pub_b64: b64Encode(ekX.publicKey),
+      ik_x25519_pub_b64: b64Encode(ikEphemeralX.publicKey),
+      spk_kem_ct_b64: b64Encode(spkEncap.ciphertext),
+      opk_kem_ct_b64: opkKemCtB64,
+    },
+  };
 }
 
 export async function stepPortableSpqrDhRatchet(
