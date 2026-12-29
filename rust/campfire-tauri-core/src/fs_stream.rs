@@ -847,9 +847,112 @@ pub async fn p2p_recv_abort(
     Ok(())
 }
 
+const MAX_APPROVED_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+fn is_allowed_image_magic_bytes(buf: &[u8]) -> bool {
+    if buf.len() >= 8 && &buf[..4] == b"\x89PNG" && &buf[4..8] == b"\r\n\x1a\n" {
+        return true;
+    }
+    if buf.len() >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff {
+        return true;
+    }
+    if buf.len() >= 12 && &buf[..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        return true;
+    }
+    false
+}
+
+/// Read an approved PNG/JPEG/WebP image file into memory (capped at 25 MiB)
+/// so the WebView can strip EXIF/GPS metadata and generate an encrypted preview
+/// before uploading. Rejects non-image tokens and symlinks.
+pub fn read_approved_image_bytes_blocking(
+    paths: &ApprovedFilePathsState,
+    file_token: &str,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let cap = if max_bytes == 0 {
+        MAX_APPROVED_IMAGE_BYTES
+    } else {
+        max_bytes.min(MAX_APPROVED_IMAGE_BYTES)
+    };
+    let entry = paths.resolve_read(file_token, true)?;
+    if entry.size_bytes > cap {
+        return Err(format!("Image exceeds maximum size ({cap} bytes)"));
+    }
+    let sym_meta = fs::symlink_metadata(&entry.path)
+        .map_err(|e| format!("Failed to stat approved image: {e}"))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err("Approved path is not a regular file".into());
+    }
+    if sym_meta.len() > cap {
+        return Err(format!("Image exceeds maximum size ({cap} bytes)"));
+    }
+    let f = File::open(&entry.path)
+        .map_err(|e| format!("Failed to open approved image: {e}"))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("Failed to stat approved image: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("Approved path is not a regular file".into());
+    }
+    if meta.len() > cap {
+        return Err(format!("Image exceeds maximum size ({cap} bytes)"));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read approved image: {e}"))?;
+    if buf.len() as u64 > cap {
+        return Err(format!("Image exceeds maximum size ({cap} bytes)"));
+    }
+    if !is_allowed_image_magic_bytes(&buf) {
+        return Err("Approved file token is not a supported PNG, JPEG, or WebP image".into());
+    }
+    Ok(B64.encode(&buf))
+}
+
+#[tauri::command]
+pub async fn fs_read_approved_image_bytes(
+    window: tauri::WebviewWindow,
+    paths: State<'_, ApprovedFilePathsState>,
+    file_token: String,
+    max_bytes: Option<u64>,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let state = paths.inner().clone();
+    let cap = max_bytes.unwrap_or(MAX_APPROVED_IMAGE_BYTES);
+    tokio::task::spawn_blocking(move || read_approved_image_bytes_blocking(&state, &file_token, cap))
+        .await
+        .map_err(|e| format!("Approved image read task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_image_read_checks_magic_and_consumes() {
+        let dir = std::env::temp_dir().join(format!("cf-img-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("pic.png");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(b"payload");
+        fs::write(&png_path, &png).unwrap();
+
+        let txt_path = dir.join("note.txt");
+        fs::write(&txt_path, b"not an image").unwrap();
+
+        let state = ApprovedFilePathsState::default();
+        let picked_png = state.register_read_path(png_path, Some(1024)).unwrap();
+        let b64 = read_approved_image_bytes_blocking(&state, &picked_png.token, 1024).unwrap();
+        assert_eq!(B64.decode(b64).unwrap(), png);
+        assert!(read_approved_image_bytes_blocking(&state, &picked_png.token, 1024).is_err());
+
+        let picked_txt = state.register_read_path(txt_path, Some(1024)).unwrap();
+        assert!(read_approved_image_bytes_blocking(&state, &picked_txt.token, 1024).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sanitize_filename_strips_traversal_and_controls() {
