@@ -177,7 +177,7 @@ test("Phase 14 domain constants and sets", () => {
   );
   assert.deepEqual(
     [...VALID_REACHABILITY_TIERS].sort(),
-    ["contact_card_only", "friends_only", "message_requests", "peered_servers"],
+    ["constellation_servers", "contact_card_only", "friends_only", "message_requests", "peered_servers"],
   );
   assert.deepEqual(
     [...VALID_FEDERATION_ACCESS_VALUES].sort(),

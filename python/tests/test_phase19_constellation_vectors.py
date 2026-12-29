@@ -14,6 +14,8 @@ from campfire_sdk.constellation import (
     CONSTELLATION_VOUCHER_SIG_DOMAIN,
     ConstellationVerificationError,
     canonical_json_compact_ascii,
+    is_non_peered_federated_dm,
+    select_safe_ice_config,
     verify_constellation_mesh_roster,
     verify_constellation_voucher,
     verify_mesh_sync_payload,
@@ -83,3 +85,34 @@ def test_mesh_sync_vector_valid_and_tampered() -> None:
             peer_pub,
             now=now,
         )
+
+
+def test_select_safe_ice_config_and_reachability() -> None:
+    from campfire_sdk.models import VALID_REACHABILITY_TIERS
+
+    assert "constellation_servers" in VALID_REACHABILITY_TIERS
+    servers = [
+        {"urls": "stun:stun.example.org:3478"},
+        {"urls": ["stun:s2.example.org:3478", "turns:turn.example.org:5349"]},
+    ]
+    assert (
+        is_non_peered_federated_dm({"peer_trust_tier": "peered", "is_peered_domain": True}) is False
+    )
+    assert is_non_peered_federated_dm({"peer_trust_tier": "constellation"}) is True
+
+    direct = select_safe_ice_config(
+        servers, {"peer_trust_tier": "peered", "is_peered_domain": True}
+    )
+    assert direct["mode"] == "direct"
+    assert direct["rtc_config"]["iceTransportPolicy"] == "all"
+
+    relay = select_safe_ice_config(servers, {"peer_trust_tier": "lease", "is_peered_domain": False})
+    assert relay["mode"] == "relay_only"
+    assert relay["rtc_config"]["iceTransportPolicy"] == "relay"
+    assert relay["rtc_config"]["iceServers"][0]["urls"] == ["turns:turn.example.org:5349"]
+
+    blocked = select_safe_ice_config(
+        [{"urls": "stun:stun.example.org:3478"}], {"peer_trust_tier": "open"}
+    )
+    assert blocked["mode"] == "blocked_no_turn"
+    assert blocked["rtc_config"] is None

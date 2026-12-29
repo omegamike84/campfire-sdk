@@ -404,11 +404,86 @@ export function getAdminFederationSettings(
 
 export function updateAdminFederationSettings(
   ctx: PortableDomainContext,
-  payload: { federation_enabled?: boolean; dm_federation_policy?: string },
+  payload: {
+    federation_enabled?: boolean;
+    dm_federation_policy?: string;
+    allow_contact_card_dms?: boolean;
+  },
 ): Promise<Record<string, any>> {
   return ctx.requestJson<Record<string, any>>("PATCH", "/api/v1/admin/federation/settings", {
     body: { ...payload },
   });
+}
+
+export function listConstellationHubs(
+  ctx: PortableDomainContext,
+): Promise<Record<string, any>[]> {
+  return ctx.requestJson<Record<string, any>[]>("GET", "/api/v1/admin/constellations");
+}
+
+export function addConstellationHub(
+  ctx: PortableDomainContext,
+  payload: {
+    nexus_url: string;
+    send_telemetry?: boolean;
+    list_publicly?: boolean;
+    enable_constellation_dms?: boolean;
+    bootstrap?: boolean;
+  },
+): Promise<Record<string, any>> {
+  return ctx.requestJson<Record<string, any>>("POST", "/api/v1/admin/constellations", {
+    body: { ...payload },
+  });
+}
+
+export function updateConstellationHub(
+  ctx: PortableDomainContext,
+  hubId: string,
+  payload: {
+    send_telemetry?: boolean;
+    list_publicly?: boolean;
+    enable_constellation_dms?: boolean;
+  },
+): Promise<Record<string, any>> {
+  return ctx.requestJson<Record<string, any>>(
+    "PATCH",
+    `/api/v1/admin/constellations/${encodeURIComponent(hubId)}`,
+    { body: { ...payload } },
+  );
+}
+
+export async function deleteConstellationHub(
+  ctx: PortableDomainContext,
+  hubId: string,
+): Promise<void> {
+  await ctx.requestJson<void>(
+    "DELETE",
+    `/api/v1/admin/constellations/${encodeURIComponent(hubId)}`,
+  );
+}
+
+export function syncConstellationHubs(
+  ctx: PortableDomainContext,
+): Promise<Record<string, any>> {
+  return ctx.requestJson<Record<string, any>>("POST", "/api/v1/admin/constellations/sync");
+}
+
+export async function getNexusMeshStatus(
+  nexusUrl: string,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<Record<string, any>> {
+  const base = nexusUrl.trim().replace(/\/+$/, "");
+  if (!base.startsWith("https://") && !base.startsWith("http://")) {
+    throw new Error("nexusUrl must be a valid http(s) URL");
+  }
+  const resp = await fetchFn(`${base}/api/v1/nexus/mesh/status`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  if (!resp.ok) {
+    throw new Error(`Nexus mesh status request failed: HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as Record<string, any>;
 }
 
 export function listAdminFederationPeers(

@@ -1191,6 +1191,8 @@ export interface DmThread {
   participants: DmParticipant[];
   disappearing_ttl_seconds?: number | null;
   retention_mode?: string;
+  peer_trust_tier?: "local" | "peered" | "constellation" | "lease" | "open";
+  is_peered_domain?: boolean;
 }
 
 export interface BotCommandInvocation {
@@ -2589,15 +2591,59 @@ export const PHASE14_WS_EVENTS: ReadonlySet<string> = new Set([
 export type ReachabilityTier =
   | "friends_only"
   | "peered_servers"
+  | "constellation_servers"
   | "message_requests"
   | "contact_card_only";
 
 export const VALID_REACHABILITY_TIERS: ReadonlySet<string> = new Set([
   "friends_only",
   "peered_servers",
+  "constellation_servers",
   "message_requests",
   "contact_card_only",
 ]);
+
+export type DmFederationPolicy = "local_only" | "peered_only" | "constellation" | "open";
+
+export interface ConstellationHub {
+  id: string;
+  nexus_url: string;
+  nexus_id: string | null;
+  endorsed_mesh_peers_count: number;
+  active_failover_url: string | null;
+  active_failover_nexus_id: string | null;
+  send_telemetry: boolean;
+  list_publicly: boolean;
+  enable_constellation_dms: boolean;
+  has_cached_voucher: boolean;
+  voucher_expires_at: string | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateConstellationHubInput {
+  nexus_url: string;
+  send_telemetry?: boolean;
+  list_publicly?: boolean;
+  enable_constellation_dms?: boolean;
+  bootstrap?: boolean;
+}
+
+export interface UpdateConstellationHubInput {
+  send_telemetry?: boolean;
+  list_publicly?: boolean;
+  enable_constellation_dms?: boolean;
+}
+
+export interface ConstellationSyncResult {
+  synced: number;
+  failed_over: number;
+  failed_back: number;
+  delisted: number;
+  errors: string[];
+}
 
 export type FederationAccess = "local_only" | "peered_only" | "open_guests";
 

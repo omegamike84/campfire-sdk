@@ -11,6 +11,8 @@ import {
   ConstellationVerificationError,
   canonicalJsonCompactAscii,
   defaultSha384Hex,
+  isNonPeeredFederatedDm,
+  selectSafeIceConfig,
   verifyConstellationMeshRoster,
   verifyConstellationVoucher,
   verifyMeshSyncPayload,
@@ -85,4 +87,33 @@ test("Phase 19 mesh sync vector verifies valid and rejects tampered", async () =
       ),
     ConstellationVerificationError,
   );
+});
+
+test("Phase 19 selectSafeIceConfig protects IP privacy on non-peered DMs", () => {
+  const servers = [
+    { urls: "stun:stun.example.org:3478" },
+    { urls: ["stun:s2.example.org:3478", "turns:turn.example.org:5349"], username: "u", credential: "p" },
+  ];
+  assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "local", is_peered_domain: true }), false);
+  assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "peered", is_peered_domain: true }), false);
+  assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "constellation", is_peered_domain: false }), true);
+  assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "lease" }), true);
+
+  const direct = selectSafeIceConfig(servers, { peer_trust_tier: "peered", is_peered_domain: true });
+  assert.equal(direct.mode, "direct");
+  assert.equal(direct.rtcConfig?.iceTransportPolicy, "all");
+  assert.equal(direct.rtcConfig?.iceServers.length, 2);
+
+  const relay = selectSafeIceConfig(servers, { peer_trust_tier: "constellation", is_peered_domain: false });
+  assert.equal(relay.mode, "relay_only");
+  assert.equal(relay.rtcConfig?.iceTransportPolicy, "relay");
+  assert.deepEqual(relay.rtcConfig?.iceServers[0].urls, ["turns:turn.example.org:5349"]);
+
+  const blocked = selectSafeIceConfig([{ urls: "stun:stun.example.org:3478" }], {
+    peer_trust_tier: "lease",
+    is_peered_domain: false,
+  });
+  assert.equal(blocked.mode, "blocked_no_turn");
+  assert.equal(blocked.rtcConfig, null);
+  assert.equal(blocked.fallbackReason, "non_peered_dm_requires_turn_relay");
 });

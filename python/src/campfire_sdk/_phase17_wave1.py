@@ -870,6 +870,7 @@ class _Phase17Wave1Mixin:
         *,
         federation_enabled: bool | None = None,
         dm_federation_policy: str | None = None,
+        allow_contact_card_dms: bool | None = None,
     ) -> dict[str, Any]:
         """Update federation settings via ``PATCH /api/v1/admin/federation/settings``."""
         body: dict[str, Any] = {}
@@ -877,11 +878,81 @@ class _Phase17Wave1Mixin:
             body["federation_enabled"] = bool(federation_enabled)
         if dm_federation_policy is not None:
             body["dm_federation_policy"] = dm_federation_policy
+        if allow_contact_card_dms is not None:
+            body["allow_contact_card_dms"] = bool(allow_contact_card_dms)
         resp = await self._request(
             "PATCH",
             "/api/v1/admin/federation/settings",
             json_body=body,
         )
+        return dict(resp.json())
+
+    async def list_constellation_hubs(self) -> list[dict[str, Any]]:
+        """List configured Constellation hubs via ``GET /api/v1/admin/constellations``."""
+        rows = (await self._request("GET", "/api/v1/admin/constellations")).json()
+        return [dict(r) for r in rows]
+
+    async def add_constellation_hub(
+        self,
+        *,
+        nexus_url: str,
+        send_telemetry: bool = False,
+        list_publicly: bool = False,
+        enable_constellation_dms: bool = False,
+        bootstrap: bool = True,
+    ) -> dict[str, Any]:
+        """Add a Constellation hub via ``POST /api/v1/admin/constellations``."""
+        resp = await self._request(
+            "POST",
+            "/api/v1/admin/constellations",
+            json_body={
+                "nexus_url": nexus_url,
+                "send_telemetry": bool(send_telemetry),
+                "list_publicly": bool(list_publicly),
+                "enable_constellation_dms": bool(enable_constellation_dms),
+                "bootstrap": bool(bootstrap),
+            },
+        )
+        return dict(resp.json())
+
+    async def update_constellation_hub(
+        self,
+        hub_id: str,
+        *,
+        send_telemetry: bool | None = None,
+        list_publicly: bool | None = None,
+        enable_constellation_dms: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update Constellation hub toggles via ``PATCH /api/v1/admin/constellations/{id}``."""
+        body: dict[str, Any] = {}
+        if send_telemetry is not None:
+            body["send_telemetry"] = bool(send_telemetry)
+        if list_publicly is not None:
+            body["list_publicly"] = bool(list_publicly)
+        if enable_constellation_dms is not None:
+            body["enable_constellation_dms"] = bool(enable_constellation_dms)
+        resp = await self._request(
+            "PATCH",
+            f"/api/v1/admin/constellations/{hub_id}",
+            json_body=body,
+        )
+        return dict(resp.json())
+
+    async def delete_constellation_hub(self, hub_id: str) -> None:
+        """Delete a Constellation hub via ``DELETE /api/v1/admin/constellations/{id}``."""
+        await self._request("DELETE", f"/api/v1/admin/constellations/{hub_id}")
+
+    async def sync_constellation_hubs(self) -> dict[str, Any]:
+        """Trigger Constellation sync via ``POST /api/v1/admin/constellations/sync``."""
+        return dict((await self._request("POST", "/api/v1/admin/constellations/sync")).json())
+
+    async def get_nexus_mesh_status(self, nexus_url: str) -> dict[str, Any]:
+        """Fetch public mesh status from ``GET {nexus_url}/api/v1/nexus/mesh/status``."""
+        base = nexus_url.strip().rstrip("/")
+        if not (base.startswith("https://") or base.startswith("http://")):
+            raise ValueError("nexus_url must be a valid http(s) URL")
+        resp = await self._http_client.get(f"{base}/api/v1/nexus/mesh/status")
+        resp.raise_for_status()
         return dict(resp.json())
 
     async def list_admin_federation_peers(self) -> list[dict[str, Any]]:

@@ -1362,6 +1362,8 @@ class DmThread:
     participants: tuple[DmParticipant, ...] = ()
     disappearing_ttl_seconds: int | None = None
     retention_mode: str = "archive"
+    peer_trust_tier: str = "local"
+    is_peered_domain: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -2956,6 +2958,7 @@ PHASE14_WS_EVENTS: frozenset[str] = frozenset(
 ReachabilityTier = Literal[
     "friends_only",
     "peered_servers",
+    "constellation_servers",
     "message_requests",
     "contact_card_only",
 ]
@@ -2963,6 +2966,7 @@ VALID_REACHABILITY_TIERS: frozenset[str] = frozenset(
     {
         "friends_only",
         "peered_servers",
+        "constellation_servers",
         "message_requests",
         "contact_card_only",
     }

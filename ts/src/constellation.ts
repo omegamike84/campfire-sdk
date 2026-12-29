@@ -324,3 +324,88 @@ export async function verifyMeshSyncPayload(
   }
   return payload;
 }
+
+export type DmTrustTier = "local" | "peered" | "constellation" | "lease" | "open";
+
+export interface DmTrustLike {
+  peer_trust_tier?: DmTrustTier | string | null;
+  is_peered_domain?: boolean | null;
+}
+
+export interface IceServerLike {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+  [key: string]: unknown;
+}
+
+export interface SafeIceSelection {
+  mode: "direct" | "relay_only" | "blocked_no_turn";
+  rtcConfig: { iceServers: IceServerLike[]; iceTransportPolicy: "all" | "relay" } | null;
+  fallbackReason: string | null;
+}
+
+export function isNonPeeredFederatedDm(dm: DmTrustLike | null | undefined): boolean {
+  if (!dm) return false;
+  if (dm.is_peered_domain === false) return true;
+  if (typeof dm.peer_trust_tier === "string") {
+    const tier = dm.peer_trust_tier.trim().toLowerCase();
+    if (tier === "constellation" || tier === "lease" || tier === "open") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function filterTurnServers(iceServers: readonly IceServerLike[]): IceServerLike[] {
+  const out: IceServerLike[] = [];
+  for (const entry of iceServers) {
+    if (!entry || typeof entry !== "object") continue;
+    const raw = entry.urls;
+    const list =
+      typeof raw === "string"
+        ? [raw]
+        : Array.isArray(raw)
+          ? raw.filter((u): u is string => typeof u === "string")
+          : [];
+    const filtered = list.filter((u) => /^turns?:/i.test(u.trim()));
+    if (filtered.length > 0) {
+      out.push({
+        ...entry,
+        urls: typeof raw === "string" ? filtered[0] : filtered,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Select an IP-privacy-safe ICE configuration for a DM WebRTC connection.
+ * Non-peered federated DMs MUST NEVER emit `host` or `srflx` candidates.
+ */
+export function selectSafeIceConfig(
+  iceServers: readonly IceServerLike[] | null | undefined,
+  dm: DmTrustLike | null | undefined,
+): SafeIceSelection {
+  const servers = Array.isArray(iceServers) ? [...iceServers] : [];
+  if (!isNonPeeredFederatedDm(dm)) {
+    return {
+      mode: "direct",
+      rtcConfig: { iceServers: servers, iceTransportPolicy: "all" },
+      fallbackReason: null,
+    };
+  }
+  const turnOnly = filterTurnServers(servers);
+  if (turnOnly.length > 0) {
+    return {
+      mode: "relay_only",
+      rtcConfig: { iceServers: turnOnly, iceTransportPolicy: "relay" },
+      fallbackReason: null,
+    };
+  }
+  return {
+    mode: "blocked_no_turn",
+    rtcConfig: null,
+    fallbackReason: "non_peered_dm_requires_turn_relay",
+  };
+}

@@ -1871,8 +1871,40 @@ export class CampfirePortableClient<
   updateAdminFederationSettings(payload: {
     federation_enabled?: boolean;
     dm_federation_policy?: string;
+    allow_contact_card_dms?: boolean;
   }): Promise<Record<string, any>> {
     return adminApi.updateAdminFederationSettings(this._domainCtx(), payload);
+  }
+  listConstellationHubs(): Promise<Record<string, any>[]> {
+    return adminApi.listConstellationHubs(this._domainCtx());
+  }
+  addConstellationHub(payload: {
+    nexus_url: string;
+    send_telemetry?: boolean;
+    list_publicly?: boolean;
+    enable_constellation_dms?: boolean;
+    bootstrap?: boolean;
+  }): Promise<Record<string, any>> {
+    return adminApi.addConstellationHub(this._domainCtx(), payload);
+  }
+  updateConstellationHub(
+    hubId: string,
+    payload: {
+      send_telemetry?: boolean;
+      list_publicly?: boolean;
+      enable_constellation_dms?: boolean;
+    },
+  ): Promise<Record<string, any>> {
+    return adminApi.updateConstellationHub(this._domainCtx(), hubId, payload);
+  }
+  deleteConstellationHub(hubId: string): Promise<void> {
+    return adminApi.deleteConstellationHub(this._domainCtx(), hubId);
+  }
+  syncConstellationHubs(): Promise<Record<string, any>> {
+    return adminApi.syncConstellationHubs(this._domainCtx());
+  }
+  getNexusMeshStatus(nexusUrl: string): Promise<Record<string, any>> {
+    return adminApi.getNexusMeshStatus(nexusUrl);
   }
   listAdminFederationPeers(): Promise<Record<string, any>[]> {
     return adminApi.listAdminFederationPeers(this._domainCtx());

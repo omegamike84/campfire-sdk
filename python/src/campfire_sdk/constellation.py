@@ -220,3 +220,70 @@ def verify_mesh_sync_payload(
             "Invalid ConstellationMeshSyncPayload hybrid signature"
         )
     return payload
+
+
+def is_non_peered_federated_dm(dm: dict[str, Any] | Any) -> bool:
+    """Return True when a DM thread connects to a non-peered remote server."""
+    if dm is None:
+        return False
+    is_peered = (
+        dm.get("is_peered_domain")
+        if isinstance(dm, dict)
+        else getattr(dm, "is_peered_domain", None)
+    )
+    tier = (
+        dm.get("peer_trust_tier") if isinstance(dm, dict) else getattr(dm, "peer_trust_tier", None)
+    )
+    if is_peered is False:
+        return True
+    return isinstance(tier, str) and tier.strip().lower() in {"constellation", "lease", "open"}
+
+
+def _filter_turn_servers(ice_servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    turn_only: list[dict[str, Any]] = []
+    for entry in ice_servers:
+        if not isinstance(entry, dict):
+            continue
+        raw_urls = entry.get("urls")
+        url_list = (
+            [raw_urls]
+            if isinstance(raw_urls, str)
+            else ([u for u in raw_urls if isinstance(u, str)] if isinstance(raw_urls, list) else [])
+        )
+        filtered = [u for u in url_list if u.strip().lower().startswith(("turn:", "turns:"))]
+        if filtered:
+            cloned = dict(entry)
+            cloned["urls"] = filtered[0] if isinstance(raw_urls, str) else filtered
+            turn_only.append(cloned)
+    return turn_only
+
+
+def select_safe_ice_config(
+    ice_servers: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    dm: dict[str, Any] | Any,
+) -> dict[str, Any]:
+    """Select an IP-privacy-safe ICE config for a DM WebRTC peer connection.
+
+    Non-peered federated DMs never emit ``host`` or ``srflx`` candidates: they
+    either force ``relay``-only via configured TURN servers, or return
+    ``mode="blocked_no_turn"`` so the client falls back to encrypted S2S files.
+    """
+    server_list = list(ice_servers or [])
+    if not is_non_peered_federated_dm(dm):
+        return {
+            "mode": "direct",
+            "rtc_config": {"iceServers": server_list, "iceTransportPolicy": "all"},
+            "fallback_reason": None,
+        }
+    turn_only = _filter_turn_servers(server_list)
+    if turn_only:
+        return {
+            "mode": "relay_only",
+            "rtc_config": {"iceServers": turn_only, "iceTransportPolicy": "relay"},
+            "fallback_reason": None,
+        }
+    return {
+        "mode": "blocked_no_turn",
+        "rtc_config": None,
+        "fallback_reason": "non_peered_dm_requires_turn_relay",
+    }
