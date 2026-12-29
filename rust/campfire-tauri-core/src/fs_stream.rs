@@ -15,7 +15,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -267,6 +267,12 @@ impl ApprovedFilePathsState {
             return Err("File token is not authorized for writing".into());
         }
         Ok(entry)
+    }
+
+    pub fn release(&self, token: &str) {
+        if let Ok(mut map) = self.inner.lock() {
+            map.remove(token);
+        }
     }
 
     pub fn clear_all(&self) {
@@ -926,6 +932,102 @@ pub async fn fs_read_approved_image_bytes(
         .map_err(|e| format!("Approved image read task failed: {e}"))?
 }
 
+pub fn hash_approved_file_sha384_blocking(
+    state: &ApprovedFilePathsState,
+    file_token: &str,
+) -> Result<String, String> {
+    let entry = state.resolve_read(file_token, false)?;
+    let meta = fs::symlink_metadata(&entry.path)
+        .map_err(|e| format!("Failed inspecting approved file: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("Approved file must be a regular file".into());
+    }
+    let mut f = File::open(&entry.path)
+        .map_err(|e| format!("Failed opening approved file: {e}"))?;
+    let mut hasher = Sha384::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading approved file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn read_approved_chunk_blocking(
+    state: &ApprovedFilePathsState,
+    file_token: &str,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if max_bytes == 0 || max_bytes > MAX_P2P_CHUNK_BYTES {
+        return Err(format!(
+            "Chunk max_bytes ({max_bytes}) must be in 1..={MAX_P2P_CHUNK_BYTES}"
+        ));
+    }
+    let entry = state.resolve_read(file_token, false)?;
+    let meta = fs::symlink_metadata(&entry.path)
+        .map_err(|e| format!("Failed inspecting approved file: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("Approved file must be a regular file".into());
+    }
+    let mut f = File::open(&entry.path)
+        .map_err(|e| format!("Failed opening approved file: {e}"))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Failed seeking approved file: {e}"))?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f
+        .read(&mut buf)
+        .map_err(|e| format!("Failed reading chunk: {e}"))?;
+    buf.truncate(n);
+    Ok(B64.encode(&buf))
+}
+
+#[tauri::command]
+pub async fn fs_hash_approved_file_sha384(
+    window: tauri::WebviewWindow,
+    paths: State<'_, ApprovedFilePathsState>,
+    file_token: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let state = paths.inner().clone();
+    tokio::task::spawn_blocking(move || hash_approved_file_sha384_blocking(&state, &file_token))
+        .await
+        .map_err(|e| format!("Approved file hash task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn fs_read_approved_chunk(
+    window: tauri::WebviewWindow,
+    paths: State<'_, ApprovedFilePathsState>,
+    file_token: String,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let state = paths.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        read_approved_chunk_blocking(&state, &file_token, offset, max_bytes)
+    })
+    .await
+    .map_err(|e| format!("Approved file chunk task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn fs_release_approved_token(
+    window: tauri::WebviewWindow,
+    paths: State<'_, ApprovedFilePathsState>,
+    file_token: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    paths.release(&file_token);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,6 +1121,44 @@ mod tests {
         assert!(st.write_chunk("tx-over", b"12345").is_err());
         assert!(st.write_chunk("tx-over", b"1").is_err());
         assert!(st.inner.lock().unwrap().get("tx-over").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approved_hash_chunk_and_release_behave_safely() {
+        let dir = std::env::temp_dir().join(format!("cf-chunk-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("stream.bin");
+        let data: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&file, &data).unwrap();
+
+        let state = ApprovedFilePathsState::default();
+        let picked = state.register_read_path(file, Some(1024 * 1024)).unwrap();
+
+        // Streaming SHA-384 matches full hash and is non-consuming.
+        let digest = hash_approved_file_sha384_blocking(&state, &picked.token).unwrap();
+        assert_eq!(digest, hex::encode(sha384_bytes(&data)));
+
+        // Chunk reads succeed up to MAX_P2P_CHUNK_BYTES and reject oversized max_bytes.
+        let c0 = B64
+            .decode(read_approved_chunk_blocking(&state, &picked.token, 0, 64 * 1024).unwrap())
+            .unwrap();
+        assert_eq!(c0, &data[..64 * 1024]);
+        let c1 = B64
+            .decode(read_approved_chunk_blocking(&state, &picked.token, 140_000, 64 * 1024).unwrap())
+            .unwrap();
+        assert_eq!(c1, &data[140_000..]);
+        let eof = B64
+            .decode(read_approved_chunk_blocking(&state, &picked.token, data.len() as u64, 1024).unwrap())
+            .unwrap();
+        assert!(eof.is_empty());
+        assert!(read_approved_chunk_blocking(&state, &picked.token, 0, MAX_P2P_CHUNK_BYTES + 1).is_err());
+
+        // Explicit release invalidates further reads.
+        state.release(&picked.token);
+        assert!(hash_approved_file_sha384_blocking(&state, &picked.token).is_err());
+        assert!(read_approved_chunk_blocking(&state, &picked.token, 0, 1024).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

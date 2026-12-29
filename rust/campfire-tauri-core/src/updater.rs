@@ -7,14 +7,16 @@
 //!   `version|platform|download_url|sha384|size_bytes|published_at|notes_sha384`
 //! signed under domain prefix `b"campfire-desktop-release-v1|"`.
 
+use crate::fs_stream::ApprovedFilePathsState;
 use crate::pqc::primitives::hybrid_verify;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
+use tauri::State;
 use url::Url;
 
 pub const RELEASE_MANIFEST_SIG_DOMAIN: &[u8] = b"campfire-desktop-release-v1|";
@@ -62,6 +64,15 @@ pub struct UpdateCheckResultDto {
     pub size_bytes: Option<u64>,
     pub release_notes: Option<String>,
     pub published_at: Option<String>,
+    pub verified_signature: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadReleaseResultDto {
+    pub saved_path: String,
+    pub version: String,
+    pub sha384: String,
+    pub size_bytes: u64,
     pub verified_signature: bool,
 }
 
@@ -310,6 +321,25 @@ pub fn verify_downloaded_artifact_sha384(
     Ok(())
 }
 
+/// Verify a streamed sibling `.part` file against expected SHA-384 and size;
+/// unlinks `.part` on any error and atomically renames into `dest_path` on success.
+pub fn finalize_verified_part_file(
+    part_path: &Path,
+    dest_path: &Path,
+    expected_sha384: &str,
+    expected_size: u64,
+) -> Result<(), String> {
+    if let Err(err) = verify_downloaded_artifact_sha384(part_path, expected_sha384, expected_size) {
+        let _ = std::fs::remove_file(part_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(part_path, dest_path) {
+        let _ = std::fs::remove_file(part_path);
+        return Err(format!("Failed moving verified update into place: {err}"));
+    }
+    Ok(())
+}
+
 pub fn current_platform_slug() -> &'static str {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return "linux-x86_64";
@@ -427,6 +457,163 @@ pub async fn updater_check_update(
     })
 }
 
+#[tauri::command]
+pub async fn updater_download_and_verify_release(
+    window: tauri::WebviewWindow,
+    paths: State<'_, ApprovedFilePathsState>,
+    manifest_url: Option<String>,
+    current_version: String,
+    save_token: String,
+) -> Result<DownloadReleaseResultDto, String> {
+    crate::require_main_window(&window)?;
+    let _ = parse_semver(&current_version)?;
+
+    let pub_b64 = DEFAULT_RELEASE_SIGNING_PUB_B64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Signed update channel is not configured in this build".to_string())?;
+    let default_url = DEFAULT_RELEASE_MANIFEST_URL
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Signed update channel is not configured in this build".to_string())?;
+    let raw_url = match manifest_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(requested) if requested != default_url => {
+            return Err(
+                "Requested manifest_url does not match the embedded release manifest URL".into(),
+            );
+        }
+        _ => default_url.to_string(),
+    };
+    let safe_manifest_url = validate_https_url(&raw_url, "manifest_url")?;
+    crate::net::validate_safe_origin_pub(&safe_manifest_url)?;
+    let pub_key = B64
+        .decode(pub_b64)
+        .map_err(|_| "Embedded release signing key is invalid base64".to_string())?;
+
+    let tls_cfg = crate::net::build_rustls_client_config_pub(None)?;
+    let manifest_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(crate::net::SafeDnsResolver))
+        .use_preconfigured_tls(tls_cfg)
+        .build()
+        .map_err(|e| format!("Failed to build HTTPS updater client: {e}"))?;
+    let mut m_resp = manifest_client
+        .get(&safe_manifest_url)
+        .send()
+        .await
+        .map_err(|e| format!("Update manifest request failed: {e}"))?;
+    if !m_resp.status().is_success() {
+        return Err(format!("Update server returned HTTP {}", m_resp.status()));
+    }
+    if let Some(cl) = m_resp.content_length() {
+        if cl > MAX_MANIFEST_BYTES as u64 {
+            return Err("Release manifest exceeds 64 KiB cap".into());
+        }
+    }
+    let mut m_body = Vec::new();
+    while let Some(chunk) = m_resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read release manifest: {e}"))?
+    {
+        if m_body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err("Release manifest exceeds 64 KiB cap".into());
+        }
+        m_body.extend_from_slice(&chunk);
+    }
+
+    let verified = verify_signed_release_manifest(
+        &m_body,
+        &pub_key,
+        &current_version,
+        current_platform_slug(),
+    )?;
+    if !is_newer_semver(&verified.version, &current_version)? {
+        return Err("No newer verified release is available".into());
+    }
+    crate::net::validate_safe_origin_pub(&verified.download_url)?;
+
+    let dest_entry = paths.resolve_write(&save_token, true)?;
+    let parent = dest_entry
+        .path
+        .parent()
+        .ok_or_else(|| "Save destination has no parent directory".to_string())?;
+    let dest_name = dest_entry
+        .path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("update.bin");
+    let part_path = parent.join(format!("{dest_name}.{}.part", uuid::Uuid::new_v4()));
+
+    let dl_tls_cfg = crate::net::build_rustls_client_config_pub(None)?;
+    let dl_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(crate::net::SafeDnsResolver))
+        .use_preconfigured_tls(dl_tls_cfg)
+        .build()
+        .map_err(|e| format!("Failed to build HTTPS release download client: {e}"))?;
+
+    let mut d_resp = dl_client
+        .get(&verified.download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Release download failed: {e}"))?;
+    if !d_resp.status().is_success() {
+        return Err(format!("Release server returned HTTP {}", d_resp.status()));
+    }
+    if let Some(cl) = d_resp.content_length() {
+        if cl > verified.size_bytes || cl > MAX_RELEASE_ARTIFACT_BYTES {
+            return Err("Release download exceeds declared manifest size".into());
+        }
+    }
+
+    let mut part_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .map_err(|e| format!("Failed creating staging file: {e}"))?;
+    let mut written: u64 = 0;
+    let stream_res: Result<(), String> = async {
+        while let Some(chunk) = d_resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Release download stream interrupted: {e}"))?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > verified.size_bytes || written > MAX_RELEASE_ARTIFACT_BYTES {
+                return Err("Downloaded artifact exceeded declared manifest size".into());
+            }
+            part_file
+                .write_all(&chunk)
+                .map_err(|e| format!("Failed writing staging file: {e}"))?;
+        }
+        part_file
+            .flush()
+            .map_err(|e| format!("Failed flushing staging file: {e}"))?;
+        Ok(())
+    }
+    .await;
+    drop(part_file);
+    if let Err(err) = stream_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    finalize_verified_part_file(&part_path, &dest_entry.path, &verified.sha384, verified.size_bytes)?;
+    Ok(DownloadReleaseResultDto {
+        saved_path: dest_entry.path.to_string_lossy().to_string(),
+        version: verified.version,
+        sha384: verified.sha384,
+        size_bytes: verified.size_bytes,
+        verified_signature: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +710,39 @@ mod tests {
         assert!(verify_downloaded_artifact_sha384(&path, &sha384_hex(b"other"), data.len() as u64).is_err());
         assert!(verify_downloaded_artifact_sha384(&path, &good_sha, (data.len() - 1) as u64).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn finalize_verified_part_file_renames_valid_and_unlinks_bad() {
+        let dir = std::env::temp_dir().join(format!("cf-upd-fin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = b"verified-release-binary-payload";
+        let good_sha = sha384_hex(data);
+
+        // Valid artifact -> renamed to dest, .part removed.
+        let part_ok = dir.join("rel.part");
+        let dest_ok = dir.join("rel.AppImage");
+        std::fs::write(&part_ok, data).unwrap();
+        finalize_verified_part_file(&part_ok, &dest_ok, &good_sha, data.len() as u64).unwrap();
+        assert!(!part_ok.exists());
+        assert_eq!(std::fs::read(&dest_ok).unwrap(), data);
+
+        // Bad SHA -> .part unlinked, dest NOT created.
+        let part_bad = dir.join("bad.part");
+        let dest_bad = dir.join("bad.AppImage");
+        std::fs::write(&part_bad, data).unwrap();
+        assert!(finalize_verified_part_file(&part_bad, &dest_bad, &sha384_hex(b"nope"), data.len() as u64).is_err());
+        assert!(!part_bad.exists());
+        assert!(!dest_bad.exists());
+
+        // Size mismatch -> .part unlinked, dest NOT created.
+        let part_sz = dir.join("sz.part");
+        let dest_sz = dir.join("sz.AppImage");
+        std::fs::write(&part_sz, data).unwrap();
+        assert!(finalize_verified_part_file(&part_sz, &dest_sz, &good_sha, (data.len() + 1) as u64).is_err());
+        assert!(!part_sz.exists());
+        assert!(!dest_sz.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
