@@ -630,6 +630,7 @@ class CampfireClient(_Phase17Wave1Mixin):
         self._cek_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
         self._device_key_cache: OrderedDict[str, DeviceKey] = OrderedDict()
         self._dm_ratchets: dict[str, Any] = {}
+        self._pqxdh_responder: Any = None
         self._treekem_states: dict[str, Any] = {}
         self._pinned_community_root: dict[str, Any] | None = None
         self._migration_seq: int = 0
@@ -2067,6 +2068,9 @@ class CampfireClient(_Phase17Wave1Mixin):
             enc_aad = frame.aad
             chain_index = int(frame.header.msg_index)
             ratchet_header_dict = frame.header.to_dict()
+            pending_init = getattr(dm_ratchet, "pending_pqxdh_init", None)
+            if isinstance(pending_init, Mapping):
+                ratchet_header_dict["pqxdh_init"] = dict(pending_init)
         else:
             encrypted = crypto.encrypt_message(
                 cek=cek,
@@ -2604,6 +2608,24 @@ class CampfireClient(_Phase17Wave1Mixin):
         raw_ratchet_hdr = row.get("ratchet_header")
         has_ratchet = row.get("chain_index") is not None or raw_ratchet_hdr is not None
         dm_ratchet = self.get_dm_ratchet(channel_id) if has_ratchet else None
+        if (
+            has_ratchet
+            and dm_ratchet is None
+            and isinstance(raw_ratchet_hdr, Mapping)
+            and isinstance(raw_ratchet_hdr.get("pqxdh_init"), Mapping)
+            and self._pqxdh_responder is not None
+        ):
+            import inspect
+
+            init_meta = raw_ratchet_hdr["pqxdh_init"]
+            resp_dev = str(init_meta.get("resp_device_id") or "").strip().lower()
+            if resp_dev and self.device_id and resp_dev == self.device_id.strip().lower():
+                bootstrapped = self._pqxdh_responder(channel_id, init_meta)
+                if inspect.isawaitable(bootstrapped):
+                    bootstrapped = await bootstrapped
+                if bootstrapped is not None:
+                    self.set_dm_ratchet(channel_id, bootstrapped)
+                    dm_ratchet = bootstrapped
         if has_ratchet and (dm_ratchet is None or not isinstance(raw_ratchet_hdr, Mapping)):
             raise crypto.CampfireCryptoError(
                 f"unsupported_ratchet_envelope: message {msg_id} uses Phase 14.5 ratchet headers"
@@ -5895,6 +5917,10 @@ class CampfireClient(_Phase17Wave1Mixin):
     def set_dm_ratchet(self, channel_id: str, ratchet: Any) -> None:
         """Attach an active ``SpqrDoubleRatchet`` session for a 1:1 DM."""
         self._dm_ratchets[channel_id.strip().lower()] = ratchet
+
+    def set_pqxdh_responder(self, handler: Any) -> None:
+        """Register an optional responder callback for session-opening ``pqxdh_init`` headers."""
+        self._pqxdh_responder = handler
 
     def get_dm_ratchet(self, channel_id: str) -> Any | None:
         return self._dm_ratchets.get(channel_id.strip().lower())

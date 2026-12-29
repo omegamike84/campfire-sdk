@@ -1043,3 +1043,80 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
         let unsealed_val: Value = serde_json::from_slice(&unsealed).unwrap();
         assert_eq!(unsealed_val["ik_sig_priv_b64"].as_str().unwrap(), B64.encode(&sig_raw));
     }
+
+    #[test]
+    fn r1_seal_unseal_ratchet_treekem_prekey_and_spqr_handles() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let reg = KeyHandleRegistry::new();
+        let (_tk_pub, tk_priv) = kem_keygen().unwrap();
+        let (_dx_pub, dx_priv) = x25519_keygen().unwrap();
+        let (_pq_pub, pq_priv) = mlkem768_keygen().unwrap();
+        let (_opk_x_pub, opk_x_priv) = x25519_keygen().unwrap();
+        let (_opk_ml_pub, opk_ml_priv) = mlkem768_keygen().unwrap();
+        let rk = [0x33u8; 32];
+        let ck = [0x44u8; 32];
+        let sk = [0x55u8; 32];
+
+        let payload = serde_json::json!({
+            "treekem_states": {
+                "ch-1": { "node_privs": { "0": B64.encode(&tk_priv) } }
+            },
+            "dm_ratchet_states": {
+                "dm-1": {
+                    "root_key": B64.encode(rk),
+                    "send_chain_key": B64.encode(ck),
+                    "recv_chain_key": serde_json::Value::Null,
+                    "local_dh_priv": B64.encode(&dx_priv),
+                    "local_pq_priv": B64.encode(&pq_priv),
+                    "prev_local_pq_priv": serde_json::Value::Null,
+                    "skipped_keys": { "aa:0:0": B64.encode(sk) }
+                }
+            },
+            "prekey_state": {
+                "device_id": "dev-1",
+                "signed_prekey_id": 1,
+                "spk_x25519_priv_b64": B64.encode(&dx_priv),
+                "spk_mlkem_priv_b64": B64.encode(&pq_priv),
+                "one_time_prekeys": {
+                    "1": {
+                        "opk_id": 1,
+                        "x25519_priv_b64": B64.encode(&opk_x_priv),
+                        "mlkem_priv_b64": B64.encode(&opk_ml_priv),
+                    }
+                }
+            }
+        });
+        let sealed = reg.seal_account_payload_json(&payload.to_string()).unwrap();
+        let sv: Value = serde_json::from_str(&sealed).unwrap();
+        assert!(is_handle_b64(sv["treekem_states"]["ch-1"]["node_privs"]["0"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["dm_ratchet_states"]["dm-1"]["root_key"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["dm_ratchet_states"]["dm-1"]["local_dh_priv"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["dm_ratchet_states"]["dm-1"]["local_pq_priv"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["dm_ratchet_states"]["dm-1"]["skipped_keys"]["aa:0:0"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["prekey_state"]["spk_x25519_priv_b64"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["prekey_state"]["spk_mlkem_priv_b64"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["prekey_state"]["one_time_prekeys"]["1"]["x25519_priv_b64"].as_str().unwrap()));
+        assert!(is_handle_b64(sv["prekey_state"]["one_time_prekeys"]["1"]["mlkem_priv_b64"].as_str().unwrap()));
+
+        let unsealed = reg.unseal_account_payload_json(&sealed).unwrap();
+        let uv: Value = serde_json::from_str(&unsealed).unwrap();
+        assert_eq!(uv["treekem_states"]["ch-1"]["node_privs"]["0"].as_str().unwrap(), B64.encode(&tk_priv));
+        assert_eq!(uv["dm_ratchet_states"]["dm-1"]["root_key"].as_str().unwrap(), B64.encode(rk));
+        assert_eq!(uv["dm_ratchet_states"]["dm-1"]["local_dh_priv"].as_str().unwrap(), B64.encode(&dx_priv));
+        assert_eq!(uv["dm_ratchet_states"]["dm-1"]["local_pq_priv"].as_str().unwrap(), B64.encode(&pq_priv));
+        assert_eq!(uv["prekey_state"]["one_time_prekeys"]["1"]["mlkem_priv_b64"].as_str().unwrap(), B64.encode(&opk_ml_priv));
+
+        // Verify SPQR HKDF step handle helper matches raw HKDF-SHA384 vector.
+        let (next_rk_h, new_ck_h) =
+            spqr_hkdf_step_handles(&reg, &rk, &ck, b"campfire-dm-dh-ratchet-v1").unwrap();
+        assert!(is_handle_b64(&next_rk_h));
+        assert!(is_handle_b64(&new_ck_h));
+        let mut expected_ikm = Vec::with_capacity(64);
+        expected_ikm.extend_from_slice(&rk);
+        expected_ikm.extend_from_slice(&ck);
+        let expected_okm = hkdf_sha384(&expected_ikm, &[], b"campfire-dm-dh-ratchet-v1", 64).unwrap();
+        assert_eq!(&*reg.resolve_sym32_b64(&next_rk_h, 64).unwrap(), &expected_okm[0..32]);
+        assert_eq!(&*reg.resolve_sym32_b64(&new_ck_h, 64).unwrap(), &expected_okm[32..64]);
+    }

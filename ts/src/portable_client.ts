@@ -309,6 +309,7 @@ export class CampfirePortableClient<
   protected readonly channelKeyFetchTs = new Map<string, number>();
   protected readonly channelKeyFetchInflight = new Map<string, Promise<DeviceKey[]>>();
   protected readonly dmRatchets = new Map<string, any>();
+  protected pqxdhResponder: ((channelId: string, pqxdhInit: Record<string, any>) => Promise<any | null>) | null = null;
   protected readonly treekemStates = new Map<string, PortableTreeKemState>();
   protected pinnedCommunityRoot: any = null;
   protected accessToken: string | undefined;
@@ -1246,6 +1247,12 @@ export class CampfirePortableClient<
 
   setDmRatchet(channelId: string, ratchet: any): void {
     this.dmRatchets.set(channelId.trim().toLowerCase(), ratchet);
+  }
+
+  setPqxdhResponder(
+    handler: ((channelId: string, pqxdhInit: Record<string, any>) => Promise<any | null>) | null,
+  ): void {
+    this.pqxdhResponder = handler;
   }
 
   getDmRatchet(channelId: string): any | undefined {

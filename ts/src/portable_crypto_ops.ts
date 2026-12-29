@@ -896,6 +896,9 @@ export async function sendMessageImpl(this: PortableClientThis,
             ...(frame.header.pqPub ? { pq_pub: b64Encode(frame.header.pqPub) } : {}),
             ...(frame.header.pqCt ? { pq_ct: b64Encode(frame.header.pqCt) } : {}),
           };
+    if (ratchetHeaderDict && dmRatchet.pendingPqxdhInit && typeof dmRatchet.pendingPqxdhInit === "object") {
+      ratchetHeaderDict.pqxdh_init = dmRatchet.pendingPqxdhInit;
+    }
   } else {
     const enc = await this.crypto.encryptMessage({
       cek,
@@ -1152,7 +1155,26 @@ export async function decryptMessagePayloadImpl(this: PortableClientThis,
   const hasRatchet =
     (payload.chain_index !== null && payload.chain_index !== undefined) ||
     (payload.ratchet_header !== null && payload.ratchet_header !== undefined);
-  const dmRatchet = hasRatchet ? this.getDmRatchet(channelId) : undefined;
+  let dmRatchet = hasRatchet ? this.getDmRatchet(channelId) : undefined;
+  if (
+    hasRatchet &&
+    !dmRatchet &&
+    payload.ratchet_header &&
+    typeof payload.ratchet_header === "object" &&
+    (payload.ratchet_header as Record<string, any>).pqxdh_init &&
+    typeof (payload.ratchet_header as Record<string, any>).pqxdh_init === "object" &&
+    typeof this.pqxdhResponder === "function"
+  ) {
+    const pqxdhInit = (payload.ratchet_header as Record<string, any>).pqxdh_init as Record<string, any>;
+    const respDev = String(pqxdhInit.resp_device_id ?? "").trim().toLowerCase();
+    if (respDev && this.deviceId && respDev === this.deviceId.trim().toLowerCase()) {
+      const bootstrapped = await this.pqxdhResponder(channelId, pqxdhInit);
+      if (bootstrapped) {
+        this.setDmRatchet(channelId, bootstrapped);
+        dmRatchet = bootstrapped;
+      }
+    }
+  }
   if (hasRatchet && (!dmRatchet || !payload.ratchet_header || typeof payload.ratchet_header !== "object")) {
     throw new PortableClientError(
       `unsupported_ratchet_envelope: message ${msgId} uses Phase 14.5 ratchet headers`,

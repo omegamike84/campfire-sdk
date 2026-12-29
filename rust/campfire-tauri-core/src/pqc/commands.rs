@@ -285,6 +285,25 @@ pub async fn pqc_mlkem_keygen(window: tauri::WebviewWindow) -> Result<KeypairDto
 }
 
 #[tauri::command]
+pub async fn pqc_mlkem_keygen_handle(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+) -> Result<KeypairDto, String> {
+    crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let (pub_k, priv_k) = mlkem768_keygen()?;
+        let priv_h = reg.insert_mlkem_priv(priv_k)?;
+        Ok(KeypairDto {
+            public_key_b64: b64_enc(&pub_k),
+            private_key_b64: b64_enc(&priv_h),
+        })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn pqc_mlkem_encapsulate(
     window: tauri::WebviewWindow,
     pub_b64: String,
@@ -306,12 +325,14 @@ pub async fn pqc_mlkem_encapsulate(
 #[tauri::command]
 pub async fn pqc_mlkem_decapsulate(
     window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
     priv_b64: String,
     ct_b64: String,
 ) -> Result<String, String> {
     crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let priv_k = b64_dec_secret(&priv_b64, MAX_PQC_SMALL_BYTES)?;
+        let priv_k = reg.resolve_mlkem_priv_b64(&priv_b64, MAX_PQC_SMALL_BYTES)?;
         let ct = b64_dec_capped(&ct_b64, MAX_PQC_SMALL_BYTES)?;
         let ss = Zeroizing::new(mlkem768_decapsulate(&priv_k, &ct)?);
         Ok(b64_enc(&ss))
@@ -336,17 +357,257 @@ pub async fn pqc_x25519_keygen(window: tauri::WebviewWindow) -> Result<KeypairDt
 }
 
 #[tauri::command]
+pub async fn pqc_x25519_keygen_handle(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+) -> Result<KeypairDto, String> {
+    crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let (pub_k, priv_k) = x25519_keygen()?;
+        let priv_h = reg.insert_x25519_priv(&priv_k)?;
+        Ok(KeypairDto {
+            public_key_b64: b64_enc(&pub_k),
+            private_key_b64: b64_enc(&priv_h),
+        })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn pqc_x25519_dh(
     window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
     priv_b64: String,
     peer_pub_b64: String,
 ) -> Result<String, String> {
     crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let priv_k = b64_dec_secret(&priv_b64, 64)?;
+        let priv_k = reg.resolve_x25519_priv_b64(&priv_b64, 64)?;
         let peer_pub = b64_dec_capped(&peer_pub_b64, 64)?;
         let ss = Zeroizing::new(x25519_dh(&priv_k, &peer_pub)?);
         Ok(b64_enc(&ss))
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[derive(serde::Serialize)]
+pub struct SpqrStepHandlesDto {
+    pub next_root_key_b64: String,
+    pub new_chain_key_b64: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct SpqrPqEncapStepDto {
+    pub kem_ct_b64: String,
+    pub next_root_key_b64: String,
+    pub new_chain_key_b64: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct SpqrChainStepDto {
+    pub next_chain_key_b64: String,
+    pub message_key_b64: String,
+}
+
+fn is_all_zero_bytes(b: &[u8]) -> bool {
+    let mut acc: u8 = 0;
+    for byte in b {
+        acc |= *byte;
+    }
+    acc == 0
+}
+
+pub(crate) fn spqr_hkdf_step_handles(
+    reg: &KeyHandleRegistry,
+    root_key: &[u8],
+    secret: &[u8],
+    info: &[u8],
+) -> Result<(String, String), String> {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(root_key.len() + secret.len()));
+    ikm.extend_from_slice(root_key);
+    ikm.extend_from_slice(secret);
+    let okm = Zeroizing::new(hkdf_sha384(&ikm, &[], info, 64)?);
+    let next_rk_h = reg.insert_sym32(&okm[0..32])?;
+    let new_ck_h = reg.insert_sym32(&okm[32..64])?;
+    Ok((b64_enc(&next_rk_h), b64_enc(&new_ck_h)))
+}
+
+#[tauri::command]
+pub async fn pqc_spqr_dh_ratchet(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+    root_key_b64: String,
+    local_dh_priv_b64: String,
+    remote_dh_pub_b64: String,
+) -> Result<SpqrStepHandlesDto, String> {
+    crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let rk = reg.resolve_sym32_b64(&root_key_b64, 64)?;
+        let priv_k = reg.resolve_x25519_priv_b64(&local_dh_priv_b64, 64)?;
+        let peer_pub = b64_dec_capped(&remote_dh_pub_b64, 64)?;
+        let dh_ss = Zeroizing::new(x25519_dh(&priv_k, &peer_pub)?);
+        if is_all_zero_bytes(&dh_ss) {
+            return Err("Rejected all-zero X25519 shared secret".into());
+        }
+        let (next_root_key_b64, new_chain_key_b64) =
+            spqr_hkdf_step_handles(&reg, &rk, &dh_ss, b"campfire-dm-dh-ratchet-v1")?;
+        Ok(SpqrStepHandlesDto {
+            next_root_key_b64,
+            new_chain_key_b64,
+        })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pqc_spqr_pq_encap_step(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+    root_key_b64: String,
+    remote_pq_pub_b64: String,
+) -> Result<SpqrPqEncapStepDto, String> {
+    crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let rk = reg.resolve_sym32_b64(&root_key_b64, 64)?;
+        let remote_pub = b64_dec_capped(&remote_pq_pub_b64, MAX_PQC_SMALL_BYTES)?;
+        let (ct, ss) = mlkem768_encapsulate(&remote_pub)?;
+        let ss = Zeroizing::new(ss);
+        let (next_root_key_b64, new_chain_key_b64) =
+            spqr_hkdf_step_handles(&reg, &rk, &ss, b"campfire-dm-pq-ratchet-v1")?;
+        Ok(SpqrPqEncapStepDto {
+            kem_ct_b64: b64_enc(&ct),
+            next_root_key_b64,
+            new_chain_key_b64,
+        })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pqc_spqr_pq_decap_step(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+    root_key_b64: String,
+    local_pq_priv_b64: String,
+    kem_ct_b64: String,
+) -> Result<SpqrStepHandlesDto, String> {
+    crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let rk = reg.resolve_sym32_b64(&root_key_b64, 64)?;
+        let priv_k = reg.resolve_mlkem_priv_b64(&local_pq_priv_b64, MAX_PQC_SMALL_BYTES)?;
+        let ct = b64_dec_capped(&kem_ct_b64, MAX_PQC_SMALL_BYTES)?;
+        let ss = Zeroizing::new(mlkem768_decapsulate(&priv_k, &ct)?);
+        let (next_root_key_b64, new_chain_key_b64) =
+            spqr_hkdf_step_handles(&reg, &rk, &ss, b"campfire-dm-pq-ratchet-v1")?;
+        Ok(SpqrStepHandlesDto {
+            next_root_key_b64,
+            new_chain_key_b64,
+        })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pqc_spqr_chain_step(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+    chain_key_b64: String,
+) -> Result<SpqrChainStepDto, String> {
+    crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let ck = reg.resolve_sym32_b64(&chain_key_b64, 64)?;
+        let okm = Zeroizing::new(hkdf_sha384(&ck, &[], b"campfire-dm-chain-v1", 64)?);
+        let next_ck_h = reg.insert_sym32(&okm[0..32])?;
+        let msg_k_h = reg.insert_sym32(&okm[32..64])?;
+        Ok(SpqrChainStepDto {
+            next_chain_key_b64: b64_enc(&next_ck_h),
+            message_key_b64: b64_enc(&msg_k_h),
+        })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn pqc_pqxdh_derive_sk_handle(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+    dm_id: String,
+    init_device_id: String,
+    resp_device_id: String,
+    spk_x25519_priv_b64: String,
+    spk_mlkem_priv_b64: String,
+    ek_x25519_pub_b64: String,
+    ik_x25519_pub_b64: String,
+    spk_kem_ct_b64: String,
+    opk_x25519_priv_b64: Option<String>,
+    opk_mlkem_priv_b64: Option<String>,
+    opk_kem_ct_b64: Option<String>,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let spk_x_priv = reg.resolve_x25519_priv_b64(&spk_x25519_priv_b64, 64)?;
+        let spk_ml_priv = reg.resolve_mlkem_priv_b64(&spk_mlkem_priv_b64, MAX_PQC_SMALL_BYTES)?;
+        let ek_pub = b64_dec_capped(&ek_x25519_pub_b64, 64)?;
+        let ik_pub = b64_dec_capped(&ik_x25519_pub_b64, 64)?;
+        let spk_ct = b64_dec_capped(&spk_kem_ct_b64, MAX_PQC_SMALL_BYTES)?;
+
+        let dh_ek_spk = Zeroizing::new(x25519_dh(&spk_x_priv, &ek_pub)?);
+        let dh_ik_spk = Zeroizing::new(x25519_dh(&spk_x_priv, &ik_pub)?);
+        if is_all_zero_bytes(&dh_ek_spk) || is_all_zero_bytes(&dh_ik_spk) {
+            return Err("Rejected all-zero X25519 shared secret in PQXDH".into());
+        }
+        let kem_ss_spk = Zeroizing::new(mlkem768_decapsulate(&spk_ml_priv, &spk_ct)?);
+
+        let mut ikm = Zeroizing::new(Vec::with_capacity(160));
+        ikm.extend_from_slice(&dh_ek_spk);
+        ikm.extend_from_slice(&dh_ik_spk);
+        ikm.extend_from_slice(&kem_ss_spk);
+
+        let has_opk = opk_x25519_priv_b64.is_some()
+            || opk_mlkem_priv_b64.is_some()
+            || opk_kem_ct_b64.is_some();
+        if has_opk {
+            let ox_b64 = opk_x25519_priv_b64
+                .ok_or_else(|| "opk_x25519_priv_b64 missing with OPK fields".to_string())?;
+            let oml_b64 = opk_mlkem_priv_b64
+                .ok_or_else(|| "opk_mlkem_priv_b64 missing with OPK fields".to_string())?;
+            let oct_b64 = opk_kem_ct_b64
+                .ok_or_else(|| "opk_kem_ct_b64 missing with OPK fields".to_string())?;
+            let ox_priv = reg.resolve_x25519_priv_b64(&ox_b64, 64)?;
+            let oml_priv = reg.resolve_mlkem_priv_b64(&oml_b64, MAX_PQC_SMALL_BYTES)?;
+            let oct = b64_dec_capped(&oct_b64, MAX_PQC_SMALL_BYTES)?;
+            let dh_ek_opk = Zeroizing::new(x25519_dh(&ox_priv, &ek_pub)?);
+            if is_all_zero_bytes(&dh_ek_opk) {
+                return Err("Rejected all-zero X25519 OPK shared secret in PQXDH".into());
+            }
+            let kem_ss_opk = Zeroizing::new(mlkem768_decapsulate(&oml_priv, &oct)?);
+            ikm.extend_from_slice(&dh_ek_opk);
+            ikm.extend_from_slice(&kem_ss_opk);
+        }
+
+        let info = format!(
+            "{}|{}|{}",
+            dm_id.trim().to_ascii_lowercase(),
+            init_device_id.trim().to_ascii_lowercase(),
+            resp_device_id.trim().to_ascii_lowercase(),
+        );
+        let sk = Zeroizing::new(hkdf_sha384(&ikm, b"campfire-pqxdh-v1", info.as_bytes(), 32)?);
+        let sk_h = reg.insert_sym32(&sk)?;
+        Ok(b64_enc(&sk_h))
     })
     .await
     .map_err(|e| format!("Crypto task failed: {e}"))?

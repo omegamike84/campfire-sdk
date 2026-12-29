@@ -10,7 +10,7 @@
 
 use super::primitives::{
     b64_dec_secret, b64_enc, random_bytes_vec, AES256GCM_KEY_LEN, HYBRID_KEM_PRIV_LEN,
-    HYBRID_SIG_PRIV_LEN,
+    HYBRID_SIG_PRIV_LEN, MLKEM768_PRIV_LEN, MLKEM768_SEED_LEN, X25519_PRIV_LEN,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -25,6 +25,8 @@ const MAX_KEY_HANDLES: usize = 65536;
 pub enum StoredSecretKey {
     SigPrivate(Vec<u8>),
     KemPrivate(Vec<u8>),
+    Mlkem768Private(Vec<u8>),
+    X25519Private([u8; X25519_PRIV_LEN]),
     Symmetric32([u8; AES256GCM_KEY_LEN]),
     VaultWrapKey([u8; AES256GCM_KEY_LEN]),
     Generic(Vec<u8>),
@@ -38,8 +40,13 @@ struct HandleEntry {
 impl StoredSecretKey {
     fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::SigPrivate(v) | Self::KemPrivate(v) | Self::Generic(v) => v.as_slice(),
-            Self::Symmetric32(arr) | Self::VaultWrapKey(arr) => arr.as_slice(),
+            Self::SigPrivate(v)
+            | Self::KemPrivate(v)
+            | Self::Mlkem768Private(v)
+            | Self::Generic(v) => v.as_slice(),
+            Self::X25519Private(arr)
+            | Self::Symmetric32(arr)
+            | Self::VaultWrapKey(arr) => arr.as_slice(),
         }
     }
 
@@ -48,6 +55,8 @@ impl StoredSecretKey {
             (self, other),
             (Self::SigPrivate(_), Self::SigPrivate(_))
                 | (Self::KemPrivate(_), Self::KemPrivate(_))
+                | (Self::Mlkem768Private(_), Self::Mlkem768Private(_))
+                | (Self::X25519Private(_), Self::X25519Private(_))
                 | (Self::Symmetric32(_), Self::Symmetric32(_))
                 | (Self::VaultWrapKey(_), Self::VaultWrapKey(_))
                 | (Self::Generic(_), Self::Generic(_))
@@ -175,6 +184,50 @@ impl KeyHandleRegistry {
         self.insert_entry(StoredSecretKey::Symmetric32(arr), false)
     }
 
+    pub fn insert_mlkem_priv(&self, raw: Vec<u8>) -> Result<Vec<u8>, String> {
+        if raw.len() != MLKEM768_PRIV_LEN && raw.len() != MLKEM768_SEED_LEN {
+            let mut wipe = raw;
+            wipe.zeroize();
+            return Err(format!(
+                "Invalid ML-KEM-768 private key length for handle: {}",
+                wipe.len()
+            ));
+        }
+        self.insert_entry(StoredSecretKey::Mlkem768Private(raw), false)
+    }
+
+    pub fn insert_x25519_priv(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
+        if raw.len() != X25519_PRIV_LEN {
+            return Err(format!(
+                "Invalid X25519 private key length for handle: {}",
+                raw.len()
+            ));
+        }
+        let mut arr = [0u8; X25519_PRIV_LEN];
+        arr.copy_from_slice(raw);
+        self.insert_entry(StoredSecretKey::X25519Private(arr), false)
+    }
+
+    pub fn insert_mlkem_priv_b64(&self, raw_b64: &str) -> Result<String, String> {
+        let bytes = b64_dec_secret(raw_b64, MLKEM768_PRIV_LEN + 64)?;
+        if is_handle_bytes(&bytes) {
+            let _ = self.resolve_mlkem_priv_bytes(&bytes)?;
+            return Ok(b64_enc(&bytes));
+        }
+        let handle = self.insert_mlkem_priv(bytes.to_vec())?;
+        Ok(b64_enc(&handle))
+    }
+
+    pub fn insert_x25519_priv_b64(&self, raw_b64: &str) -> Result<String, String> {
+        let bytes = b64_dec_secret(raw_b64, 64)?;
+        if is_handle_bytes(&bytes) {
+            let _ = self.resolve_x25519_priv_bytes(&bytes)?;
+            return Ok(b64_enc(&bytes));
+        }
+        let handle = self.insert_x25519_priv(&bytes)?;
+        Ok(b64_enc(&handle))
+    }
+
     pub fn insert_vault_wrap_key(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
         if raw.len() != AES256GCM_KEY_LEN {
             return Err(format!(
@@ -285,6 +338,48 @@ impl KeyHandleRegistry {
             Some(_) => Err("Key handle kind mismatch: expected 32-byte symmetric key".into()),
             None => Err("Unknown or released symmetric key handle".into()),
         }
+    }
+
+    pub fn resolve_mlkem_priv_bytes(&self, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        if !is_handle_bytes(input) {
+            return Ok(Zeroizing::new(input.to_vec()));
+        }
+        let id = extract_handle_id(input)?;
+        let map = self
+            .inner
+            .read()
+            .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        match map.get(&id).map(|e| &e.key) {
+            Some(StoredSecretKey::Mlkem768Private(v)) => Ok(Zeroizing::new(v.clone())),
+            Some(_) => Err("Key handle kind mismatch: expected ML-KEM-768 private key".into()),
+            None => Err("Unknown or released ML-KEM-768 key handle".into()),
+        }
+    }
+
+    pub fn resolve_x25519_priv_bytes(&self, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        if !is_handle_bytes(input) {
+            return Ok(Zeroizing::new(input.to_vec()));
+        }
+        let id = extract_handle_id(input)?;
+        let map = self
+            .inner
+            .read()
+            .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        match map.get(&id).map(|e| &e.key) {
+            Some(StoredSecretKey::X25519Private(arr)) => Ok(Zeroizing::new(arr.to_vec())),
+            Some(_) => Err("Key handle kind mismatch: expected X25519 private key".into()),
+            None => Err("Unknown or released X25519 key handle".into()),
+        }
+    }
+
+    pub fn resolve_mlkem_priv_b64(&self, b64: &str, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+        let decoded = b64_dec_secret(b64, max_bytes)?;
+        self.resolve_mlkem_priv_bytes(&decoded)
+    }
+
+    pub fn resolve_x25519_priv_b64(&self, b64: &str, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+        let decoded = b64_dec_secret(b64, max_bytes)?;
+        self.resolve_x25519_priv_bytes(&decoded)
     }
 
     pub fn resolve_vault_wrap_key_b64(&self, b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -493,6 +588,98 @@ impl KeyHandleRegistry {
                     }
                 }
             }
+            if let Some(tks) = obj.get_mut("treekem_states").and_then(|v| v.as_object_mut()) {
+                for state_val in tks.values_mut() {
+                    if let Some(privs) = state_val
+                        .as_object_mut()
+                        .and_then(|s| s.get_mut("node_privs"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        let entries: Vec<(String, String)> = privs
+                            .iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect();
+                        for (k, v_str) in entries {
+                            if !v_str.is_empty() {
+                                let h = self.insert_kem_priv_b64_with_export(&v_str, false)?;
+                                privs.insert(k, serde_json::Value::String(h));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ratchets) = obj.get_mut("dm_ratchet_states").and_then(|v| v.as_object_mut()) {
+                for r_val in ratchets.values_mut() {
+                    if let Some(r_obj) = r_val.as_object_mut() {
+                        for sym_field in ["root_key", "send_chain_key", "recv_chain_key"] {
+                            if let Some(s) = r_obj.get(sym_field).and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() {
+                                    let h = self.insert_sym32_b64(&s)?;
+                                    r_obj.insert(sym_field.into(), serde_json::Value::String(h));
+                                }
+                            }
+                        }
+                        if let Some(s) = r_obj.get("local_dh_priv").and_then(|v| v.as_str()).map(str::to_string) {
+                            if !s.is_empty() {
+                                let h = self.insert_x25519_priv_b64(&s)?;
+                                r_obj.insert("local_dh_priv".into(), serde_json::Value::String(h));
+                            }
+                        }
+                        for pq_field in ["local_pq_priv", "prev_local_pq_priv"] {
+                            if let Some(s) = r_obj.get(pq_field).and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() {
+                                    let h = self.insert_mlkem_priv_b64(&s)?;
+                                    r_obj.insert(pq_field.into(), serde_json::Value::String(h));
+                                }
+                            }
+                        }
+                        if let Some(skipped) = r_obj.get_mut("skipped_keys").and_then(|v| v.as_object_mut()) {
+                            let entries: Vec<(String, String)> = skipped
+                                .iter()
+                                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                                .collect();
+                            for (k, v_str) in entries {
+                                if !v_str.is_empty() {
+                                    let h = self.insert_sym32_b64(&v_str)?;
+                                    skipped.insert(k, serde_json::Value::String(h));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pk) = obj.get_mut("prekey_state").and_then(|v| v.as_object_mut()) {
+                if let Some(s) = pk.get("spk_x25519_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                    if !s.is_empty() {
+                        let h = self.insert_x25519_priv_b64(&s)?;
+                        pk.insert("spk_x25519_priv_b64".into(), serde_json::Value::String(h));
+                    }
+                }
+                if let Some(s) = pk.get("spk_mlkem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                    if !s.is_empty() {
+                        let h = self.insert_mlkem_priv_b64(&s)?;
+                        pk.insert("spk_mlkem_priv_b64".into(), serde_json::Value::String(h));
+                    }
+                }
+                if let Some(opks) = pk.get_mut("one_time_prekeys").and_then(|v| v.as_object_mut()) {
+                    for opk_val in opks.values_mut() {
+                        if let Some(opk_obj) = opk_val.as_object_mut() {
+                            if let Some(s) = opk_obj.get("x25519_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() {
+                                    let h = self.insert_x25519_priv_b64(&s)?;
+                                    opk_obj.insert("x25519_priv_b64".into(), serde_json::Value::String(h));
+                                }
+                            }
+                            if let Some(s) = opk_obj.get("mlkem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() {
+                                    let h = self.insert_mlkem_priv_b64(&s)?;
+                                    opk_obj.insert("mlkem_priv_b64".into(), serde_json::Value::String(h));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         serde_json::to_string(&val).map_err(|e| format!("Account payload serialize error: {e}"))
     }
@@ -525,6 +712,98 @@ impl KeyHandleRegistry {
                     if !v_str.is_empty() && is_handle_b64(&v_str) {
                         let real = self.resolve_sym32_b64(&v_str, 64)?;
                         kr.insert(k, serde_json::Value::String(b64_enc(&real)));
+                    }
+                }
+            }
+            if let Some(tks) = obj.get_mut("treekem_states").and_then(|v| v.as_object_mut()) {
+                for state_val in tks.values_mut() {
+                    if let Some(privs) = state_val
+                        .as_object_mut()
+                        .and_then(|s| s.get_mut("node_privs"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        let entries: Vec<(String, String)> = privs
+                            .iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect();
+                        for (k, v_str) in entries {
+                            if !v_str.is_empty() && is_handle_b64(&v_str) {
+                                let real = self.resolve_kem_priv_b64(&v_str, HYBRID_KEM_PRIV_LEN + 64)?;
+                                privs.insert(k, serde_json::Value::String(b64_enc(&real)));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ratchets) = obj.get_mut("dm_ratchet_states").and_then(|v| v.as_object_mut()) {
+                for r_val in ratchets.values_mut() {
+                    if let Some(r_obj) = r_val.as_object_mut() {
+                        for sym_field in ["root_key", "send_chain_key", "recv_chain_key"] {
+                            if let Some(s) = r_obj.get(sym_field).and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() && is_handle_b64(&s) {
+                                    let real = self.resolve_sym32_b64(&s, 64)?;
+                                    r_obj.insert(sym_field.into(), serde_json::Value::String(b64_enc(&real)));
+                                }
+                            }
+                        }
+                        if let Some(s) = r_obj.get("local_dh_priv").and_then(|v| v.as_str()).map(str::to_string) {
+                            if !s.is_empty() && is_handle_b64(&s) {
+                                let real = self.resolve_x25519_priv_b64(&s, 64)?;
+                                r_obj.insert("local_dh_priv".into(), serde_json::Value::String(b64_enc(&real)));
+                            }
+                        }
+                        for pq_field in ["local_pq_priv", "prev_local_pq_priv"] {
+                            if let Some(s) = r_obj.get(pq_field).and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() && is_handle_b64(&s) {
+                                    let real = self.resolve_mlkem_priv_b64(&s, MLKEM768_PRIV_LEN + 64)?;
+                                    r_obj.insert(pq_field.into(), serde_json::Value::String(b64_enc(&real)));
+                                }
+                            }
+                        }
+                        if let Some(skipped) = r_obj.get_mut("skipped_keys").and_then(|v| v.as_object_mut()) {
+                            let entries: Vec<(String, String)> = skipped
+                                .iter()
+                                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                                .collect();
+                            for (k, v_str) in entries {
+                                if !v_str.is_empty() && is_handle_b64(&v_str) {
+                                    let real = self.resolve_sym32_b64(&v_str, 64)?;
+                                    skipped.insert(k, serde_json::Value::String(b64_enc(&real)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pk) = obj.get_mut("prekey_state").and_then(|v| v.as_object_mut()) {
+                if let Some(s) = pk.get("spk_x25519_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                    if !s.is_empty() && is_handle_b64(&s) {
+                        let real = self.resolve_x25519_priv_b64(&s, 64)?;
+                        pk.insert("spk_x25519_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
+                    }
+                }
+                if let Some(s) = pk.get("spk_mlkem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                    if !s.is_empty() && is_handle_b64(&s) {
+                        let real = self.resolve_mlkem_priv_b64(&s, MLKEM768_PRIV_LEN + 64)?;
+                        pk.insert("spk_mlkem_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
+                    }
+                }
+                if let Some(opks) = pk.get_mut("one_time_prekeys").and_then(|v| v.as_object_mut()) {
+                    for opk_val in opks.values_mut() {
+                        if let Some(opk_obj) = opk_val.as_object_mut() {
+                            if let Some(s) = opk_obj.get("x25519_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() && is_handle_b64(&s) {
+                                    let real = self.resolve_x25519_priv_b64(&s, 64)?;
+                                    opk_obj.insert("x25519_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
+                                }
+                            }
+                            if let Some(s) = opk_obj.get("mlkem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
+                                if !s.is_empty() && is_handle_b64(&s) {
+                                    let real = self.resolve_mlkem_priv_b64(&s, MLKEM768_PRIV_LEN + 64)?;
+                                    opk_obj.insert("mlkem_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
+                                }
+                            }
+                        }
                     }
                 }
             }

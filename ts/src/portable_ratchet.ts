@@ -32,6 +32,75 @@ export interface PortableMlkemProvider {
   mlkemKeygen(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }>;
   mlkemEncapsulate(publicKey: Uint8Array): Promise<{ ciphertext: Uint8Array; sharedSecret: Uint8Array }>;
   mlkemDecapsulate(privateKey: Uint8Array, ciphertext: Uint8Array): Promise<Uint8Array>;
+  // Optional Phase 20 R1 handle-backed ops (keep ratchet/prekey secrets inside Rust KeyHandleRegistry).
+  x25519Keygen?(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }>;
+  x25519Dh?(privateKey: Uint8Array, peerPub: Uint8Array): Promise<Uint8Array>;
+  spqrDhRatchet?(
+    rootKey: Uint8Array,
+    localDhPriv: Uint8Array,
+    remoteDhPub: Uint8Array,
+  ): Promise<{ nextRootKey: Uint8Array; newChainKey: Uint8Array }>;
+  spqrPqEncapStep?(
+    rootKey: Uint8Array,
+    remotePqPub: Uint8Array,
+  ): Promise<{ kemCt: Uint8Array; nextRootKey: Uint8Array; newChainKey: Uint8Array }>;
+  spqrPqDecapStep?(
+    rootKey: Uint8Array,
+    localPqPriv: Uint8Array,
+    kemCt: Uint8Array,
+  ): Promise<{ nextRootKey: Uint8Array; newChainKey: Uint8Array }>;
+  spqrChainStep?(
+    chainKey: Uint8Array,
+  ): Promise<{ nextChainKey: Uint8Array; messageKey: Uint8Array }>;
+  pqxdhDeriveSkHandle?(params: {
+    dmId: string;
+    initDeviceId: string;
+    respDeviceId: string;
+    spkX25519Priv: Uint8Array;
+    spkMlkemPriv: Uint8Array;
+    ekX25519Pub: Uint8Array;
+    ikX25519Pub: Uint8Array;
+    spkKemCt: Uint8Array;
+    opkX25519Priv?: Uint8Array | null;
+    opkMlkemPriv?: Uint8Array | null;
+    opkKemCt?: Uint8Array | null;
+  }): Promise<Uint8Array>;
+  aeadEncrypt?(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Promise<Uint8Array>;
+  aeadDecrypt?(key: Uint8Array, nonce: Uint8Array, ciphertext: Uint8Array, aad: Uint8Array): Promise<Uint8Array>;
+  releaseKeyHandle?(handle: Uint8Array): Promise<void>;
+}
+
+export interface PqxdhInitMetadata {
+  dm_id: string;
+  init_device_id: string;
+  resp_device_id: string;
+  signed_prekey_id: number;
+  opk_id: number | null;
+  ek_x25519_pub_b64: string;
+  ik_x25519_pub_b64: string;
+  spk_kem_ct_b64: string;
+  opk_kem_ct_b64: string | null;
+}
+
+function isCfkhHandle(u: Uint8Array | null | undefined): boolean {
+  return Boolean(
+    u &&
+      u.byteLength === 24 &&
+      u[0] === 0x43 && // C
+      u[1] === 0x46 && // F
+      u[2] === 0x4b && // K
+      u[3] === 0x48 && // H
+      u[4] === 0x76 && // v
+      u[5] === 0x31 && // 1
+      u[6] === 0x00 &&
+      u[7] === 0x00,
+  );
+}
+
+function releaseIfHandle(mlkem: PortableMlkemProvider, key: Uint8Array | null | undefined): void {
+  if (key && isCfkhHandle(key) && mlkem.releaseKeyHandle) {
+    void mlkem.releaseKeyHandle(key).catch(() => {});
+  }
 }
 
 export interface PortableSpqrHeader {
@@ -360,20 +429,166 @@ export async function initiatePortablePqxdh(params: {
   });
   zeroBytes(rootKey);
 
+  const initMetadata: PqxdhInitMetadata = {
+    dm_id: params.dmId.trim().toLowerCase(),
+    init_device_id: params.initDeviceId.trim().toLowerCase(),
+    resp_device_id: respDeviceId,
+    signed_prekey_id: spkId,
+    opk_id: opkId,
+    ek_x25519_pub_b64: b64Encode(ekX.publicKey),
+    ik_x25519_pub_b64: b64Encode(ikEphemeralX.publicKey),
+    spk_kem_ct_b64: b64Encode(spkEncap.ciphertext),
+    opk_kem_ct_b64: opkKemCtB64,
+  };
+  ratchet.pendingPqxdhInit = initMetadata;
+
   return {
     ratchet,
-    initMetadata: {
-      dm_id: params.dmId.trim().toLowerCase(),
-      init_device_id: params.initDeviceId.trim().toLowerCase(),
-      resp_device_id: respDeviceId,
-      signed_prekey_id: spkId,
-      opk_id: opkId,
-      ek_x25519_pub_b64: b64Encode(ekX.publicKey),
-      ik_x25519_pub_b64: b64Encode(ikEphemeralX.publicKey),
-      spk_kem_ct_b64: b64Encode(spkEncap.ciphertext),
-      opk_kem_ct_b64: opkKemCtB64,
-    },
+    initMetadata,
   };
+}
+
+/**
+ * Responder-side PQXDH handshake (Phase 20 R1).
+ * Consumes & deletes any referenced one-time prekey immediately and wipes intermediates.
+ */
+export async function respondPortablePqxdh(params: {
+  dmId: string;
+  localPrekeyState: PortablePrekeyLocalState;
+  pqxdhInit: PqxdhInitMetadata;
+  mlkem: PortableMlkemProvider;
+}): Promise<{
+  ratchet: PortableSpqrDoubleRatchet;
+  consumedOpkId: number | null;
+}> {
+  const normDm = params.dmId.trim().toLowerCase();
+  const initMeta = params.pqxdhInit;
+  const metaDm = String(initMeta.dm_id ?? "").trim().toLowerCase();
+  if (metaDm !== normDm) {
+    throw new Error(`pqxdh_init dm_id mismatch (got ${metaDm}, expected ${normDm})`);
+  }
+  const respDev = String(initMeta.resp_device_id ?? "").trim().toLowerCase();
+  if (!respDev || respDev !== params.localPrekeyState.device_id.trim().toLowerCase()) {
+    throw new Error("pqxdh_init resp_device_id does not match local device");
+  }
+  const spkId = Number(initMeta.signed_prekey_id);
+  if (!Number.isInteger(spkId) || spkId !== Number(params.localPrekeyState.signed_prekey_id)) {
+    throw new Error(`Unknown signed_prekey_id ${String(initMeta.signed_prekey_id)}`);
+  }
+  const spkXPub = b64Decode(params.localPrekeyState.spk_x25519_pub_b64);
+  const spkXPriv = b64Decode(params.localPrekeyState.spk_x25519_priv_b64);
+  const spkMlPub = b64Decode(params.localPrekeyState.spk_mlkem_pub_b64);
+  const spkMlPriv = b64Decode(params.localPrekeyState.spk_mlkem_priv_b64);
+  const ekXPub = b64Decode(String(initMeta.ek_x25519_pub_b64 ?? ""));
+  const ikXPub = b64Decode(String(initMeta.ik_x25519_pub_b64 ?? ""));
+  const spkKemCt = b64Decode(String(initMeta.spk_kem_ct_b64 ?? ""));
+  if (ekXPub.byteLength !== X25519_LEN || ikXPub.byteLength !== X25519_LEN) {
+    throw new Error("Invalid ephemeral X25519 public key length in pqxdh_init");
+  }
+
+  let consumedOpkId: number | null = null;
+  let opkXPriv: Uint8Array | null = null;
+  let opkMlPriv: Uint8Array | null = null;
+  let opkKemCt: Uint8Array | null = null;
+  if (initMeta.opk_id !== null && initMeta.opk_id !== undefined) {
+    const cid = Number(initMeta.opk_id);
+    if (!Number.isInteger(cid) || cid < 1) {
+      throw new Error(`Invalid opk_id in pqxdh_init: ${String(initMeta.opk_id)}`);
+    }
+    const opkKey = String(cid);
+    const opkRec = params.localPrekeyState.one_time_prekeys?.[opkKey];
+    if (!opkRec) {
+      throw new Error(`One-time prekey ${cid} missing or already consumed`);
+    }
+    if (!initMeta.opk_kem_ct_b64) {
+      throw new Error("pqxdh_init includes opk_id without opk_kem_ct_b64");
+    }
+    // Pop immediately so concurrent replays cannot reuse the same OPK.
+    delete params.localPrekeyState.one_time_prekeys[opkKey];
+    consumedOpkId = cid;
+    opkXPriv = b64Decode(opkRec.x25519_priv_b64);
+    opkMlPriv = b64Decode(opkRec.mlkem_priv_b64);
+    opkKemCt = b64Decode(String(initMeta.opk_kem_ct_b64));
+  } else if (initMeta.opk_kem_ct_b64) {
+    throw new Error("pqxdh_init includes opk_kem_ct_b64 without opk_id");
+  }
+
+  let dhEkSpk: Uint8Array | null = null;
+  let dhIkSpk: Uint8Array | null = null;
+  let kemSsSpk: Uint8Array | null = null;
+  let dhEkOpk: Uint8Array | null = null;
+  let kemSsOpk: Uint8Array | null = null;
+  let rootKey: Uint8Array;
+  try {
+    if (params.mlkem.pqxdhDeriveSkHandle && isCfkhHandle(spkXPriv) && isCfkhHandle(spkMlPriv)) {
+      rootKey = await params.mlkem.pqxdhDeriveSkHandle({
+        dmId: normDm,
+        initDeviceId: String(initMeta.init_device_id ?? "").trim().toLowerCase(),
+        respDeviceId: respDev,
+        spkX25519Priv: spkXPriv,
+        spkMlkemPriv: spkMlPriv,
+        ekX25519Pub: ekXPub,
+        ikX25519Pub: ikXPub,
+        spkKemCt,
+        opkX25519Priv: opkXPriv,
+        opkMlkemPriv: opkMlPriv,
+        opkKemCt,
+      });
+    } else {
+      dhEkSpk = params.mlkem.x25519Dh
+        ? await params.mlkem.x25519Dh(spkXPriv, ekXPub)
+        : await x25519Dh(spkXPriv, ekXPub);
+      dhIkSpk = params.mlkem.x25519Dh
+        ? await params.mlkem.x25519Dh(spkXPriv, ikXPub)
+        : await x25519Dh(spkXPriv, ikXPub);
+      kemSsSpk = await params.mlkem.mlkemDecapsulate(spkMlPriv, spkKemCt);
+      if (opkXPriv && opkMlPriv && opkKemCt) {
+        dhEkOpk = params.mlkem.x25519Dh
+          ? await params.mlkem.x25519Dh(opkXPriv, ekXPub)
+          : await x25519Dh(opkXPriv, ekXPub);
+        kemSsOpk = await params.mlkem.mlkemDecapsulate(opkMlPriv, opkKemCt);
+      }
+      rootKey = await derivePortablePqxdhSk({
+        dhEkSpk,
+        dhIkSpk,
+        kemSsSpk,
+        dmId: normDm,
+        initDeviceId: String(initMeta.init_device_id ?? "").trim().toLowerCase(),
+        respDeviceId: respDev,
+        dhEkOpk,
+        kemSsOpk,
+      });
+    }
+    const ratchet = PortableSpqrDoubleRatchet.initBob({
+      dmId: normDm,
+      mlkem: params.mlkem,
+      sharedSecret: rootKey,
+      localDhPriv: spkXPriv,
+      localDhPub: spkXPub,
+      localPqPriv: spkMlPriv,
+      localPqPub: spkMlPub,
+    });
+    if (isCfkhHandle(rootKey)) {
+      releaseIfHandle(params.mlkem, rootKey);
+    } else {
+      zeroBytes(rootKey);
+    }
+    return { ratchet, consumedOpkId };
+  } finally {
+    if (dhEkSpk) zeroBytes(dhEkSpk);
+    if (dhIkSpk) zeroBytes(dhIkSpk);
+    if (kemSsSpk) zeroBytes(kemSsSpk);
+    if (dhEkOpk) zeroBytes(dhEkOpk);
+    if (kemSsOpk) zeroBytes(kemSsOpk);
+    if (opkXPriv) {
+      releaseIfHandle(params.mlkem, opkXPriv);
+      zeroBytes(opkXPriv);
+    }
+    if (opkMlPriv) {
+      releaseIfHandle(params.mlkem, opkMlPriv);
+      zeroBytes(opkMlPriv);
+    }
+  }
 }
 
 export async function stepPortableSpqrDhRatchet(
@@ -441,6 +656,7 @@ export class PortableSpqrDoubleRatchet {
   pqEpoch: number;
   remotePqEpoch: number;
   readonly kemInterval: number;
+  pendingPqxdhInit: PqxdhInitMetadata | null = null;
   private pendingPqRekey = false;
   private wiped = false;
   private readonly skippedKeys = new Map<string, Uint8Array>();
@@ -468,6 +684,7 @@ export class PortableSpqrDoubleRatchet {
     remotePqEpoch?: number;
     kemInterval?: number;
     skippedKeys?: Record<string, string>;
+    pendingPqxdhInit?: PqxdhInitMetadata | null;
   }) {
     this.dmId = params.dmId.trim().toLowerCase();
     this.mlkem = params.mlkem;
@@ -489,6 +706,7 @@ export class PortableSpqrDoubleRatchet {
     this.pqEpoch = params.pqEpoch ?? 0;
     this.remotePqEpoch = params.remotePqEpoch ?? 0;
     this.kemInterval = params.kemInterval ?? PORTABLE_SPQR_KEM_INTERVAL;
+    this.pendingPqxdhInit = params.pendingPqxdhInit ?? null;
     if (params.skippedKeys) {
       for (const [k, v] of Object.entries(params.skippedKeys)) {
         if (this.skippedKeys.size >= PORTABLE_MAX_SKIPPED_CHAIN_KEYS) break;
@@ -514,11 +732,25 @@ export class PortableSpqrDoubleRatchet {
     remotePqPub: Uint8Array;
     kemInterval?: number;
   }): Promise<PortableSpqrDoubleRatchet> {
-    const dh = await x25519Keygen();
+    const dh = params.mlkem.x25519Keygen
+      ? await params.mlkem.x25519Keygen()
+      : await x25519Keygen();
     const pq = await params.mlkem.mlkemKeygen();
-    const dhSs = await x25519Dh(dh.privateKey, params.remoteDhPub);
-    const { nextRootKey, newChainKey } = await stepPortableSpqrDhRatchet(params.sharedSecret, dhSs);
-    zeroBytes(dhSs);
+    let nextRootKey: Uint8Array;
+    let newChainKey: Uint8Array;
+    if (params.mlkem.spqrDhRatchet && isCfkhHandle(params.sharedSecret) && isCfkhHandle(dh.privateKey)) {
+      const step = await params.mlkem.spqrDhRatchet(params.sharedSecret, dh.privateKey, params.remoteDhPub);
+      nextRootKey = step.nextRootKey;
+      newChainKey = step.newChainKey;
+    } else {
+      const dhSs = params.mlkem.x25519Dh
+        ? await params.mlkem.x25519Dh(dh.privateKey, params.remoteDhPub)
+        : await x25519Dh(dh.privateKey, params.remoteDhPub);
+      const step = await stepPortableSpqrDhRatchet(params.sharedSecret, dhSs);
+      zeroBytes(dhSs);
+      nextRootKey = step.nextRootKey;
+      newChainKey = step.newChainKey;
+    }
     const sess = new PortableSpqrDoubleRatchet({
       dmId: params.dmId,
       mlkem: params.mlkem,
@@ -575,21 +807,33 @@ export class PortableSpqrDoubleRatchet {
     let newPqPriv: Uint8Array | null = null;
     try {
       if (shouldPq) {
-        const enc = await this.mlkem.mlkemEncapsulate(this.remotePqPub!);
-        pqCt = enc.ciphertext;
-        const pqStep = await stepPortableSpqrPqRatchet(workingRk, enc.sharedSecret);
-        zeroBytes(enc.sharedSecret);
-        zeroBytes(workingRk);
-        zeroBytes(workingCk);
-        workingRk = pqStep.nextRootKey;
-        workingCk = pqStep.newChainKey;
+        if (this.mlkem.spqrPqEncapStep && isCfkhHandle(workingRk)) {
+          const pqStep = await this.mlkem.spqrPqEncapStep(workingRk, this.remotePqPub!);
+          pqCt = pqStep.kemCt;
+          zeroBytes(workingRk);
+          zeroBytes(workingCk);
+          workingRk = pqStep.nextRootKey;
+          workingCk = pqStep.newChainKey;
+        } else {
+          const enc = await this.mlkem.mlkemEncapsulate(this.remotePqPub!);
+          pqCt = enc.ciphertext;
+          const pqStep = await stepPortableSpqrPqRatchet(workingRk, enc.sharedSecret);
+          zeroBytes(enc.sharedSecret);
+          zeroBytes(workingRk);
+          zeroBytes(workingCk);
+          workingRk = pqStep.nextRootKey;
+          workingCk = pqStep.newChainKey;
+        }
         const freshPq = await this.mlkem.mlkemKeygen();
         newPqPub = freshPq.publicKey;
         newPqPriv = freshPq.privateKey;
         newPqEpoch = this.pqEpoch + 1;
         newSendN = 0;
       }
-      const step = await stepPortableSpqrChain(workingCk);
+      const step =
+        this.mlkem.spqrChainStep && isCfkhHandle(workingCk)
+          ? await this.mlkem.spqrChainStep(workingCk)
+          : await stepPortableSpqrChain(workingCk);
       const header: PortableSpqrHeader = {
         dhPub: clone(this._localDhPub),
         prevChainLen: this.prevChainLen,
@@ -603,7 +847,11 @@ export class PortableSpqrDoubleRatchet {
       const nonce = nonceOverride
         ? clone(nonceOverride)
         : globalThis.crypto.getRandomValues(new Uint8Array(NONCE_LEN));
-      const ciphertext = await aeadEncrypt(step.messageKey, nonce, plaintext, aad);
+      const ciphertext =
+        this.mlkem.aeadEncrypt && isCfkhHandle(step.messageKey)
+          ? await this.mlkem.aeadEncrypt(step.messageKey, nonce, plaintext, aad)
+          : await aeadEncrypt(step.messageKey, nonce, plaintext, aad);
+      releaseIfHandle(this.mlkem, step.messageKey);
       zeroBytes(step.messageKey);
 
       zeroBytes(this.rootKey);
@@ -641,7 +889,10 @@ export class PortableSpqrDoubleRatchet {
     }
     let ck = chainKey;
     for (let i = startN; i < untilN; i += 1) {
-      const step = await stepPortableSpqrChain(ck);
+      const step =
+        this.mlkem.spqrChainStep && isCfkhHandle(ck)
+          ? await this.mlkem.spqrChainStep(ck)
+          : await stepPortableSpqrChain(ck);
       zeroBytes(ck);
       ck = step.nextChainKey;
       dest.set(`${hexEncode(dhPub)}:${pqEpoch}:${i}`, step.messageKey);
@@ -659,9 +910,14 @@ export class PortableSpqrDoubleRatchet {
     const cacheKey = `${hexEncode(header.dhPub)}:${header.pqEpoch}:${header.msgIndex}`;
     const cached = this.skippedKeys.get(cacheKey);
     if (cached) {
-      const pt = await aeadDecrypt(cached, frame.nonce, frame.ciphertext, aad);
+      const pt =
+        this.mlkem.aeadDecrypt && isCfkhHandle(cached)
+          ? await this.mlkem.aeadDecrypt(cached, frame.nonce, frame.ciphertext, aad)
+          : await aeadDecrypt(cached, frame.nonce, frame.ciphertext, aad);
       this.skippedKeys.delete(cacheKey);
+      releaseIfHandle(this.mlkem, cached);
       zeroBytes(cached);
+      this.pendingPqxdhInit = null;
       return pt;
     }
     const candidates: Array<{ priv: Uint8Array; usedPrev: boolean }> = [
@@ -723,13 +979,23 @@ export class PortableSpqrDoubleRatchet {
         sendNTmp = 0;
         recvNTmp = 0;
         remoteDhPubTmp = clone(header.dhPub);
-        const ss1 = await x25519Dh(localDhPrivTmp, remoteDhPubTmp);
-        const s1 = await stepPortableSpqrDhRatchet(rkTmp, ss1);
-        zeroBytes(ss1);
-        zeroBytes(rkTmp);
-        rkTmp = s1.nextRootKey;
-        zeroBytes(recvCkTmp);
-        recvCkTmp = s1.newChainKey;
+        if (this.mlkem.spqrDhRatchet && isCfkhHandle(rkTmp) && isCfkhHandle(localDhPrivTmp)) {
+          const s1 = await this.mlkem.spqrDhRatchet(rkTmp, localDhPrivTmp, remoteDhPubTmp);
+          zeroBytes(rkTmp);
+          rkTmp = s1.nextRootKey;
+          zeroBytes(recvCkTmp);
+          recvCkTmp = s1.newChainKey;
+        } else {
+          const ss1 = this.mlkem.x25519Dh
+            ? await this.mlkem.x25519Dh(localDhPrivTmp, remoteDhPubTmp)
+            : await x25519Dh(localDhPrivTmp, remoteDhPubTmp);
+          const s1 = await stepPortableSpqrDhRatchet(rkTmp, ss1);
+          zeroBytes(ss1);
+          zeroBytes(rkTmp);
+          rkTmp = s1.nextRootKey;
+          zeroBytes(recvCkTmp);
+          recvCkTmp = s1.newChainKey;
+        }
         rotatedDh = true;
       }
 
@@ -737,13 +1003,21 @@ export class PortableSpqrDoubleRatchet {
         if (header.pqEpoch <= remotePqEpochTmp) {
           throw new Error(`Replayed PQ epoch ${header.pqEpoch}`);
         }
-        const kemSs = await this.mlkem.mlkemDecapsulate(pqPriv, header.pqCt);
-        const pqS = await stepPortableSpqrPqRatchet(rkTmp, kemSs);
-        zeroBytes(kemSs);
-        zeroBytes(rkTmp);
-        rkTmp = pqS.nextRootKey;
-        zeroBytes(recvCkTmp);
-        recvCkTmp = pqS.newChainKey;
+        if (this.mlkem.spqrPqDecapStep && isCfkhHandle(rkTmp) && isCfkhHandle(pqPriv)) {
+          const pqS = await this.mlkem.spqrPqDecapStep(rkTmp, pqPriv, header.pqCt);
+          zeroBytes(rkTmp);
+          rkTmp = pqS.nextRootKey;
+          zeroBytes(recvCkTmp);
+          recvCkTmp = pqS.newChainKey;
+        } else {
+          const kemSs = await this.mlkem.mlkemDecapsulate(pqPriv, header.pqCt);
+          const pqS = await stepPortableSpqrPqRatchet(rkTmp, kemSs);
+          zeroBytes(kemSs);
+          zeroBytes(rkTmp);
+          rkTmp = pqS.nextRootKey;
+          zeroBytes(recvCkTmp);
+          recvCkTmp = pqS.newChainKey;
+        }
         recvNTmp = 0;
         remotePqEpochTmp = header.pqEpoch;
         turnsSincePqTmp = 0;
@@ -751,14 +1025,26 @@ export class PortableSpqrDoubleRatchet {
       }
 
       if (rotatedDh) {
-        const freshDh = await x25519Keygen();
-        const ss2 = await x25519Dh(freshDh.privateKey, remoteDhPubTmp!);
-        const s2 = await stepPortableSpqrDhRatchet(rkTmp, ss2);
-        zeroBytes(ss2);
-        zeroBytes(rkTmp);
-        rkTmp = s2.nextRootKey;
-        zeroBytes(sendCkTmp);
-        sendCkTmp = s2.newChainKey;
+        const freshDh = this.mlkem.x25519Keygen
+          ? await this.mlkem.x25519Keygen()
+          : await x25519Keygen();
+        if (this.mlkem.spqrDhRatchet && isCfkhHandle(rkTmp) && isCfkhHandle(freshDh.privateKey)) {
+          const s2 = await this.mlkem.spqrDhRatchet(rkTmp, freshDh.privateKey, remoteDhPubTmp!);
+          zeroBytes(rkTmp);
+          rkTmp = s2.nextRootKey;
+          zeroBytes(sendCkTmp);
+          sendCkTmp = s2.newChainKey;
+        } else {
+          const ss2 = this.mlkem.x25519Dh
+            ? await this.mlkem.x25519Dh(freshDh.privateKey, remoteDhPubTmp!)
+            : await x25519Dh(freshDh.privateKey, remoteDhPubTmp!);
+          const s2 = await stepPortableSpqrDhRatchet(rkTmp, ss2);
+          zeroBytes(ss2);
+          zeroBytes(rkTmp);
+          rkTmp = s2.nextRootKey;
+          zeroBytes(sendCkTmp);
+          sendCkTmp = s2.newChainKey;
+        }
         zeroBytes(localDhPrivTmp);
         localDhPrivTmp = freshDh.privateKey;
         localDhPubTmp = freshDh.publicKey;
@@ -781,13 +1067,20 @@ export class PortableSpqrDoubleRatchet {
         header.msgIndex,
         tempSkipped,
       );
-      const msgStep = await stepPortableSpqrChain(recvCkTmp);
+      const msgStep =
+        this.mlkem.spqrChainStep && isCfkhHandle(recvCkTmp)
+          ? await this.mlkem.spqrChainStep(recvCkTmp)
+          : await stepPortableSpqrChain(recvCkTmp);
       zeroBytes(recvCkTmp);
       recvCkTmp = msgStep.nextChainKey;
       let pt: Uint8Array;
       try {
-        pt = await aeadDecrypt(msgStep.messageKey, frame.nonce, frame.ciphertext, aad);
+        pt =
+          this.mlkem.aeadDecrypt && isCfkhHandle(msgStep.messageKey)
+            ? await this.mlkem.aeadDecrypt(msgStep.messageKey, frame.nonce, frame.ciphertext, aad)
+            : await aeadDecrypt(msgStep.messageKey, frame.nonce, frame.ciphertext, aad);
       } finally {
+        releaseIfHandle(this.mlkem, msgStep.messageKey);
         zeroBytes(msgStep.messageKey);
       }
 
@@ -809,6 +1102,7 @@ export class PortableSpqrDoubleRatchet {
       this.dhTurn = dhTurnTmp;
       this.turnsSincePq = turnsSincePqTmp;
       this.remotePqEpoch = remotePqEpochTmp;
+      this.pendingPqxdhInit = null;
       if (usedPrev) {
         zeroBytes(this.prevLocalPqPriv);
         this.prevLocalPqPriv = null;
@@ -862,6 +1156,7 @@ export class PortableSpqrDoubleRatchet {
       remote_pq_epoch: this.remotePqEpoch,
       kem_interval: this.kemInterval,
       skipped_keys: skipped,
+      pending_pqxdh_init: this.pendingPqxdhInit,
     };
   }
 
@@ -888,6 +1183,7 @@ export class PortableSpqrDoubleRatchet {
       remotePqEpoch: Number(state.remote_pq_epoch ?? 0),
       kemInterval: Number(state.kem_interval ?? PORTABLE_SPQR_KEM_INTERVAL),
       skippedKeys: state.skipped_keys ?? {},
+      pendingPqxdhInit: state.pending_pqxdh_init ?? null,
     });
   }
 
