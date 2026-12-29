@@ -25,6 +25,7 @@ pub const MAX_RELEASE_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 /// Empty by default in dev builds; CI injects the real release key via
 /// `CAMPFIRE_RELEASE_SIGNING_PUB_B64`.
 pub const DEFAULT_RELEASE_SIGNING_PUB_B64: Option<&str> = option_env!("CAMPFIRE_RELEASE_SIGNING_PUB_B64");
+pub const DEFAULT_RELEASE_MANIFEST_URL: Option<&str> = option_env!("CAMPFIRE_RELEASE_MANIFEST_URL");
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SignedReleaseManifest {
@@ -73,7 +74,8 @@ struct ParsedSemver {
 }
 
 fn parse_semver(raw: &str) -> Result<ParsedSemver, String> {
-    let trimmed = raw.trim().trim_start_matches('v');
+    let raw_t = raw.trim();
+    let trimmed = raw_t.strip_prefix('v').unwrap_or(raw_t);
     if trimmed.is_empty() || trimmed.contains('|') {
         return Err(format!("Invalid version string: {raw}"));
     }
@@ -113,20 +115,53 @@ fn parse_semver(raw: &str) -> Result<ParsedSemver, String> {
     })
 }
 
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                if ap == bp {
+                    continue;
+                }
+                let a_num = !ap.is_empty() && ap.bytes().all(|c| c.is_ascii_digit());
+                let b_num = !bp.is_empty() && bp.bytes().all(|c| c.is_ascii_digit());
+                match (a_num, b_num) {
+                    (true, true) => {
+                        let an = ap.parse::<u128>().unwrap_or(u128::MAX);
+                        let bn = bp.parse::<u128>().unwrap_or(u128::MAX);
+                        return an.cmp(&bn).then_with(|| ap.cmp(bp));
+                    }
+                    (true, false) => return Ordering::Less,
+                    (false, true) => return Ordering::Greater,
+                    (false, false) => return ap.cmp(bp),
+                }
+            }
+        }
+    }
+}
+
+fn compare_semver(c: &ParsedSemver, cur: &ParsedSemver) -> std::cmp::Ordering {
+    (c.major, c.minor, c.patch)
+        .cmp(&(cur.major, cur.minor, cur.patch))
+        .then_with(|| match (&c.pre, &cur.pre) {
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, None) => std::cmp::Ordering::Equal,
+            (Some(cp), Some(curp)) => compare_prerelease(cp, curp),
+        })
+}
+
 /// Strictly compare two semver strings (anti-downgrade check).
 /// Stable releases rank higher than prereleases of the same `major.minor.patch`.
 pub fn is_newer_semver(candidate: &str, current: &str) -> Result<bool, String> {
     let c = parse_semver(candidate)?;
     let cur = parse_semver(current)?;
-    if (c.major, c.minor, c.patch) != (cur.major, cur.minor, cur.patch) {
-        return Ok((c.major, c.minor, c.patch) > (cur.major, cur.minor, cur.patch));
-    }
-    match (c.pre, cur.pre) {
-        (None, Some(_)) => Ok(true),
-        (Some(_), None) => Ok(false),
-        (None, None) => Ok(false),
-        (Some(cp), Some(curp)) => Ok(cp > curp),
-    }
+    Ok(compare_semver(&c, &cur) == std::cmp::Ordering::Greater)
 }
 
 pub fn validate_https_url(raw: &str, field_name: &str) -> Result<String, String> {
@@ -197,8 +232,11 @@ pub fn verify_signed_release_manifest(
     }
     let manifest: SignedReleaseManifest =
         serde_json::from_slice(manifest_json).map_err(|e| format!("Invalid manifest JSON: {e}"))?;
-    let _ = parse_semver(&manifest.version)?;
-    let _ = parse_semver(current_version)?;
+    let cand_ver = parse_semver(&manifest.version)?;
+    let cur_ver = parse_semver(current_version)?;
+    if compare_semver(&cand_ver, &cur_ver) == std::cmp::Ordering::Less {
+        return Err("Release manifest version is older than current version (downgrade rejected)".into());
+    }
 
     if manifest.platform.trim() != expected_platform.trim() {
         return Err(format!(
@@ -296,7 +334,10 @@ pub async fn updater_check_update(
     crate::require_main_window(&window)?;
     let _ = parse_semver(&current_version)?;
 
-    let Some(pub_b64) = DEFAULT_RELEASE_SIGNING_PUB_B64 else {
+    let Some(pub_b64) = DEFAULT_RELEASE_SIGNING_PUB_B64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(UpdateCheckResultDto {
             status: "unconfigured".into(),
             current_version,
@@ -309,7 +350,10 @@ pub async fn updater_check_update(
             verified_signature: false,
         });
     };
-    let Some(raw_url) = manifest_url.filter(|s| !s.trim().is_empty()) else {
+    let Some(default_url) = DEFAULT_RELEASE_MANIFEST_URL
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(UpdateCheckResultDto {
             status: "unconfigured".into(),
             current_version,
@@ -321,18 +365,28 @@ pub async fn updater_check_update(
             published_at: None,
             verified_signature: false,
         });
+    };
+    let raw_url = match manifest_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(requested) if requested != default_url => {
+            return Err("Requested manifest_url does not match the embedded release manifest URL".into());
+        }
+        _ => default_url.to_string(),
     };
     let safe_url = validate_https_url(&raw_url, "manifest_url")?;
+    crate::net::validate_safe_origin_pub(&safe_url)?;
     let pub_key = B64
-        .decode(pub_b64.trim())
+        .decode(pub_b64)
         .map_err(|_| "Embedded release signing key is invalid base64".to_string())?;
 
+    let tls_cfg = crate::net::build_rustls_client_config_pub(None)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(crate::net::SafeDnsResolver))
+        .use_preconfigured_tls(tls_cfg)
         .build()
         .map_err(|e| format!("Failed to build HTTPS updater client: {e}"))?;
-    let resp = client
+    let mut resp = client
         .get(&safe_url)
         .send()
         .await
@@ -340,12 +394,21 @@ pub async fn updater_check_update(
     if !resp.status().is_success() {
         return Err(format!("Update server returned HTTP {}", resp.status()));
     }
-    let body = resp
-        .bytes()
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_MANIFEST_BYTES as u64 {
+            return Err("Release manifest exceeds 64 KiB cap".into());
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read release manifest: {e}"))?;
-    if body.len() > MAX_MANIFEST_BYTES {
-        return Err("Release manifest exceeds 64 KiB cap".into());
+        .map_err(|e| format!("Failed to read release manifest: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err("Release manifest exceeds 64 KiB cap".into());
+        }
+        body.extend_from_slice(&chunk);
     }
 
     let verified =
@@ -402,6 +465,17 @@ mod tests {
         assert!(!is_newer_semver("0.1.0", "0.1.0").unwrap());
         assert!(!is_newer_semver("0.0.9", "0.1.0").unwrap());
         assert!(is_newer_semver("0.2.0", "0.2.0-rc.1").unwrap());
+        assert!(is_newer_semver("1.0.0-rc.10", "1.0.0-rc.2").unwrap());
+        assert!(!is_newer_semver("1.0.0-rc.2", "1.0.0-rc.10").unwrap());
+        assert!(parse_semver("vv1.2.3").is_err());
+
+        // Downgrades must be rejected inside verify_signed_release_manifest.
+        let (old_json, old_pub) = make_signed_manifest(
+            "0.0.9",
+            "https://releases.campfire.example/desktop-0.0.9.AppImage",
+            1024,
+        );
+        assert!(verify_signed_release_manifest(&old_json, &old_pub, "0.1.0", "linux-x86_64").is_err());
     }
 
     #[test]

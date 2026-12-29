@@ -231,7 +231,7 @@ fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-struct SafeDnsResolver;
+pub(crate) struct SafeDnsResolver;
 
 impl reqwest::dns::Resolve for SafeDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

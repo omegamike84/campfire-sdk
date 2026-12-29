@@ -292,33 +292,45 @@ export async function initiatePortablePqxdh(params: {
   if (!ok) {
     throw new Error(`Invalid signed prekey signature for device ${respDeviceId}`);
   }
-  const ekX = await x25519Keygen();
-  const ikEphemeralX = await x25519Keygen();
-  const dhEkSpk = await x25519Dh(ekX.privateKey, spkXPub);
-  const dhIkSpk = await x25519Dh(ikEphemeralX.privateKey, spkXPub);
-  const spkEncap = await params.mlkem.mlkemEncapsulate(spkMlPub);
-
-  const rawOpk =
-    params.respBundle.one_time_prekey ??
-    (Array.isArray(params.respBundle.one_time_prekeys)
-      ? params.respBundle.one_time_prekeys[0]
-      : null);
+  let ekX: { publicKey: Uint8Array; privateKey: Uint8Array } | null = null;
+  let ikEphemeralX: { publicKey: Uint8Array; privateKey: Uint8Array } | null = null;
+  let dhEkSpk: Uint8Array | null = null;
+  let dhIkSpk: Uint8Array | null = null;
+  let spkEncap: { ciphertext: Uint8Array; sharedSecret: Uint8Array } | null = null;
   let opkId: number | null = null;
   let opkKemCtB64: string | null = null;
   let dhEkOpk: Uint8Array | null = null;
   let kemSsOpk: Uint8Array | null = null;
-  if (rawOpk && typeof rawOpk === "object") {
-    opkId = Number(rawOpk.opk_id);
-    const opkXPub = b64Decode(String(rawOpk.opk_x25519_pub_b64 ?? ""));
-    const opkMlPub = b64Decode(String(rawOpk.opk_mlkem_pub_b64 ?? ""));
-    dhEkOpk = await x25519Dh(ekX.privateKey, opkXPub);
-    const opkEncap = await params.mlkem.mlkemEncapsulate(opkMlPub);
-    opkKemCtB64 = b64Encode(opkEncap.ciphertext);
-    kemSsOpk = opkEncap.sharedSecret;
-  }
-
   let rootKey: Uint8Array;
   try {
+    ekX = await x25519Keygen();
+    ikEphemeralX = await x25519Keygen();
+    dhEkSpk = await x25519Dh(ekX.privateKey, spkXPub);
+    dhIkSpk = await x25519Dh(ikEphemeralX.privateKey, spkXPub);
+    spkEncap = await params.mlkem.mlkemEncapsulate(spkMlPub);
+
+    const rawOpk =
+      params.respBundle.one_time_prekey ??
+      (Array.isArray(params.respBundle.one_time_prekeys)
+        ? params.respBundle.one_time_prekeys[0]
+        : null);
+    if (rawOpk && typeof rawOpk === "object") {
+      const candidateOpkId = Number(rawOpk.opk_id);
+      if (!Number.isInteger(candidateOpkId) || candidateOpkId < 1) {
+        throw new Error(`Invalid one-time prekey id: ${String(rawOpk.opk_id)}`);
+      }
+      const opkXPub = b64Decode(String(rawOpk.opk_x25519_pub_b64 ?? ""));
+      const opkMlPub = b64Decode(String(rawOpk.opk_mlkem_pub_b64 ?? ""));
+      if (opkXPub.byteLength !== 32 || opkMlPub.byteLength !== 1184) {
+        throw new Error("Invalid one-time prekey public key length");
+      }
+      opkId = candidateOpkId;
+      dhEkOpk = await x25519Dh(ekX.privateKey, opkXPub);
+      const opkEncap = await params.mlkem.mlkemEncapsulate(opkMlPub);
+      opkKemCtB64 = b64Encode(opkEncap.ciphertext);
+      kemSsOpk = opkEncap.sharedSecret;
+    }
+
     rootKey = await derivePortablePqxdhSk({
       dhEkSpk,
       dhIkSpk,
@@ -330,11 +342,11 @@ export async function initiatePortablePqxdh(params: {
       kemSsOpk,
     });
   } finally {
-    zeroBytes(ekX.privateKey);
-    zeroBytes(ikEphemeralX.privateKey);
-    zeroBytes(dhEkSpk);
-    zeroBytes(dhIkSpk);
-    zeroBytes(spkEncap.sharedSecret);
+    if (ekX) zeroBytes(ekX.privateKey);
+    if (ikEphemeralX) zeroBytes(ikEphemeralX.privateKey);
+    if (dhEkSpk) zeroBytes(dhEkSpk);
+    if (dhIkSpk) zeroBytes(dhIkSpk);
+    if (spkEncap) zeroBytes(spkEncap.sharedSecret);
     if (dhEkOpk) zeroBytes(dhEkOpk);
     if (kemSsOpk) zeroBytes(kemSsOpk);
   }

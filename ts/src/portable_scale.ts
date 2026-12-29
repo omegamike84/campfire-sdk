@@ -521,7 +521,7 @@ export function deserializePortableTreeKemState(raw: unknown): PortableTreeKemSt
   if (!Number.isInteger(epoch) || epoch < 1) {
     throw new Error(`Invalid TreeKEM state epoch: ${String(rec.epoch)}`);
   }
-  if (!Number.isInteger(leafCount) || leafCount < 1) {
+  if (!Number.isInteger(leafCount) || leafCount < 1 || leafCount > 65536) {
     throw new Error(`Invalid TreeKEM state leaf_count: ${String(rec.leaf_count)}`);
   }
   if (!Number.isInteger(ownLeafIdx) || ownLeafIdx < 0 || ownLeafIdx >= leafCount) {
@@ -531,18 +531,23 @@ export function deserializePortableTreeKemState(raw: unknown): PortableTreeKemSt
   if (!rawPrivs || typeof rawPrivs !== "object" || Array.isArray(rawPrivs)) {
     throw new Error("TreeKEM state node_privs must be an object");
   }
+  const maxNodes = 2 * treekemCapacity(leafCount);
+  const entries = Object.entries(rawPrivs as Record<string, unknown>);
+  if (entries.length > maxNodes) {
+    throw new Error(`TreeKEM state node_privs exceeds max nodes (${maxNodes})`);
+  }
   const nodePrivs = new Map<number, Uint8Array>();
-  for (const [k, v] of Object.entries(rawPrivs as Record<string, unknown>)) {
+  for (const [k, v] of entries) {
     if (!/^\d+$/.test(k) || typeof v !== "string" || !v) {
       throw new Error(`Invalid TreeKEM node_privs entry: ${k}`);
     }
     const idx = Number(k);
-    if (!Number.isSafeInteger(idx) || idx < 0) {
+    if (!Number.isSafeInteger(idx) || idx < 0 || idx >= maxNodes) {
       throw new Error(`Invalid TreeKEM node index: ${k}`);
     }
     const decoded = b64Decode(v);
-    if (decoded.byteLength === 0) {
-      throw new Error(`Empty TreeKEM node private key at index ${k}`);
+    if (decoded.byteLength === 0 || decoded.byteLength > 4096) {
+      throw new Error(`Invalid TreeKEM node private key length at index ${k}`);
     }
     nodePrivs.set(idx, decoded);
   }

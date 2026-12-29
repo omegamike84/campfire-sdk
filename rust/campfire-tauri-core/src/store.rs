@@ -601,7 +601,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Failed inspecting token table schema: {e}"))?;
     if let Some(sql) = existing_sql {
         if !sql.to_ascii_uppercase().contains("ON DELETE CASCADE") {
-            conn.execute_batch(
+            if let Err(e) = conn.execute_batch(
                 "
                 BEGIN;
                 CREATE TABLE cached_message_tokens_v2 (
@@ -631,8 +631,10 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
                     ON cached_message_tokens (account_key, channel_id, message_id);
                 COMMIT;
                 ",
-            )
-            .map_err(|e| format!("SQLite token CASCADE migration failed: {e}"))?;
+            ) {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(format!("SQLite token CASCADE migration failed: {e}"));
+            }
         }
     }
     conn.execute_batch("PRAGMA foreign_keys = ON;")
@@ -1445,22 +1447,42 @@ impl StoreInner {
         active_channel_ids: &[String],
     ) -> Result<usize, String> {
         let _ = self.require_key()?;
-        if active_channel_ids.is_empty() {
+        let active: std::collections::HashSet<String> = active_channel_ids
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if active.is_empty() {
             return Ok(0);
         }
-        let placeholders = vec!["?"; active_channel_ids.len()].join(", ");
-        let sql = format!(
-            "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id NOT IN ({placeholders})"
-        );
-        let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + active_channel_ids.len());
-        params_vec.push(rusqlite::types::Value::Text(account_key.to_string()));
-        for cid in active_channel_ids {
-            params_vec.push(rusqlite::types::Value::Text(cid.clone()));
+        let cached_cids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT channel_id FROM cached_messages WHERE account_key = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account_key], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        let departed: Vec<String> = cached_cids
+            .into_iter()
+            .filter(|cid| !active.contains(&cid.trim().to_ascii_lowercase()))
+            .collect();
+        if departed.is_empty() {
+            return Ok(0);
         }
-        let deleted = self
-            .conn
-            .execute(&sql, rusqlite::params_from_iter(params_vec))
-            .map_err(|e| e.to_string())?;
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut deleted = 0usize;
+        for cid in &departed {
+            deleted += tx
+                .execute(
+                    "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id = ?2",
+                    params![account_key, cid],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(deleted)
     }
 

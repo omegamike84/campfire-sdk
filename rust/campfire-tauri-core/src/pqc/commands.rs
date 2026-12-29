@@ -364,7 +364,7 @@ pub async fn pqc_hkdf_sha384(
     crate::require_main_window(&window)?;
     let reg = handles.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let ikm = reg.resolve_any_b64(&ikm_b64, MAX_PQC_SMALL_BYTES)?;
+        let ikm = reg.resolve_hkdf_ikm_b64(&ikm_b64, MAX_PQC_SMALL_BYTES)?;
         let salt = b64_dec_capped(&salt_b64, MAX_PQC_SMALL_BYTES)?;
         let info = b64_dec_capped(&info_b64, MAX_PQC_SMALL_BYTES)?;
         let out = Zeroizing::new(hkdf_sha384(&ikm, &salt, &info, length)?);
@@ -417,11 +417,13 @@ pub async fn pqc_hybrid_verify(
 #[tauri::command]
 pub async fn pqc_derive_password_keys(
     window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
     password_b64: String,
     salt_b64: String,
     params: Option<KdfParamsDto>,
 ) -> Result<DerivedKeysDto, String> {
     crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
     tokio::task::spawn_blocking(move || {
         let pw = b64_dec_secret(&password_b64, 16 * 1024)?;
         let salt = b64_dec_capped(&salt_b64, 128)?;
@@ -438,10 +440,11 @@ pub async fn pqc_derive_password_keys(
             p.parallelism.unwrap_or(ARGON2_PARALLELISM),
         )?;
         let (m, a, v) = (Zeroizing::new(m), Zeroizing::new(a), Zeroizing::new(v));
+        let vault_h = reg.insert_vault_wrap_key(&v)?;
         Ok(DerivedKeysDto {
             master_b64: b64_enc(&m),
             primary_secret_b64: b64_enc(&a),
-            vault_key_b64: b64_enc(&v),
+            vault_key_b64: b64_enc(&vault_h),
         })
     })
     .await
@@ -451,11 +454,13 @@ pub async fn pqc_derive_password_keys(
 #[tauri::command]
 pub async fn pqc_derive_recovery_keys(
     window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
     recovery_b64: String,
     salt_b64: String,
     params: Option<KdfParamsDto>,
 ) -> Result<DerivedKeysDto, String> {
     crate::require_main_window(&window)?;
+    let reg = handles.inner().clone();
     tokio::task::spawn_blocking(move || {
         let rec = b64_dec_secret(&recovery_b64, 16 * 1024)?;
         let salt = b64_dec_capped(&salt_b64, 128)?;
@@ -472,10 +477,11 @@ pub async fn pqc_derive_recovery_keys(
             p.parallelism.unwrap_or(ARGON2_PARALLELISM),
         )?;
         let (m, a, v) = (Zeroizing::new(m), Zeroizing::new(a), Zeroizing::new(v));
+        let vault_h = reg.insert_vault_wrap_key(&v)?;
         Ok(DerivedKeysDto {
             master_b64: b64_enc(&m),
             primary_secret_b64: b64_enc(&a),
-            vault_key_b64: b64_enc(&v),
+            vault_key_b64: b64_enc(&vault_h),
         })
     })
     .await
@@ -926,14 +932,23 @@ pub async fn pqc_wrap_vault(
     crate::require_main_window(&window)?;
     let reg = handles.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let key = reg.resolve_sym32_b64(&key_b64, 64)?;
         let raw_pt = b64_dec_secret(&plaintext_b64, MAX_PQC_SMALL_BYTES)?;
-        // Resolve any CFKHv1 handles inside vault JSON back to real raw bytes for interoperable backup.
-        let pt = match reg.unseal_vault_json(&raw_pt) {
-            Ok(unsealed) => unsealed,
-            Err(_) => raw_pt,
-        };
         let aad = b64_dec_capped(&aad_b64, 1024)?;
+        // Prevent raw-key exfiltration oracle: when vault JSON contains CFKHv1 handles,
+        // require a strict vault AAD, a KDF-derived VaultWrapKey handle, and vault-exportable key handles.
+        let (key, pt) = if KeyHandleRegistry::vault_json_contains_handles(&raw_pt) {
+            if aad.as_slice() != b"campfire-vault-wrap-v1|password"
+                && aad.as_slice() != b"campfire-vault-wrap-v1|recovery"
+            {
+                return Err("Vault wrapping with key handles requires a standard vault AAD".into());
+            }
+            let wrap_key = reg.resolve_vault_wrap_key_b64(&key_b64)?;
+            let unsealed = reg.unseal_vault_json(&raw_pt)?;
+            (wrap_key, unsealed)
+        } else {
+            let sym_key = reg.resolve_sym32_b64(&key_b64, 64)?;
+            (sym_key, raw_pt)
+        };
         let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
         let ct = aead_encrypt(&key, &nonce, &pt, &aad)?;
         let mut out = Vec::with_capacity(nonce.len() + ct.len());

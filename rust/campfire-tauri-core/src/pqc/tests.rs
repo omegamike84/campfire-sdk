@@ -898,14 +898,35 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
         assert_eq!(uv["dk_kem_priv_b64"].as_str().unwrap(), b64_enc(&kem_priv));
         assert_eq!(uv["cek_keyring"]["ch1:1"].as_str().unwrap(), b64_enc(&cek));
 
-        // Seal/unseal vault JSON.
+        // Re-sealing the same account payload deduplicates handles and keeps count stable.
+        let count_before = reg2.len();
+        let sealed_again = reg2.seal_account_payload_json(&raw_acc).unwrap();
+        assert_eq!(reg2.len(), count_before);
+        let sv2: serde_json::Value = serde_json::from_str(&sealed_again).unwrap();
+        assert_eq!(sv2["ik_sig_priv_b64"], sv["ik_sig_priv_b64"]);
+
+        // Account-sealed handles must NOT be exportable to vault backups (prevents exfiltration oracle).
+        assert!(KeyHandleRegistry::vault_json_contains_handles(sealed.as_bytes()));
+        assert!(reg2.unseal_vault_json(sealed.as_bytes()).is_err());
+
+        // Vault wrap key handle check & HKDF kind restriction.
+        let wrap_h = reg2.insert_vault_wrap_key(&cek).unwrap();
+        let wrap_b64 = b64_enc(&wrap_h);
+        assert!(reg2.resolve_vault_wrap_key_b64(&b64_enc(&cek)).is_err());
+        assert!(reg2.resolve_vault_wrap_key_b64(&sv["cek_keyring"]["ch1:1"].as_str().unwrap()).is_err());
+        assert_eq!(*reg2.resolve_vault_wrap_key_b64(&wrap_b64).unwrap(), cek);
+        assert!(reg2.resolve_hkdf_ikm_b64(&b64_enc(&sig_h), 64).is_err());
+        assert!(reg2.resolve_hkdf_ikm_b64(&wrap_b64, 64).is_err());
+
+        // Seal/unseal vault JSON on a fresh registry (vault-exportable handles).
+        let reg3 = KeyHandleRegistry::new();
         let vault_raw = serde_json::json!({
             "ik_sig_priv_b64": b64_enc(&sig_priv),
             "dk_kem_priv_b64": b64_enc(&kem_priv),
         })
         .to_string();
-        let v_sealed = reg2.seal_vault_json(vault_raw.as_bytes()).unwrap();
-        let v_unsealed = reg2.unseal_vault_json(&v_sealed).unwrap();
+        let v_sealed = reg3.seal_vault_json(vault_raw.as_bytes()).unwrap();
+        let v_unsealed = reg3.unseal_vault_json(&v_sealed).unwrap();
         let vuv: serde_json::Value = serde_json::from_slice(&v_unsealed).unwrap();
         assert_eq!(vuv["ik_sig_priv_b64"].as_str().unwrap(), b64_enc(&sig_priv));
 

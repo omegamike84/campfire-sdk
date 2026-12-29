@@ -14,6 +14,7 @@ use super::primitives::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const CFKH_MAGIC: [u8; 8] = *b"CFKHv1\0\0";
@@ -25,22 +26,39 @@ pub enum StoredSecretKey {
     SigPrivate(Vec<u8>),
     KemPrivate(Vec<u8>),
     Symmetric32([u8; AES256GCM_KEY_LEN]),
+    VaultWrapKey([u8; AES256GCM_KEY_LEN]),
     Generic(Vec<u8>),
+}
+
+struct HandleEntry {
+    key: StoredSecretKey,
+    vault_exportable: bool,
 }
 
 impl StoredSecretKey {
     fn as_bytes(&self) -> &[u8] {
         match self {
             Self::SigPrivate(v) | Self::KemPrivate(v) | Self::Generic(v) => v.as_slice(),
-            Self::Symmetric32(arr) => arr.as_slice(),
+            Self::Symmetric32(arr) | Self::VaultWrapKey(arr) => arr.as_slice(),
         }
+    }
+
+    fn same_kind(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::SigPrivate(_), Self::SigPrivate(_))
+                | (Self::KemPrivate(_), Self::KemPrivate(_))
+                | (Self::Symmetric32(_), Self::Symmetric32(_))
+                | (Self::VaultWrapKey(_), Self::VaultWrapKey(_))
+                | (Self::Generic(_), Self::Generic(_))
+        )
     }
 }
 
 /// Thread-safe, `ZeroizeOnDrop`-backed registry of opaque secret key handles.
 #[derive(Clone, Default)]
 pub struct KeyHandleRegistry {
-    inner: Arc<RwLock<HashMap<[u8; 16], StoredSecretKey>>>,
+    inner: Arc<RwLock<HashMap<[u8; 16], HandleEntry>>>,
 }
 
 pub fn is_handle_bytes(bytes: &[u8]) -> bool {
@@ -75,23 +93,42 @@ impl KeyHandleRegistry {
         Self::default()
     }
 
-    fn insert_entry(&self, entry: StoredSecretKey) -> Result<Vec<u8>, String> {
-        let raw_id = random_bytes_vec(16)?;
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&raw_id);
+    fn insert_entry(&self, key: StoredSecretKey, vault_exportable: bool) -> Result<Vec<u8>, String> {
         let mut map = self
             .inner
             .write()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        // Deduplicate identical secret material to avoid exhausting MAX_KEY_HANDLES on re-seal.
+        // Never promote a non-exportable handle (`vault_exportable = false`) to exportable.
+        for (existing_id, existing) in map.iter() {
+            if existing.key.same_kind(&key)
+                && existing.key.as_bytes().len() == key.as_bytes().len()
+                && bool::from(existing.key.as_bytes().ct_eq(key.as_bytes()))
+            {
+                return Ok(encode_handle(existing_id));
+            }
+        }
         if map.len() >= MAX_KEY_HANDLES {
             return Err("Key handle registry capacity reached".into());
         }
-        map.insert(id, entry);
+        let raw_id = random_bytes_vec(16)?;
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&raw_id);
+        map.insert(id, HandleEntry { key, vault_exportable });
         Ok(encode_handle(&id))
     }
 
     pub fn insert_sig_priv(&self, raw: Vec<u8>) -> Result<Vec<u8>, String> {
-        if raw.len() != HYBRID_SIG_PRIV_LEN && raw.len() != 64 {
+        self.insert_sig_priv_with_export(raw, true)
+    }
+
+    pub fn insert_sig_priv_with_export(
+        &self,
+        raw: Vec<u8>,
+        vault_exportable: bool,
+    ) -> Result<Vec<u8>, String> {
+        let valid_len = raw.len() == HYBRID_SIG_PRIV_LEN || (cfg!(test) && raw.len() == 64);
+        if !valid_len {
             let mut wipe = raw;
             wipe.zeroize();
             return Err(format!(
@@ -99,11 +136,20 @@ impl KeyHandleRegistry {
                 wipe.len()
             ));
         }
-        self.insert_entry(StoredSecretKey::SigPrivate(raw))
+        self.insert_entry(StoredSecretKey::SigPrivate(raw), vault_exportable)
     }
 
     pub fn insert_kem_priv(&self, raw: Vec<u8>) -> Result<Vec<u8>, String> {
-        if raw.len() != HYBRID_KEM_PRIV_LEN && raw.len() != 96 {
+        self.insert_kem_priv_with_export(raw, true)
+    }
+
+    pub fn insert_kem_priv_with_export(
+        &self,
+        raw: Vec<u8>,
+        vault_exportable: bool,
+    ) -> Result<Vec<u8>, String> {
+        let valid_len = raw.len() == HYBRID_KEM_PRIV_LEN || (cfg!(test) && raw.len() == 96);
+        if !valid_len {
             let mut wipe = raw;
             wipe.zeroize();
             return Err(format!(
@@ -111,7 +157,7 @@ impl KeyHandleRegistry {
                 wipe.len()
             ));
         }
-        self.insert_entry(StoredSecretKey::KemPrivate(raw))
+        self.insert_entry(StoredSecretKey::KemPrivate(raw), vault_exportable)
     }
 
     pub fn insert_sym32(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -123,31 +169,58 @@ impl KeyHandleRegistry {
         }
         let mut arr = [0u8; AES256GCM_KEY_LEN];
         arr.copy_from_slice(raw);
-        self.insert_entry(StoredSecretKey::Symmetric32(arr))
+        self.insert_entry(StoredSecretKey::Symmetric32(arr), false)
+    }
+
+    pub fn insert_vault_wrap_key(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
+        if raw.len() != AES256GCM_KEY_LEN {
+            return Err(format!(
+                "Invalid 32-byte vault wrap key length for handle: {}",
+                raw.len()
+            ));
+        }
+        let mut arr = [0u8; AES256GCM_KEY_LEN];
+        arr.copy_from_slice(raw);
+        self.insert_entry(StoredSecretKey::VaultWrapKey(arr), false)
     }
 
     pub fn insert_generic(&self, raw: Vec<u8>) -> Result<Vec<u8>, String> {
-        self.insert_entry(StoredSecretKey::Generic(raw))
+        self.insert_entry(StoredSecretKey::Generic(raw), false)
     }
 
     pub fn insert_sig_priv_b64(&self, raw_b64: &str) -> Result<String, String> {
+        self.insert_sig_priv_b64_with_export(raw_b64, true)
+    }
+
+    pub fn insert_sig_priv_b64_with_export(
+        &self,
+        raw_b64: &str,
+        vault_exportable: bool,
+    ) -> Result<String, String> {
         let bytes = b64_dec_secret(raw_b64, HYBRID_SIG_PRIV_LEN + 64)?;
         if is_handle_bytes(&bytes) {
-            // Verify handle already exists and is a signing key.
             let _ = self.resolve_sig_priv_bytes(&bytes)?;
             return Ok(b64_enc(&bytes));
         }
-        let handle = self.insert_sig_priv(bytes.to_vec())?;
+        let handle = self.insert_sig_priv_with_export(bytes.to_vec(), vault_exportable)?;
         Ok(b64_enc(&handle))
     }
 
     pub fn insert_kem_priv_b64(&self, raw_b64: &str) -> Result<String, String> {
+        self.insert_kem_priv_b64_with_export(raw_b64, true)
+    }
+
+    pub fn insert_kem_priv_b64_with_export(
+        &self,
+        raw_b64: &str,
+        vault_exportable: bool,
+    ) -> Result<String, String> {
         let bytes = b64_dec_secret(raw_b64, HYBRID_KEM_PRIV_LEN + 64)?;
         if is_handle_bytes(&bytes) {
             let _ = self.resolve_kem_priv_bytes(&bytes)?;
             return Ok(b64_enc(&bytes));
         }
-        let handle = self.insert_kem_priv(bytes.to_vec())?;
+        let handle = self.insert_kem_priv_with_export(bytes.to_vec(), vault_exportable)?;
         Ok(b64_enc(&handle))
     }
 
@@ -170,7 +243,7 @@ impl KeyHandleRegistry {
             .inner
             .read()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
+        match map.get(&id).map(|e| &e.key) {
             Some(StoredSecretKey::SigPrivate(v)) => Ok(Zeroizing::new(v.clone())),
             Some(_) => Err("Key handle kind mismatch: expected signing private key".into()),
             None => Err("Unknown or released signing key handle".into()),
@@ -186,7 +259,7 @@ impl KeyHandleRegistry {
             .inner
             .read()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
+        match map.get(&id).map(|e| &e.key) {
             Some(StoredSecretKey::KemPrivate(v)) => Ok(Zeroizing::new(v.clone())),
             Some(_) => Err("Key handle kind mismatch: expected KEM private key".into()),
             None => Err("Unknown or released KEM key handle".into()),
@@ -202,10 +275,47 @@ impl KeyHandleRegistry {
             .inner
             .read()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
-            Some(StoredSecretKey::Symmetric32(arr)) => Ok(Zeroizing::new(arr.to_vec())),
+        match map.get(&id).map(|e| &e.key) {
+            Some(StoredSecretKey::Symmetric32(arr)) | Some(StoredSecretKey::VaultWrapKey(arr)) => {
+                Ok(Zeroizing::new(arr.to_vec()))
+            }
             Some(_) => Err("Key handle kind mismatch: expected 32-byte symmetric key".into()),
             None => Err("Unknown or released symmetric key handle".into()),
+        }
+    }
+
+    pub fn resolve_vault_wrap_key_b64(&self, b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        let decoded = b64_dec_secret(b64, 64)?;
+        if !is_handle_bytes(&decoded) {
+            return Err("Vault re-wrapping of key handles requires a KDF-derived vault wrap key handle".into());
+        }
+        let id = extract_handle_id(&decoded)?;
+        let map = self
+            .inner
+            .read()
+            .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        match map.get(&id).map(|e| &e.key) {
+            Some(StoredSecretKey::VaultWrapKey(arr)) => Ok(Zeroizing::new(arr.to_vec())),
+            Some(_) => Err("Key handle kind mismatch: expected vault wrap key handle".into()),
+            None => Err("Unknown or released vault wrap key handle".into()),
+        }
+    }
+
+    pub fn resolve_hkdf_ikm_b64(&self, b64: &str, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+        let decoded = b64_dec_secret(b64, max_bytes)?;
+        if !is_handle_bytes(&decoded) {
+            return Ok(decoded);
+        }
+        let id = extract_handle_id(&decoded)?;
+        let map = self
+            .inner
+            .read()
+            .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        match map.get(&id).map(|e| &e.key) {
+            Some(StoredSecretKey::Symmetric32(arr)) => Ok(Zeroizing::new(arr.to_vec())),
+            Some(StoredSecretKey::Generic(v)) => Ok(Zeroizing::new(v.clone())),
+            Some(_) => Err("Key handle kind mismatch: HKDF IKM only accepts symmetric or generic handles".into()),
+            None => Err("Unknown or released key handle".into()),
         }
     }
 
@@ -218,7 +328,7 @@ impl KeyHandleRegistry {
             .inner
             .read()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
+        match map.get(&id).map(|e| &e.key) {
             Some(entry) => Ok(Zeroizing::new(entry.as_bytes().to_vec())),
             None => Err("Unknown or released key handle".into()),
         }
@@ -244,18 +354,82 @@ impl KeyHandleRegistry {
         self.resolve_any_bytes(&decoded)
     }
 
-    /// Replace any `CFKHv1` handles in a vault JSON object's private key fields
+    /// Return `true` if a vault JSON blob contains any `CFKHv1` handles in private key fields.
+    pub fn vault_json_contains_handles(raw_json: &[u8]) -> bool {
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw_json) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        ["ik_sig_priv_b64", "dk_kem_priv_b64"].iter().any(|field| {
+            obj.get(*field)
+                .and_then(|v| v.as_str())
+                .map(is_handle_b64)
+                .unwrap_or(false)
+        })
+    }
+
+    fn resolve_exportable_sig_priv_b64(&self, b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        let decoded = b64_dec_secret(b64, HYBRID_SIG_PRIV_LEN + 64)?;
+        if !is_handle_bytes(&decoded) {
+            return Ok(decoded);
+        }
+        let id = extract_handle_id(&decoded)?;
+        let map = self
+            .inner
+            .read()
+            .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        match map.get(&id) {
+            Some(HandleEntry {
+                key: StoredSecretKey::SigPrivate(v),
+                vault_exportable: true,
+            }) => Ok(Zeroizing::new(v.clone())),
+            Some(HandleEntry {
+                key: StoredSecretKey::SigPrivate(_),
+                vault_exportable: false,
+            }) => Err("Signing key handle is not exportable to vault".into()),
+            Some(_) => Err("Key handle kind mismatch: expected signing private key".into()),
+            None => Err("Unknown or released signing key handle".into()),
+        }
+    }
+
+    fn resolve_exportable_kem_priv_b64(&self, b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        let decoded = b64_dec_secret(b64, HYBRID_KEM_PRIV_LEN + 64)?;
+        if !is_handle_bytes(&decoded) {
+            return Ok(decoded);
+        }
+        let id = extract_handle_id(&decoded)?;
+        let map = self
+            .inner
+            .read()
+            .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        match map.get(&id) {
+            Some(HandleEntry {
+                key: StoredSecretKey::KemPrivate(v),
+                vault_exportable: true,
+            }) => Ok(Zeroizing::new(v.clone())),
+            Some(HandleEntry {
+                key: StoredSecretKey::KemPrivate(_),
+                vault_exportable: false,
+            }) => Err("KEM key handle is not exportable to vault".into()),
+            Some(_) => Err("Key handle kind mismatch: expected KEM private key".into()),
+            None => Err("Unknown or released KEM key handle".into()),
+        }
+    }
+
+    /// Replace any exportable `CFKHv1` handles in a vault JSON object's private key fields
     /// with real raw Base64 keys before encrypting the vault backup.
     pub fn unseal_vault_json(&self, raw_json: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
         let mut val: serde_json::Value =
             serde_json::from_slice(raw_json).map_err(|e| format!("Invalid vault JSON: {e}"))?;
         if let Some(obj) = val.as_object_mut() {
             if let Some(sig_s) = obj.get("ik_sig_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
-                let real = self.resolve_sig_priv_b64(&sig_s, HYBRID_SIG_PRIV_LEN + 64)?;
+                let real = self.resolve_exportable_sig_priv_b64(&sig_s)?;
                 obj.insert("ik_sig_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
             }
             if let Some(kem_s) = obj.get("dk_kem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
-                let real = self.resolve_kem_priv_b64(&kem_s, HYBRID_KEM_PRIV_LEN + 64)?;
+                let real = self.resolve_exportable_kem_priv_b64(&kem_s)?;
                 obj.insert("dk_kem_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
             }
         }
@@ -272,13 +446,13 @@ impl KeyHandleRegistry {
         if let Some(obj) = val.as_object_mut() {
             if let Some(sig_s) = obj.get("ik_sig_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !sig_s.is_empty() {
-                    let h = self.insert_sig_priv_b64(&sig_s)?;
+                    let h = self.insert_sig_priv_b64_with_export(&sig_s, true)?;
                     obj.insert("ik_sig_priv_b64".into(), serde_json::Value::String(h));
                 }
             }
             if let Some(kem_s) = obj.get("dk_kem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !kem_s.is_empty() {
-                    let h = self.insert_kem_priv_b64(&kem_s)?;
+                    let h = self.insert_kem_priv_b64_with_export(&kem_s, true)?;
                     obj.insert("dk_kem_priv_b64".into(), serde_json::Value::String(h));
                 }
             }
@@ -294,13 +468,13 @@ impl KeyHandleRegistry {
         if let Some(obj) = val.as_object_mut() {
             if let Some(sig_s) = obj.get("ik_sig_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !sig_s.is_empty() {
-                    let h = self.insert_sig_priv_b64(&sig_s)?;
+                    let h = self.insert_sig_priv_b64_with_export(&sig_s, false)?;
                     obj.insert("ik_sig_priv_b64".into(), serde_json::Value::String(h));
                 }
             }
             if let Some(kem_s) = obj.get("dk_kem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !kem_s.is_empty() {
-                    let h = self.insert_kem_priv_b64(&kem_s)?;
+                    let h = self.insert_kem_priv_b64_with_export(&kem_s, false)?;
                     obj.insert("dk_kem_priv_b64".into(), serde_json::Value::String(h));
                 }
             }

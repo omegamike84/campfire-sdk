@@ -2087,7 +2087,8 @@ export async function ackDmMessagesImpl(this: PortableClientThis,
 export function zeroizeSecretsImpl(this: PortableClientThis): void {
   const releaseIfHandle = (buf?: Uint8Array | null) => {
     if (buf && isOpaqueKeyHandle(buf) && this.crypto.releaseKeyHandle) {
-      void this.crypto.releaseKeyHandle(buf);
+      const handleCopy = new Uint8Array(buf);
+      void this.crypto.releaseKeyHandle(handleCopy);
     }
   };
   if (this.sigKeypair?.privateKey) {

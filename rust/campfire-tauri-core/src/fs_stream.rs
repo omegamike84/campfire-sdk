@@ -15,7 +15,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,7 +74,7 @@ pub fn sanitize_filename(raw: &str) -> String {
         .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
         .take(128)
         .collect();
-    let trimmed = cleaned.trim_matches(['.', ' ']);
+    let trimmed = cleaned.trim_matches(['.', ' ']).trim_start_matches('-').trim_matches(['.', ' ']);
     if trimmed.is_empty() {
         "download.bin".to_string()
     } else {
@@ -198,6 +198,11 @@ impl ApprovedFilePathsState {
             .ok_or_else(|| "Save path has invalid filename".to_string())?;
         let filename = sanitize_filename(raw_name);
         let final_path = canonical_parent.join(&filename);
+        if let Ok(meta) = fs::symlink_metadata(&final_path) {
+            if meta.file_type().is_symlink() {
+                return Err("Save destination cannot be a symlink".into());
+            }
+        }
         let token = hex::encode(random_bytes_vec(16)?);
         let mut map = self
             .inner
@@ -312,14 +317,18 @@ pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 // Zero-RAM P2P Temp-File Receiver State
 // ---------------------------------------------------------------------------
 
+const MAX_ACTIVE_P2P_RECV: usize = 16;
+const P2P_RECV_TTL: Duration = Duration::from_secs(15 * 60);
+
 struct ActiveP2pRecv {
     temp_path: PathBuf,
-    file: File,
+    file: Option<File>,
     hasher: Sha384,
     received_bytes: u64,
     expected_size: u64,
     expected_sha384: String,
     suggested_filename: String,
+    created_at: Instant,
     finalized: bool,
 }
 
@@ -352,6 +361,16 @@ impl P2pStreamState {
             return Err("Invalid expected SHA-384 digest".into());
         }
         let safe_name = sanitize_filename(suggested_filename);
+        let mut map = self
+            .inner
+            .lock()
+            .map_err(|_| "P2pStreamState lock poisoned".to_string())?;
+        let now = Instant::now();
+        // Evict stale incomplete transfers (Drop removes orphaned temp files).
+        map.retain(|_, e| now.duration_since(e.created_at) < P2P_RECV_TTL);
+        if map.len() >= MAX_ACTIVE_P2P_RECV {
+            return Err("Too many concurrent P2P transfers".into());
+        }
         let nonce = hex::encode(random_bytes_vec(12)?);
         let temp_path = std::env::temp_dir().join(format!("campfire-p2p-{nonce}.part"));
         let mut opts = fs::OpenOptions::new();
@@ -364,23 +383,17 @@ impl P2pStreamState {
         let file = opts
             .open(&temp_path)
             .map_err(|e| format!("Failed creating P2P temp file: {e}"))?;
-        let mut map = self
-            .inner
-            .lock()
-            .map_err(|_| "P2pStreamState lock poisoned".to_string())?;
-        if map.len() >= 16 {
-            return Err("Too many concurrent P2P transfers".into());
-        }
         map.insert(
             transfer_id.to_string(),
             ActiveP2pRecv {
                 temp_path,
-                file,
+                file: Some(file),
                 hasher: Sha384::new(),
                 received_bytes: 0,
                 expected_size,
                 expected_sha384: norm_sha,
                 suggested_filename: safe_name,
+                created_at: now,
                 finalized: false,
             },
         );
@@ -411,9 +424,11 @@ impl P2pStreamState {
                 entry.expected_size
             ));
         }
-        entry
+        let file = entry
             .file
-            .write_all(chunk)
+            .as_mut()
+            .ok_or_else(|| "P2P transfer file already closed".to_string())?;
+        file.write_all(chunk)
             .map_err(|e| format!("P2P temp write failed: {e}"))?;
         entry.hasher.update(chunk);
         entry.received_bytes = next;
@@ -435,46 +450,63 @@ impl P2pStreamState {
                 entry.expected_size, entry.received_bytes
             ));
         }
-        entry
+        if let Ok(meta) = fs::symlink_metadata(dest_path) {
+            if meta.file_type().is_symlink() {
+                return Err("P2P destination cannot be a symlink".into());
+            }
+        }
+        let file = entry
             .file
-            .flush()
+            .as_mut()
+            .ok_or_else(|| "P2P transfer file already closed".to_string())?;
+        file.flush()
             .map_err(|e| format!("P2P temp flush failed: {e}"))?;
         let got_sha = hex::encode(entry.hasher.clone().finalize());
         if !bool::from(got_sha.as_bytes().ct_eq(entry.expected_sha384.as_bytes())) {
             return Err("P2P file SHA-384 integrity mismatch".into());
         }
-        entry
-            .file
-            .sync_all()
+        file.sync_all()
             .map_err(|e| format!("P2P temp sync failed: {e}"))?;
+        // Explicitly drop file handle before rename/copy (required on Windows).
+        drop(entry.file.take());
         let temp_path = entry.temp_path.clone();
-        // Close file handle before rename/copy on Windows.
-        entry.file.seek(SeekFrom::Start(0)).ok();
         let suggested = entry.suggested_filename.clone();
         if fs::rename(&temp_path, dest_path).is_ok() {
             entry.finalized = true;
             return Ok(suggested);
         }
-        // Cross-filesystem fallback: stream copy + remove temp.
+        // Cross-filesystem fallback: write sibling temp with O_NOFOLLOW + atomic rename.
+        let parent = dest_path
+            .parent()
+            .ok_or_else(|| "P2P destination has no parent directory".to_string())?;
+        let sib_nonce = hex::encode(random_bytes_vec(8)?);
+        let sib_path = parent.join(format!(".campfire-p2p-{sib_nonce}.tmp"));
         let copy_res = (|| -> Result<(), String> {
             let mut src = File::open(&temp_path)
                 .map_err(|e| format!("P2P temp reopen failed: {e}"))?;
             let mut opts = fs::OpenOptions::new();
-            opts.create(true).truncate(true).write(true);
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
+                // `create_new(true)` uses O_CREAT | O_EXCL, which atomically refuses symlinks.
                 opts.mode(0o600);
             }
             let mut dst = opts
-                .open(dest_path)
-                .map_err(|e| format!("P2P destination create failed: {e}"))?;
+                .open(&sib_path)
+                .map_err(|e| format!("P2P temp destination create failed: {e}"))?;
             std::io::copy(&mut src, &mut dst)
                 .map_err(|e| format!("P2P destination copy failed: {e}"))?;
             dst.sync_all()
                 .map_err(|e| format!("P2P destination sync failed: {e}"))?;
+            drop(dst);
+            fs::rename(&sib_path, dest_path)
+                .map_err(|e| format!("P2P destination rename failed: {e}"))?;
             Ok(())
         })();
+        if copy_res.is_err() {
+            let _ = fs::remove_file(&sib_path);
+        }
         copy_res?;
         let _ = fs::remove_file(&temp_path);
         entry.finalized = true;
@@ -602,13 +634,7 @@ fn native_pick_save_file(suggested_name: &str) -> Result<Option<PathBuf>, String
                 return Ok(None);
             }
         }
-        // Fallback safely to ~/Downloads (or HOME) without letting JS specify a path.
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| "No Linux save dialog found and HOME is unset".to_string())?;
-        let dl = home.join("Downloads");
-        let dir = if dl.is_dir() { dl } else { home };
-        Ok(Some(dir.join(safe)))
+        Err("No Linux file save dialog found (install zenity or kdialog)".to_string())
     }
     #[cfg(target_os = "macos")]
     {
@@ -773,7 +799,13 @@ pub async fn p2p_recv_finalize_to_save(
     let p2p_st = p2p.inner().clone();
     tokio::task::spawn_blocking(move || {
         let dest = if let Some(tok) = save_token.filter(|s| !s.trim().is_empty()) {
-            paths_st.resolve_write(&tok, true)?.path
+            match paths_st.resolve_write(&tok, true) {
+                Ok(entry) => entry.path,
+                Err(e) => {
+                    p2p_st.abort(&transfer_id);
+                    return Err(e);
+                }
+            }
         } else {
             let suggested = p2p_st.take_suggested_filename(&transfer_id)?;
             match native_pick_save_file(&suggested)? {
@@ -814,6 +846,8 @@ mod tests {
         assert_eq!(sanitize_filename("../../evil/secret.txt"), "secret.txt");
         assert_eq!(sanitize_filename("C:\\Users\\a\\bad\x00file?.png"), "badfile.png");
         assert_eq!(sanitize_filename("..."), "download.bin");
+        assert_eq!(sanitize_filename("--getsavefilename"), "getsavefilename");
+        assert_eq!(sanitize_filename("-evil.txt"), "evil.txt");
     }
 
     #[test]
