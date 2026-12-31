@@ -2613,16 +2613,25 @@ export const VALID_REACHABILITY_TIERS: ReadonlySet<string> = new Set([
 
 export type DmFederationPolicy = "local_only" | "peered_only" | "constellation" | "open";
 
+export interface EndorsedMeshPeer {
+  nexus_id: string;
+  url: string;
+  accept_failover: boolean;
+  roster_expires_at: number | null;
+}
+
 export interface ConstellationHub {
   id: string;
   nexus_url: string;
   nexus_id: string | null;
   endorsed_mesh_peers_count: number;
+  endorsed_mesh_peers?: EndorsedMeshPeer[];
   active_failover_url: string | null;
   active_failover_nexus_id: string | null;
   send_telemetry: boolean;
   list_publicly: boolean;
   enable_constellation_dms: boolean;
+  trust_hop1_vouchers?: boolean;
   has_cached_voucher: boolean;
   voucher_expires_at: string | null;
   last_synced_at: string | null;
@@ -2636,6 +2645,7 @@ export interface CreateConstellationHubInput {
   send_telemetry?: boolean;
   list_publicly?: boolean;
   enable_constellation_dms?: boolean;
+  trust_hop1_vouchers?: boolean;
   bootstrap?: boolean;
 }
 
@@ -2643,6 +2653,7 @@ export interface UpdateConstellationHubInput {
   send_telemetry?: boolean;
   list_publicly?: boolean;
   enable_constellation_dms?: boolean;
+  trust_hop1_vouchers?: boolean;
 }
 
 export interface ConstellationSyncResult {

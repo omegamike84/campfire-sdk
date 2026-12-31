@@ -1887,6 +1887,7 @@ export class CampfirePortableClient<
     federation_enabled?: boolean;
     dm_federation_policy?: string;
     allow_contact_card_dms?: boolean;
+    default_federation_discoverability?: string;
   }): Promise<Record<string, any>> {
     return adminApi.updateAdminFederationSettings(this._domainCtx(), payload);
   }
@@ -1898,6 +1899,7 @@ export class CampfirePortableClient<
     send_telemetry?: boolean;
     list_publicly?: boolean;
     enable_constellation_dms?: boolean;
+    trust_hop1_vouchers?: boolean;
     bootstrap?: boolean;
   }): Promise<Record<string, any>> {
     return adminApi.addConstellationHub(this._domainCtx(), payload);
@@ -1908,6 +1910,7 @@ export class CampfirePortableClient<
       send_telemetry?: boolean;
       list_publicly?: boolean;
       enable_constellation_dms?: boolean;
+      trust_hop1_vouchers?: boolean;
     },
   ): Promise<Record<string, any>> {
     return adminApi.updateConstellationHub(this._domainCtx(), hubId, payload);

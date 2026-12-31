@@ -408,6 +408,7 @@ export function updateAdminFederationSettings(
     federation_enabled?: boolean;
     dm_federation_policy?: string;
     allow_contact_card_dms?: boolean;
+    default_federation_discoverability?: string;
   },
 ): Promise<Record<string, any>> {
   return ctx.requestJson<Record<string, any>>("PATCH", "/api/v1/admin/federation/settings", {
@@ -428,6 +429,7 @@ export function addConstellationHub(
     send_telemetry?: boolean;
     list_publicly?: boolean;
     enable_constellation_dms?: boolean;
+    trust_hop1_vouchers?: boolean;
     bootstrap?: boolean;
   },
 ): Promise<Record<string, any>> {
@@ -443,6 +445,7 @@ export function updateConstellationHub(
     send_telemetry?: boolean;
     list_publicly?: boolean;
     enable_constellation_dms?: boolean;
+    trust_hop1_vouchers?: boolean;
   },
 ): Promise<Record<string, any>> {
   return ctx.requestJson<Record<string, any>>(
