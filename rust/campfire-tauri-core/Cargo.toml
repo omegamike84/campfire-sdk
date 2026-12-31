@@ -6,6 +6,10 @@ authors = ["Campfire Contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
+[features]
+default = ["native-audio-transport"]
+native-audio-transport = ["dep:livekit", "dep:cpal"]
+
 [dependencies]
 tauri = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -40,6 +44,10 @@ sha2 = "0.10"
 argon2 = "0.5"
 subtle = "2"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+# Optional online native LiveKit + SFrame audio engine (Wave 27.2, enabled by default)
+livekit = { version = "0.15", default-features = false, features = ["native", "rustls-tls-webpki-roots"], optional = true }
+cpal = { version = "0.18", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["tokio"] }

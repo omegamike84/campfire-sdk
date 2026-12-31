@@ -992,8 +992,16 @@ export class CampfirePortableClient<
     await this.requestJson<void>("DELETE", `/api/v1/friends/${encodeURIComponent(peerUserId)}`);
   }
 
-  async blockUser(peerUserId: string): Promise<Record<string, any>> {
-    return this.requestJson("POST", `/api/v1/friends/${encodeURIComponent(peerUserId)}/block`);
+  async blockUser(
+    peerUserId: string,
+    options?: { reportSpam?: boolean },
+  ): Promise<Record<string, any>> {
+    const reqOpts = options?.reportSpam ? { body: { report_spam: true } } : undefined;
+    return this.requestJson(
+      "POST",
+      `/api/v1/friends/${encodeURIComponent(peerUserId)}/block`,
+      reqOpts,
+    );
   }
 
   async unblockUser(peerUserId: string): Promise<void> { return messagingOps.unblockUserImpl.call(this as any, peerUserId); }
@@ -1528,7 +1536,12 @@ export class CampfirePortableClient<
 
   async getPartyWhisperEnvelopes( channelId: string, partyId: string, options: { deviceId: string; epoch?: number | null }, ): Promise<PartyWhisperEnvelope[]> { return federationOps.getPartyWhisperEnvelopesImpl.call(this as any, channelId, partyId, options); }
 
-  async setReachability(inboundReachability: ReachabilityTier): Promise<Record<string, any>> { return federationOps.setReachabilityImpl.call(this as any, inboundReachability); }
+  async setReachability(
+    inboundReachability: ReachabilityTier,
+    options?: { quarantineUnpeeredRequests?: boolean },
+  ): Promise<Record<string, any>> {
+    return federationOps.setReachabilityImpl.call(this as any, inboundReachability, options);
+  }
 
   async listContactCards(): Promise<ContactCard[]> { return federationOps.listContactCardsImpl.call(this as any); }
 
@@ -1888,6 +1901,16 @@ export class CampfirePortableClient<
     dm_federation_policy?: string;
     allow_contact_card_dms?: boolean;
     default_federation_discoverability?: string;
+    allow_nexus_domain_fallback?: boolean;
+    federation_posture?: "isolated" | "peered_cards" | "constellation" | "open";
+    min_constellation_domain_age_hours?: number;
+    s2s_intro_pow_difficulty_bits?: number;
+    s2s_intro_pow_mode?: "fixed" | "auto";
+    s2s_cold_intro_origin_limit_per_hour?: number;
+    s2s_cold_intro_sender_limit_per_hour?: number;
+    max_pending_inbound_requests_per_origin?: number;
+    spam_circuit_breaker_unique_users?: number;
+    spam_circuit_breaker_cooldown_days?: number;
   }): Promise<Record<string, any>> {
     return adminApi.updateAdminFederationSettings(this._domainCtx(), payload);
   }
@@ -1901,6 +1924,7 @@ export class CampfirePortableClient<
     enable_constellation_dms?: boolean;
     trust_hop1_vouchers?: boolean;
     bootstrap?: boolean;
+    invite_token?: string;
   }): Promise<Record<string, any>> {
     return adminApi.addConstellationHub(this._domainCtx(), payload);
   }
@@ -1911,6 +1935,7 @@ export class CampfirePortableClient<
       list_publicly?: boolean;
       enable_constellation_dms?: boolean;
       trust_hop1_vouchers?: boolean;
+      invite_token?: string;
     },
   ): Promise<Record<string, any>> {
     return adminApi.updateConstellationHub(this._domainCtx(), hubId, payload);
@@ -1950,9 +1975,18 @@ export class CampfirePortableClient<
   }
   upsertFederationDomainRule(
     domain: string,
-    payload: { rule: string; reason?: string | null },
+    payload: { rule: string; reason?: string | null; expires_in_days?: number | null },
   ): Promise<Record<string, any>> {
     return adminApi.upsertFederationDomainRule(this._domainCtx(), domain, payload);
+  }
+  listFederationSpamSignals(): Promise<Record<string, any>[]> {
+    return adminApi.listFederationSpamSignals(this._domainCtx());
+  }
+  reportSpamDomainToNexus(
+    domain: string,
+    payload: { reason?: string; details?: string; nexus_url?: string } = {},
+  ): Promise<Record<string, any>> {
+    return adminApi.reportSpamDomainToNexus(this._domainCtx(), domain, payload);
   }
   deleteFederationDomainRule(domain: string): Promise<void> {
     return adminApi.deleteFederationDomainRule(this._domainCtx(), domain);

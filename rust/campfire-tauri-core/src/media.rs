@@ -288,7 +288,7 @@ pub(crate) fn validate_livekit_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-fn validate_livekit_token(token: &str) -> Result<&str, String> {
+pub(crate) fn validate_livekit_token(token: &str) -> Result<&str, String> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err("LiveKit token must not be empty".into());

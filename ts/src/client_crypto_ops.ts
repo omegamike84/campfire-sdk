@@ -504,6 +504,9 @@ export async function listFriendsImpl(this: any): Promise<FriendEntry[]> {
     status: String(r.status),
     display_name: r.display_name ?? null,
     presence: r.presence ?? null,
+    intro_trust_tier: r.intro_trust_tier ? String(r.intro_trust_tier) : undefined,
+    is_quarantined: Boolean(r.is_quarantined ?? false),
+    issuer_nexus_id: r.issuer_nexus_id ? String(r.issuer_nexus_id) : null,
   }));
 }
 
@@ -514,10 +517,16 @@ export async function acceptFriendRequestImpl(this: any, peerUserId: string): Pr
   );
 }
 
-export async function blockUserImpl(this: any, peerUserId: string): Promise<Record<string, unknown>> {
+export async function blockUserImpl(
+  this: any,
+  peerUserId: string,
+  options?: { reportSpam?: boolean },
+): Promise<Record<string, unknown>> {
+  const reqOpts = options?.reportSpam ? { body: { report_spam: true } } : undefined;
   return this.request<Record<string, unknown>>(
     "POST",
     `/api/v1/friends/${encodeURIComponent(peerUserId)}/block`,
+    reqOpts,
   );
 }
 

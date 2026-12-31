@@ -28,16 +28,6 @@ pub struct AutostartConfig {
 }
 
 impl AutostartConfig {
-    pub fn pager() -> Self {
-        Self {
-            app_id: "org.campfire.pager".to_string(),
-            display_name: "Campfire Pager".to_string(),
-            comment: "Lightweight multi-account post-quantum E2EE desktop pager".to_string(),
-            icon: "campfire-pager".to_string(),
-            windows_run_value: "Campfire Pager".to_string(),
-        }
-    }
-
     pub fn desktop() -> Self {
         Self {
             app_id: "org.campfire.desktop".to_string(),
@@ -51,7 +41,7 @@ impl AutostartConfig {
 
 impl Default for AutostartConfig {
     fn default() -> Self {
-        Self::pager()
+        Self::desktop()
     }
 }
 
@@ -66,7 +56,7 @@ impl AutostartState {
 
 impl Default for AutostartState {
     fn default() -> Self {
-        Self(AutostartConfig::pager())
+        Self(AutostartConfig::desktop())
     }
 }
 
@@ -580,30 +570,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_escaped_linux_desktop_entry_for_pager_and_desktop() {
-        let pager = AutostartConfig::pager();
-        let entry = render_linux_desktop_entry("/opt/My Apps/campfire$pager%1", &pager).unwrap();
+    fn renders_escaped_linux_desktop_entry_for_desktop() {
+        let desktop = AutostartConfig::desktop();
+        let entry = render_linux_desktop_entry("/opt/My Apps/campfire$desktop%1", &desktop).unwrap();
         assert!(entry.contains("Type=Application"));
-        assert!(entry.contains("Name=Campfire Pager"));
-        assert!(entry.contains("Icon=campfire-pager"));
-        assert!(entry.contains(r#"Exec="/opt/My Apps/campfire\\$pager%%1""#));
+        assert!(entry.contains("Name=Campfire\n"));
+        assert!(entry.contains("Icon=campfire-desktop"));
+        assert!(entry.contains(r#"Exec="/opt/My Apps/campfire\\$desktop%%1""#));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
-        assert!(render_linux_desktop_entry("/bad\npath", &pager).is_err());
+        assert!(render_linux_desktop_entry("/bad\npath", &desktop).is_err());
 
         // Trailing backslash must be double-escaped for both Desktop Entry string and Exec passes.
         assert_eq!(escape_xdg_exec_arg(r"/opt/foo\").unwrap(), r#""/opt/foo\\\\""#);
         assert_eq!(escape_xdg_exec_arg(r#"/opt/a"b`c$d"#).unwrap(), r#""/opt/a\\"b\\`c\\$d""#);
 
         // Reject invalid app_id and control-char injection in desktop string fields.
-        let mut bad_id = pager.clone();
+        let mut bad_id = desktop.clone();
         bad_id.app_id = "../evil".into();
         assert!(render_linux_desktop_entry("/usr/bin/campfire", &bad_id).is_err());
-        let mut bad_name = pager.clone();
+        let mut bad_name = desktop.clone();
         bad_name.display_name = "Foo\nExec=/bin/sh".into();
         assert!(render_linux_desktop_entry("/usr/bin/campfire", &bad_name).is_err());
 
-        let desktop = AutostartConfig::desktop();
-        let d_entry = render_linux_desktop_entry("/usr/bin/campfire-desktop", &desktop).unwrap();
+        let def = AutostartConfig::default();
+        let d_entry = render_linux_desktop_entry("/usr/bin/campfire-desktop", &def).unwrap();
         assert!(d_entry.contains("Name=Campfire\n"));
         assert!(d_entry.contains("Icon=campfire-desktop"));
     }
@@ -663,15 +653,15 @@ mod tests {
 
     #[test]
     fn renders_escaped_macos_launch_agent_plist() {
-        let cfg = AutostartConfig::pager();
+        let cfg = AutostartConfig::desktop();
         let plist = render_macos_launch_agent_plist(
-            "/Applications/Campfire & Pager.app/Contents/MacOS/campfire-pager",
+            "/Applications/Campfire & Desktop.app/Contents/MacOS/campfire-desktop",
             &cfg,
         )
         .unwrap();
-        assert!(plist.contains("<string>org.campfire.pager</string>"));
+        assert!(plist.contains("<string>org.campfire.desktop</string>"));
         assert!(plist.contains(
-            "<string>/Applications/Campfire &amp; Pager.app/Contents/MacOS/campfire-pager</string>"
+            "<string>/Applications/Campfire &amp; Desktop.app/Contents/MacOS/campfire-desktop</string>"
         ));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(render_macos_launch_agent_plist("", &cfg).is_err());
@@ -683,9 +673,9 @@ mod tests {
             WINDOWS_RUN_KEY,
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
         );
-        let val = format_windows_run_value(r"C:\Program Files\Campfire Pager\campfire-pager.exe")
+        let val = format_windows_run_value(r"C:\Program Files\Campfire\campfire-desktop.exe")
             .unwrap();
-        assert_eq!(val, r#""C:\Program Files\Campfire Pager\campfire-pager.exe""#);
+        assert_eq!(val, r#""C:\Program Files\Campfire\campfire-desktop.exe""#);
         assert!(format_windows_run_value("C:\\bad\"quote.exe").is_err());
         assert!(format_windows_run_value("C:\\bad\r\n.exe").is_err());
     }

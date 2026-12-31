@@ -3362,12 +3362,22 @@ class CampfireClient(_Phase17Wave1Mixin):
         """Remove an accepted friendship or decline/cancel a pending friend request."""
         await self._request("DELETE", f"/api/v1/friends/{quote(peer_user_id, safe='')}")
 
-    async def block_user(self, peer_user_id: str) -> dict[str, Any]:
+    async def block_user(
+        self,
+        peer_user_id: str,
+        *,
+        report_spam: bool = False,
+    ) -> dict[str, Any]:
         """Block a user (replaces caller's friendship row with ``blocked``)."""
+        kwargs: dict[str, Any] = {}
+        if report_spam:
+            kwargs["json_body"] = {"report_spam": True}
         return dict(
             (
                 await self._request(
-                    "POST", f"/api/v1/friends/{quote(peer_user_id, safe='')}/block"
+                    "POST",
+                    f"/api/v1/friends/{quote(peer_user_id, safe='')}/block",
+                    **kwargs,
                 )
             ).json()
         )
@@ -5260,7 +5270,10 @@ class CampfireClient(_Phase17Wave1Mixin):
         ]
 
     async def set_reachability(
-        self, inbound_reachability: ReachabilityTier
+        self,
+        inbound_reachability: ReachabilityTier,
+        *,
+        quarantine_unpeered_requests: bool | None = None,
     ) -> dict[str, Any]:
         """Set the current user's ``inbound_reachability`` policy."""
         if (
@@ -5271,10 +5284,13 @@ class CampfireClient(_Phase17Wave1Mixin):
                 f"Invalid inbound_reachability {inbound_reachability!r}; expected one of "
                 f"{sorted(VALID_REACHABILITY_TIERS)}"
             )
+        body: dict[str, Any] = {"inbound_reachability": inbound_reachability}
+        if quarantine_unpeered_requests is not None:
+            body["quarantine_unpeered_requests"] = bool(quarantine_unpeered_requests)
         resp = await self._request(
             "PUT",
             "/api/v1/users/me/reachability",
-            json_body={"inbound_reachability": inbound_reachability},
+            json_body=body,
         )
         data = resp.json() if resp.content else {}
         return (

@@ -1156,12 +1156,20 @@ export async function getPartyWhisperEnvelopesImpl(this: PortableClientThis,
     .map((r) => parsePartyWhisperEnvelope(r, normCid));
 }
 
-export async function setReachabilityImpl(this: PortableClientThis, inboundReachability: ReachabilityTier): Promise<Record<string, any>> {
+export async function setReachabilityImpl(
+  this: PortableClientThis,
+  inboundReachability: ReachabilityTier,
+  options?: { quarantineUnpeeredRequests?: boolean },
+): Promise<Record<string, any>> {
   if (typeof inboundReachability !== "string" || !VALID_REACHABILITY_TIERS.has(inboundReachability)) {
     throw new Error(`Invalid inbound_reachability '${String(inboundReachability)}'`);
   }
+  const body: Record<string, any> = { inbound_reachability: inboundReachability };
+  if (options?.quarantineUnpeeredRequests !== undefined) {
+    body.quarantine_unpeered_requests = Boolean(options.quarantineUnpeeredRequests);
+  }
   const raw = await this.requestJson<Record<string, any>>("PUT", "/api/v1/users/me/reachability", {
-    body: { inbound_reachability: inboundReachability },
+    body,
   });
   return raw && typeof raw === "object" ? { ...raw } : { inbound_reachability: inboundReachability };
 }

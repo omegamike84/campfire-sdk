@@ -930,6 +930,21 @@ export interface FriendEntry {
   status: string;
   display_name: string | null;
   presence: string | null;
+  intro_trust_tier?: string;
+  is_quarantined?: boolean;
+  issuer_nexus_id?: string | null;
+}
+
+export interface FederationSpamSignalSummary {
+  origin_domain: string;
+  unique_reporters_24h: number;
+  total_signals: number;
+  latest_signal_at: string;
+  issuer_nexus_id: string | null;
+  issuer_nexus_url: string | null;
+  is_blocked: boolean;
+  block_expires_at: string | null;
+  block_reason: string | null;
 }
 
 export interface DeviceKey {

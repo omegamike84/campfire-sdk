@@ -5,7 +5,7 @@
  * Byte-for-byte compatible with `campfire-sdk/vectors/pqc_constellation_v1_vectors.json`.
  */
 
-import { b64Decode, hexEncode, utf8Encode } from "./bytes.ts";
+import { b64Decode, b64Encode, hexDecode, hexEncode, utf8Decode, utf8Encode } from "./bytes.ts";
 
 export const CONSTELLATION_VOUCHER_SIG_DOMAIN = utf8Encode("campfire-constellation-voucher-v1|");
 export const CONSTELLATION_ROSTER_SIG_DOMAIN = utf8Encode("campfire-constellation-roster-v1|");
@@ -15,6 +15,8 @@ export const CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN = utf8Encode(
 );
 
 export const MAX_CONSTELLATION_VOUCHER_TTL_SECONDS = 43200;
+export const VOUCHER_V2_PREFIX = "cfv2.";
+export const MAX_VOUCHER_HEADER_BYTES = 16384;
 export const MAX_MESH_ROSTER_TTL_SECONDS = 7 * 86400;
 export const MAX_MESH_ROSTER_PEERS = 16;
 export const MAX_SYNC_TOMBSTONES = 500;
@@ -25,6 +27,217 @@ export const HYBRID_SIG_PUB_LEN_CONSTELLATION = 1984;
 export const HYBRID_SIG_LEN_CONSTELLATION = 3373;
 
 const HEX96_RE = /^[0-9a-f]{96}$/;
+const B64U_RE = /^[A-Za-z0-9_-]+=*$/;
+const STANDARD_V1_VOUCHER_KEYS = new Set([
+  "v",
+  "issuer_nexus_id",
+  "issuer_nexus_url",
+  "domain",
+  "community_id",
+  "api_base_url",
+  "server_sig_fingerprint_sha384",
+  "issued_at",
+  "expires_at",
+]);
+
+function b64uEncode(raw: Uint8Array): string {
+  return b64Encode(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64uDecode(val: string, fieldName = "value"): Uint8Array {
+  if (typeof val !== "string" || !val || /\s/.test(val)) {
+    throw new ConstellationVerificationError(`Invalid base64url ${fieldName}`);
+  }
+  if (!B64U_RE.test(val)) {
+    throw new ConstellationVerificationError(`Invalid base64url characters in ${fieldName}`);
+  }
+  const unpadded = val.replace(/=+$/, "");
+  if (unpadded.length % 4 === 1) {
+    throw new ConstellationVerificationError(`Invalid base64url length in ${fieldName}`);
+  }
+  const padLen = (4 - (unpadded.length % 4)) % 4;
+  const standard = unpadded.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+  try {
+    return b64Decode(standard);
+  } catch {
+    throw new ConstellationVerificationError(`Malformed base64url ${fieldName}`);
+  }
+}
+
+/**
+ * Pack a v1 ConstellationVoucher envelope into single-pass `cfv2.` wire form (< 4.8 KiB).
+ */
+export function encodeConstellationVoucherV2(envelope: unknown): string {
+  if (!isPlainObject(envelope)) {
+    throw new ConstellationVerificationError("Voucher envelope must be an object");
+  }
+  const voucher = envelope.voucher;
+  if (!isPlainObject(voucher) || voucher.v !== 1) {
+    throw new ConstellationVerificationError("Voucher payload must be a v1 object");
+  }
+  const sigBytes = decodeExact(envelope.signature, HYBRID_SIG_LEN_CONSTELLATION, "voucher.signature");
+
+  const domain = voucher.domain;
+  const issuerUrl = voucher.issuer_nexus_url;
+  const apiBaseUrl = voucher.api_base_url;
+  const issuerId = voucher.issuer_nexus_id;
+  const serverFp = voucher.server_sig_fingerprint_sha384;
+  const communityId = voucher.community_id;
+  const issuedAt = voucher.issued_at;
+  const expiresAt = voucher.expires_at;
+
+  if (typeof domain !== "string" || !domain.trim()) {
+    throw new ConstellationVerificationError("Voucher domain must be non-empty");
+  }
+  if (typeof issuerUrl !== "string" || !issuerUrl.trim()) {
+    throw new ConstellationVerificationError("Voucher issuer_nexus_url must be non-empty");
+  }
+  if (typeof apiBaseUrl !== "string" || !apiBaseUrl.trim()) {
+    throw new ConstellationVerificationError("Voucher api_base_url must be non-empty");
+  }
+  if (typeof issuerId !== "string" || !HEX96_RE.test(issuerId.trim().toLowerCase())) {
+    throw new ConstellationVerificationError("Invalid issuer_nexus_id");
+  }
+  if (typeof serverFp !== "string" || !HEX96_RE.test(serverFp.trim().toLowerCase())) {
+    throw new ConstellationVerificationError("Invalid server_sig_fingerprint_sha384");
+  }
+  if (!isStrictInt(issuedAt) || !isStrictInt(expiresAt) || expiresAt <= issuedAt) {
+    throw new ConstellationVerificationError("issued_at and expires_at must be valid integers");
+  }
+
+  const normDomain = domain.trim().toLowerCase();
+  const compact: Record<string, unknown> = {
+    d: normDomain,
+    i: b64uEncode(hexDecode(issuerId.trim().toLowerCase())),
+    u: issuerUrl.trim().replace(/\/+$/, ""),
+    f: b64uEncode(hexDecode(serverFp.trim().toLowerCase())),
+    t: issuedAt,
+    l: expiresAt - issuedAt,
+  };
+  const normApi = apiBaseUrl.trim().replace(/\/+$/, "");
+  if (normApi !== `https://${normDomain}`) {
+    compact.a = normApi;
+  }
+  if (communityId !== null && communityId !== undefined) {
+    if (typeof communityId !== "string" || !HEX96_RE.test(communityId.trim().toLowerCase())) {
+      throw new ConstellationVerificationError("Invalid community_id");
+    }
+    compact.c = b64uEncode(hexDecode(communityId.trim().toLowerCase()));
+  }
+  const extras: Record<string, unknown> = {};
+  let hasExtras = false;
+  for (const [k, v] of Object.entries(voucher)) {
+    if (!STANDARD_V1_VOUCHER_KEYS.has(k)) {
+      extras[k] = v;
+      hasExtras = true;
+    }
+  }
+  if (hasExtras) {
+    compact.x = extras;
+  }
+  const claimsBytes = canonicalJsonCompactAscii(compact);
+  return `${VOUCHER_V2_PREFIX}${b64uEncode(claimsBytes)}.${b64uEncode(sigBytes)}`;
+}
+
+/**
+ * Decode either compact `cfv2.` or legacy `v1` base64-JSON voucher header into a v1 envelope.
+ */
+export function decodeConstellationVoucherHeader(rawHeader: string): Record<string, unknown> {
+  const cleaned = (rawHeader || "").trim();
+  if (!cleaned || cleaned.length > MAX_VOUCHER_HEADER_BYTES) {
+    throw new ConstellationVerificationError("Missing or oversized constellation voucher header");
+  }
+  if (cleaned.startsWith(VOUCHER_V2_PREFIX)) {
+    const parts = cleaned.split(".");
+    if (parts.length !== 3 || parts[0] !== "cfv2") {
+      throw new ConstellationVerificationError("Malformed cfv2 constellation voucher format");
+    }
+    const claimsBytes = b64uDecode(parts[1], "claims");
+    const sigBytes = b64uDecode(parts[2], "signature");
+    if (sigBytes.byteLength !== HYBRID_SIG_LEN_CONSTELLATION) {
+      throw new ConstellationVerificationError(
+        `Invalid cfv2 voucher signature length: ${sigBytes.byteLength}`,
+      );
+    }
+    let claims: unknown;
+    try {
+      claims = JSON.parse(utf8Decode(claimsBytes));
+    } catch {
+      throw new ConstellationVerificationError("Malformed cfv2 voucher claims JSON");
+    }
+    if (!isPlainObject(claims)) {
+      throw new ConstellationVerificationError("cfv2 voucher claims must be an object");
+    }
+    const domain = claims.d;
+    const issuerUrl = claims.u;
+    const issuerIdRaw = claims.i;
+    const serverFpRaw = claims.f;
+    const issuedAt = claims.t;
+    const ttl = claims.l;
+    if (typeof domain !== "string" || !domain.trim()) {
+      throw new ConstellationVerificationError("cfv2 voucher domain missing");
+    }
+    if (typeof issuerUrl !== "string" || !issuerUrl.trim()) {
+      throw new ConstellationVerificationError("cfv2 voucher issuer_nexus_url missing");
+    }
+    if (!isStrictInt(issuedAt) || !isStrictInt(ttl) || ttl <= 0) {
+      throw new ConstellationVerificationError("cfv2 voucher issued_at/ttl invalid");
+    }
+    const issuerIdBytes = b64uDecode(String(issuerIdRaw ?? ""), "issuer_nexus_id");
+    const serverFpBytes = b64uDecode(String(serverFpRaw ?? ""), "server_sig_fingerprint_sha384");
+    if (issuerIdBytes.byteLength !== 48 || serverFpBytes.byteLength !== 48) {
+      throw new ConstellationVerificationError("cfv2 voucher fingerprint fields must be 48 bytes");
+    }
+    let communityId: string | null = null;
+    if (claims.c !== null && claims.c !== undefined) {
+      const cidBytes = b64uDecode(String(claims.c), "community_id");
+      if (cidBytes.byteLength !== 48) {
+        throw new ConstellationVerificationError("cfv2 voucher community_id must be 48 bytes");
+      }
+      communityId = hexEncode(cidBytes);
+    }
+    const apiBaseUrl = "a" in claims ? claims.a : `https://${domain}`;
+    if (typeof apiBaseUrl !== "string" || !apiBaseUrl.trim()) {
+      throw new ConstellationVerificationError("cfv2 voucher api_base_url must be non-empty");
+    }
+    const voucher: Record<string, unknown> = {
+      v: 1,
+      issuer_nexus_id: hexEncode(issuerIdBytes),
+      issuer_nexus_url: issuerUrl,
+      domain,
+      community_id: communityId,
+      api_base_url: apiBaseUrl,
+      server_sig_fingerprint_sha384: hexEncode(serverFpBytes),
+      issued_at: issuedAt,
+      expires_at: issuedAt + ttl,
+    };
+    if (claims.x !== undefined && claims.x !== null) {
+      if (!isPlainObject(claims.x)) {
+        throw new ConstellationVerificationError("cfv2 voucher extras must be an object");
+      }
+      for (const [k, v] of Object.entries(claims.x)) {
+        if (!(k in voucher)) {
+          voucher[k] = v;
+        }
+      }
+    }
+    return {
+      voucher,
+      signature: b64Encode(sigBytes),
+    };
+  }
+
+  let envelope: unknown;
+  try {
+    envelope = JSON.parse(utf8Decode(b64Decode(cleaned)));
+  } catch {
+    throw new ConstellationVerificationError("Malformed constellation voucher encoding");
+  }
+  if (!isPlainObject(envelope) || !isPlainObject(envelope.voucher)) {
+    throw new ConstellationVerificationError("Malformed constellation voucher envelope");
+  }
+  return envelope;
+}
 
 export interface ConstellationVerifierDeps {
   verifyHybridSignature(

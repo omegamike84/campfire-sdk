@@ -1,4 +1,4 @@
-//! Encrypted multi-account keystore & local rolling message cache (`pager.db` / `desktop.db`).
+//! Encrypted multi-account keystore & local rolling message cache (`desktop.db`).
 //!
 //! Security model:
 //! - A random 32-byte `master_key` encrypts sensitive rows (`accounts`, `tofu_pins`,
@@ -63,14 +63,6 @@ pub struct StoreConfig {
 }
 
 impl StoreConfig {
-    pub fn pager() -> Self {
-        Self {
-            keyring_service: "org.campfire.pager".to_string(),
-            db_filename: "pager.db".to_string(),
-            aad_namespace: "campfire-pager".to_string(),
-        }
-    }
-
     pub fn desktop() -> Self {
         Self {
             keyring_service: "org.campfire.desktop".to_string(),
@@ -90,7 +82,7 @@ impl StoreConfig {
 
 impl Default for StoreConfig {
     fn default() -> Self {
-        Self::pager()
+        Self::desktop()
     }
 }
 
@@ -971,7 +963,7 @@ fn build_aad(prefix: &[u8], parts: &[&str]) -> Vec<u8> {
 
 impl StoreInner {
     pub fn open(data_dir: PathBuf, use_os_keyring: bool) -> Result<Self, String> {
-        Self::open_with_config(data_dir, use_os_keyring, StoreConfig::pager())
+        Self::open_with_config(data_dir, use_os_keyring, StoreConfig::desktop())
     }
 
     pub fn open_with_config(
@@ -2874,7 +2866,7 @@ pub fn init_store_for_app_with_config(
 }
 
 pub fn init_store_for_app(app: &AppHandle, state: &StoreState) -> Result<(), String> {
-    init_store_for_app_with_config(app, state, StoreConfig::pager())
+    init_store_for_app_with_config(app, state, StoreConfig::desktop())
 }
 
 fn clone_store_arc(store_arc: &Arc<RwLock<Option<Arc<StoreInner>>>>) -> Result<Arc<StoreInner>, String> {
@@ -3565,13 +3557,15 @@ mod tests {
     }
 
     #[test]
-    fn store_config_preserves_pager_aad_strings() {
-        let pager = StoreConfig::pager();
-        assert_eq!(pager.aad_prefix("account"), b"campfire-pager-account-v1|");
-        assert_eq!(pager.aad_prefix("pin"), b"campfire-pager-pin-v1|");
-        assert_eq!(pager.aad_prefix("meta"), b"campfire-pager-meta-v1|");
-        assert_eq!(pager.aad_prefix("msg"), b"campfire-pager-msg-v1|");
-        assert_eq!(pager.aad_key_wrap(), b"campfire-pager-master-wrap-v1");
+    fn store_config_uses_desktop_aad_strings() {
+        let def = StoreConfig::default();
+        assert_eq!(def.db_filename, "desktop.db");
+        assert_eq!(def.keyring_service, "org.campfire.desktop");
+        assert_eq!(def.aad_prefix("account"), b"campfire-desktop-account-v1|");
+        assert_eq!(def.aad_prefix("pin"), b"campfire-desktop-pin-v1|");
+        assert_eq!(def.aad_prefix("meta"), b"campfire-desktop-meta-v1|");
+        assert_eq!(def.aad_prefix("msg"), b"campfire-desktop-msg-v1|");
+        assert_eq!(def.aad_key_wrap(), b"campfire-desktop-master-wrap-v1");
 
         let desktop = StoreConfig::desktop();
         assert_eq!(desktop.db_filename, "desktop.db");
@@ -3627,7 +3621,7 @@ mod tests {
         drop(s2);
 
         let needle = b"pq-key";
-        for fname in ["pager.db", "pager.db-wal"] {
+        for fname in ["desktop.db", "desktop.db-wal"] {
             let p = dir.join(fname);
             if p.exists() {
                 let raw_bytes = fs::read(&p).unwrap();
@@ -3841,7 +3835,7 @@ mod tests {
         let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700, "data_dir must be 0700");
 
-        for fname in ["pager.db", META_FILENAME, "pager.db-wal", "pager.db-shm"] {
+        for fname in ["desktop.db", META_FILENAME, "desktop.db-wal", "desktop.db-shm"] {
             let p = dir.join(fname);
             if p.exists() {
                 let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
@@ -4054,7 +4048,7 @@ mod tests {
             b"peer-uuid-1234".as_slice(),
             b"steam_activity_hidden_app_ids".as_slice(),
         ] {
-            for fname in ["pager.db", "pager.db-wal"] {
+            for fname in ["desktop.db", "desktop.db-wal"] {
                 let p = dir.join(fname);
                 if p.exists() {
                     let raw_bytes = fs::read(&p).unwrap();
@@ -4163,7 +4157,7 @@ mod tests {
     #[test]
     fn token_index_cascade_migration_prune_and_compact_prefix_recall() {
         let dir = temp_dir("cascade_prune");
-        let db_path = dir.join("pager.db");
+        let db_path = dir.join("desktop.db");
         fs::create_dir_all(&dir).unwrap();
         // Seed a legacy DB without ON DELETE CASCADE on cached_message_tokens.
         {

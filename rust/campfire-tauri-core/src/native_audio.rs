@@ -1,11 +1,13 @@
-//! Offline-complete native Rust audio engine foundation:
+//! Native Rust audio engine:
 //! - Lock-free direct global-hotkey PTT gate (zero WebView hop)
 //! - 48 kHz mono DSP pipeline (DC-blocking HPF, noise gate, soft-clipping AGC, RMS VAD)
 //! - Multi-participant audio room mixer (per-user gain 0.0..=2.0, mute, global deafen, smooth ramp)
-//! - Dynamic OS audio library probing (`dlopen`/`dlclose`, zero new crates)
-//!
-//! Honestly reports `ready_for_calls: false` with JS fallback until the optional
-//! `livekit` native transport crate is bundled online.
+//! - Dynamic OS audio library probing (`dlopen`/`dlclose`)
+//! - Optional online LiveKit + SFrame v1 + `cpal` call transport (`native-audio-transport`, enabled by default)
+
+#[cfg(feature = "native-audio-transport")]
+#[path = "native_audio_engine.rs"]
+pub mod engine;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -386,20 +388,54 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let audio_backend = "unavailable".to_string();
 
-    notes.push(
-        "Native Rust SFrame v1, direct hotkey PTT gate, DSP, and mixer foundation are active; full call transport falls back to LiveKitJsMediaTransport until the optional livekit crate is bundled online."
-            .to_string(),
-    );
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let cpal_ok = engine::has_usable_cpal_host();
+        let ready = audio_backend != "unavailable" || cpal_ok;
+        if ready {
+            notes.push(
+                "Native Rust LiveKit + SFrame v1 audio engine ready (HKDF-SHA256 interop, WebRTC APM AEC/NS/AGC, lock-free PTT gate)."
+                    .to_string(),
+            );
+        } else {
+            notes.push(
+                "Native Rust LiveKit transport is compiled, but no usable OS audio backend was detected; falling back to LiveKitJsMediaTransport."
+                    .to_string(),
+            );
+        }
+        return NativeAudioEngineStatusDto {
+            ready_for_calls: ready,
+            sframe_supported: true,
+            direct_ptt_gate: true,
+            dsp_supported: true,
+            transport_backend: "livekit-rust-sframe-v1".to_string(),
+            audio_backend: if audio_backend == "unavailable" && cpal_ok {
+                "cpal".to_string()
+            } else {
+                audio_backend
+            },
+            detected_libraries: detected,
+            notes,
+        };
+    }
 
-    NativeAudioEngineStatusDto {
-        ready_for_calls: false,
-        sframe_supported: true,
-        direct_ptt_gate: true,
-        dsp_supported: true,
-        transport_backend: "sframe-foundation-js-fallback".to_string(),
-        audio_backend,
-        detected_libraries: detected,
-        notes,
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        notes.push(
+            "Native Rust SFrame v1, direct hotkey PTT gate, DSP, and mixer foundation are active; full call transport falls back to LiveKitJsMediaTransport until the native-audio-transport feature is enabled."
+                .to_string(),
+        );
+
+        NativeAudioEngineStatusDto {
+            ready_for_calls: false,
+            sframe_supported: true,
+            direct_ptt_gate: true,
+            dsp_supported: true,
+            transport_backend: "sframe-foundation-js-fallback".to_string(),
+            audio_backend,
+            detected_libraries: detected,
+            notes,
+        }
     }
 }
 
@@ -409,14 +445,18 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
 
 pub struct NativeAudioEngineState {
     ptt_gate: Arc<NativeAudioPttGate>,
-    mixer: Mutex<AudioRoomMixer>,
+    mixer: Arc<Mutex<AudioRoomMixer>>,
+    #[cfg(feature = "native-audio-transport")]
+    session_slot: Arc<engine::ActiveSessionSlot>,
 }
 
 impl Default for NativeAudioEngineState {
     fn default() -> Self {
         Self {
             ptt_gate: Arc::new(NativeAudioPttGate::default()),
-            mixer: Mutex::new(AudioRoomMixer::default()),
+            mixer: Arc::new(Mutex::new(AudioRoomMixer::default())),
+            #[cfg(feature = "native-audio-transport")]
+            session_slot: Arc::new(engine::ActiveSessionSlot::default()),
         }
     }
 }
@@ -429,7 +469,74 @@ impl NativeAudioEngineState {
     pub fn ptt_gate_arc(&self) -> Arc<NativeAudioPttGate> {
         Arc::clone(&self.ptt_gate)
     }
+
+    /// Synchronously stop local audio I/O and schedule async room teardown on window close.
+    pub fn stop_all(&self) {
+        self.ptt_gate.set_muted(true);
+        #[cfg(feature = "native-audio-transport")]
+        {
+            if let Ok(mut guard) = self.session_slot.0.try_lock() {
+                if let Some(session) = guard.take() {
+                    session.abort_local_io();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            session.close().await;
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
+
+#[cfg(not(feature = "native-audio-transport"))]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NativeAudioDeviceDto {
+    pub id: String,
+    pub label: String,
+    pub is_default: bool,
+}
+
+#[cfg(not(feature = "native-audio-transport"))]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NativeAudioDeviceListDto {
+    pub inputs: Vec<NativeAudioDeviceDto>,
+    pub outputs: Vec<NativeAudioDeviceDto>,
+}
+
+#[cfg(not(feature = "native-audio-transport"))]
+#[derive(Debug, Clone, Deserialize)]
+pub struct NativeAudioConnectParams {
+    pub livekit_url: String,
+    pub token: String,
+    pub mek_b64: String,
+}
+
+#[cfg(not(feature = "native-audio-transport"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeAudioConnectResultDto {
+    pub connected: bool,
+    pub e2ee_enabled: bool,
+    pub mic_enabled: bool,
+    pub local_identity: String,
+    pub local_name: String,
+    pub backend: String,
+    pub session_id: String,
+    pub warnings: Vec<String>,
+}
+
+#[cfg(not(feature = "native-audio-transport"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NativeAudioEventDto {
+    Disconnected { reason: String },
+}
+
+#[cfg(feature = "native-audio-transport")]
+pub use engine::{
+    NativeAudioConnectParams, NativeAudioConnectResultDto, NativeAudioDeviceDto,
+    NativeAudioDeviceListDto, NativeAudioEventDto,
+};
 
 #[tauri::command]
 pub async fn media_native_audio_status(
@@ -472,6 +579,227 @@ pub fn media_native_audio_set_participant_gain(
         .map_err(|_| "Native audio mixer lock poisoned".to_string())?;
     mixer.set_participant_gain(trimmed, gain, muted);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn media_native_audio_list_devices(
+    window: tauri::WebviewWindow,
+) -> Result<NativeAudioDeviceListDto, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        tokio::task::spawn_blocking(engine::list_audio_devices)
+            .await
+            .map_err(|e| format!("Failed to list audio devices: {e}"))
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        Ok(NativeAudioDeviceListDto::default())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_audio_connect(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    params: NativeAudioConnectParams,
+    on_event: tauri::ipc::Channel<NativeAudioEventDto>,
+) -> Result<NativeAudioConnectResultDto, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        // Tear down any previous session first.
+        let prev = {
+            let mut slot = state.session_slot.0.lock().await;
+            slot.take()
+        };
+        if let Some(old) = prev {
+            old.close().await;
+        }
+        let (session, dto) = engine::connect_native_audio_session(
+            params,
+            Arc::clone(&state.ptt_gate),
+            Arc::clone(&state.mixer),
+            on_event,
+        )
+        .await?;
+        let mut slot = state.session_slot.0.lock().await;
+        *slot = Some(session);
+        Ok(dto)
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, params, on_event);
+        Err("native-audio-transport feature is disabled in this build".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_audio_disconnect(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    state.ptt_gate.set_muted(true);
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let prev = {
+            let mut slot = state.session_slot.0.lock().await;
+            slot.take()
+        };
+        if let Some(old) = prev {
+            old.close().await;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn media_native_audio_update_sframe_key(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    mek_b64: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let mek = crate::media::decode_mek_b64(&mek_b64)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        let Some(sess) = session else {
+            return Err("No active native audio session".into());
+        };
+        sess.update_sframe_key(&mek)
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, mek);
+        Err("native-audio-transport feature is disabled in this build".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_audio_set_mic(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    enabled: bool,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    state.ptt_gate.set_muted(!enabled);
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        if let Some(sess) = session {
+            sess.set_mic_enabled(enabled);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn media_native_audio_set_deafened(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    deafened: bool,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    state.ptt_gate.set_deafened(deafened);
+    let mut mixer = state
+        .mixer
+        .lock()
+        .map_err(|_| "Native audio mixer lock poisoned".to_string())?;
+    mixer.set_deafened(deafened);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn media_native_audio_set_processing(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    echo_cancellation: bool,
+    noise_suppression: bool,
+    auto_gain_control: bool,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        if let Some(sess) = session {
+            sess.set_processing(engine::AudioProcessingConfig {
+                echo_cancellation,
+                noise_suppression,
+                auto_gain_control,
+            })?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, echo_cancellation, noise_suppression, auto_gain_control);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_audio_set_input_device(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    device: Option<String>,
+) -> Result<Option<String>, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        let Some(sess) = session else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || sess.set_input_device(device))
+            .await
+            .map_err(|e| format!("Failed switching input device: {e}"))?
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, device);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_audio_set_output_device(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    device: Option<String>,
+) -> Result<Option<String>, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        let Some(sess) = session else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || sess.set_output_device(device))
+            .await
+            .map_err(|e| format!("Failed switching output device: {e}"))?
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, device);
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,12 +886,22 @@ mod tests {
     }
 
     #[test]
-    fn probe_reports_honest_js_fallback_foundation() {
+    fn probe_reports_backend_matching_feature_flag() {
         let status = probe_native_audio_engine();
-        assert!(!status.ready_for_calls);
         assert!(status.sframe_supported);
         assert!(status.direct_ptt_gate);
         assert!(status.dsp_supported);
-        assert_eq!(status.transport_backend, "sframe-foundation-js-fallback");
+        #[cfg(feature = "native-audio-transport")]
+        {
+            assert_eq!(status.transport_backend, "livekit-rust-sframe-v1");
+            if status.audio_backend != "unavailable" {
+                assert!(status.ready_for_calls);
+            }
+        }
+        #[cfg(not(feature = "native-audio-transport"))]
+        {
+            assert!(!status.ready_for_calls);
+            assert_eq!(status.transport_backend, "sframe-foundation-js-fallback");
+        }
     }
 }
