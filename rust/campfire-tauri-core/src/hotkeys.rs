@@ -454,6 +454,12 @@ impl HotkeyState {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn emit_hotkey(app: &AppHandle, ev: HotkeyEventDto) {
+    use tauri::Manager;
+    if let Some(native_audio) = app.try_state::<crate::native_audio::NativeAudioEngineState>() {
+        native_audio
+            .ptt_gate()
+            .on_hotkey_event(&ev.action, ev.pressed);
+    }
     let _ = app.emit_to("main", HOTKEY_EVENT_NAME, ev);
 }
 

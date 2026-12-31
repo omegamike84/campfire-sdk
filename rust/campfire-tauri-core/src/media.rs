@@ -25,6 +25,16 @@ pub const APP_AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const APP_AUDIO_CHANNELS: u16 = 1;
 pub const APP_AUDIO_CHUNK_BYTES: usize = 1_920; // 20 ms @ 48 kHz mono s16le
 
+pub const APP_AUDIO_PCM_MAGIC: &[u8; 4] = b"CFAP";
+pub const APP_AUDIO_PCM_HEADER_LEN: usize = 12;
+pub const APP_AUDIO_FMT_S16LE: u16 = 1;
+pub const APP_AUDIO_FMT_F32LE: u16 = 2;
+
+#[cfg(target_os = "windows")]
+mod media_windows;
+#[cfg(target_os = "macos")]
+mod media_macos;
+
 const MEK_LEN: usize = 32;
 const MAX_MEK_B64_LEN: usize = 64;
 const MAX_TOKEN_LEN: usize = 16 * 1024;
@@ -124,6 +134,7 @@ struct LiveKitFfiProbeResult {
 struct AppAudioCaptureHandle {
     stop_flag: Arc<AtomicBool>,
     done_flag: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     child: Arc<Mutex<Option<std::process::Child>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -131,6 +142,7 @@ struct AppAudioCaptureHandle {
 impl AppAudioCaptureHandle {
     fn stop(mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -665,6 +677,100 @@ fn get_or_probe_livekit_ffi(inner: &NativeMediaInner) -> LiveKitFfiProbeResult {
 // Per-App Game-Audio Loopback Helpers & Validation
 // ---------------------------------------------------------------------------
 
+/// Binary `CFAP` header (12 bytes LE):
+/// `[0..4] "CFAP" | [4..8] sample_rate u32 | [8..10] channels u16 | [10..12] format u16 | [12..] pcm`
+pub fn encode_app_audio_pcm_frame(
+    sample_rate: u32,
+    channels: u16,
+    sample_format: u16,
+    pcm_bytes: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(APP_AUDIO_PCM_HEADER_LEN + pcm_bytes.len());
+    out.extend_from_slice(APP_AUDIO_PCM_MAGIC);
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_format.to_le_bytes());
+    out.extend_from_slice(pcm_bytes);
+    out
+}
+
+pub fn decode_app_audio_pcm_frame(frame: &[u8]) -> Result<(u32, u16, u16, &[u8]), String> {
+    if frame.len() < APP_AUDIO_PCM_HEADER_LEN {
+        return Err("CFAP frame truncated: shorter than 12-byte header".into());
+    }
+    if &frame[0..4] != APP_AUDIO_PCM_MAGIC {
+        return Err("CFAP frame invalid magic bytes".into());
+    }
+    let sample_rate = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(format!("CFAP frame invalid sample rate: {sample_rate}"));
+    }
+    let channels = u16::from_le_bytes([frame[8], frame[9]]);
+    if !(1..=8).contains(&channels) {
+        return Err(format!("CFAP frame invalid channel count: {channels}"));
+    }
+    let sample_format = u16::from_le_bytes([frame[10], frame[11]]);
+    let sample_width = match sample_format {
+        APP_AUDIO_FMT_S16LE => 2usize,
+        APP_AUDIO_FMT_F32LE => 4usize,
+        _ => return Err(format!("CFAP frame invalid sample format: {sample_format}")),
+    };
+    let payload = &frame[APP_AUDIO_PCM_HEADER_LEN..];
+    let frame_stride = (channels as usize) * sample_width;
+    if payload.len() % frame_stride != 0 {
+        return Err("CFAP frame payload not aligned to sample width * channels".into());
+    }
+    Ok((sample_rate, channels, sample_format, payload))
+}
+
+pub fn convert_f32_interleaved_to_s16le_mono(samples: &[f32], channels: usize) -> Vec<u8> {
+    if channels == 0 || samples.is_empty() {
+        return Vec::new();
+    }
+    let frames = samples.len() / channels;
+    let mut out = Vec::with_capacity(frames * 2);
+    for f in 0..frames {
+        let base = f * channels;
+        let mut sum = 0.0f32;
+        for c in 0..channels {
+            let s = samples[base + c];
+            sum += if s.is_finite() { s } else { 0.0 };
+        }
+        let mono = (sum / channels as f32).clamp(-1.0, 1.0);
+        let q = (mono * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLoopbackTarget {
+    IncludeProcessTree(u32),
+    ExcludeSelfTree(u32),
+}
+
+pub fn resolve_process_loopback_target(
+    target_id: Option<&str>,
+    self_pid: u32,
+) -> Result<ProcessLoopbackTarget, String> {
+    let Some(raw) = target_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ProcessLoopbackTarget::ExcludeSelfTree(self_pid));
+    };
+    if raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid process loopback target id: expected numeric PID".into());
+    }
+    let pid = raw
+        .parse::<u32>()
+        .map_err(|_| "Invalid process loopback target id: PID out of range".to_string())?;
+    if pid == 0 {
+        return Err("Invalid process loopback target id: PID 0 is not allowed".into());
+    }
+    if pid == self_pid {
+        return Err("Cannot capture Campfire's own process audio (echo prevention)".into());
+    }
+    Ok(ProcessLoopbackTarget::IncludeProcessTree(pid))
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn is_valid_audio_target_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 8 && id.bytes().all(|b| b.is_ascii_digit())
@@ -950,6 +1056,7 @@ fn start_linux_app_audio_capture(
     app: AppHandle,
     inner: &NativeMediaInner,
     target_id: Option<String>,
+    on_pcm: Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>,
 ) -> Result<bool, String> {
     // Stop any previous capture cleanly first.
     let existing = inner.capture.lock().ok().and_then(|mut g| g.take());
@@ -1012,13 +1119,25 @@ fn start_linux_app_audio_capture(
                     Ok(n) => {
                         filled += n;
                         if filled == APP_AUDIO_CHUNK_BYTES {
-                            let event = AppAudioPcmEvent {
-                                target_id: target_label.clone(),
-                                sample_rate: APP_AUDIO_SAMPLE_RATE,
-                                channels: APP_AUDIO_CHANNELS,
-                                pcm_s16le_b64: B64.encode(buf),
-                            };
-                            let _ = app.emit_to("main", APP_AUDIO_EVENT_NAME, event);
+                            if let Some(ref ch) = on_pcm {
+                                let frame = encode_app_audio_pcm_frame(
+                                    APP_AUDIO_SAMPLE_RATE,
+                                    APP_AUDIO_CHANNELS,
+                                    APP_AUDIO_FMT_S16LE,
+                                    &buf,
+                                );
+                                if ch.send(tauri::ipc::InvokeResponseBody::Raw(frame)).is_err() {
+                                    break;
+                                }
+                            } else {
+                                let event = AppAudioPcmEvent {
+                                    target_id: target_label.clone(),
+                                    sample_rate: APP_AUDIO_SAMPLE_RATE,
+                                    channels: APP_AUDIO_CHANNELS,
+                                    pcm_s16le_b64: B64.encode(buf),
+                                };
+                                let _ = app.emit_to("main", APP_AUDIO_EVENT_NAME, event);
+                            }
                             filled = 0;
                         }
                     }
@@ -1339,8 +1458,8 @@ fn platform_capabilities(probe: LiveKitFfiProbeResult) -> NativeMediaCapabilitie
         available_video_codecs,
         capture_diagnostics,
     ) = (
-        false,
-        "wasapi-loopback-unavailable".to_string(),
+        true,
+        "wasapi-process-loopback".to_string(),
         "dxgi-wgc".to_string(),
         "windows".to_string(),
         "h264".to_string(),
@@ -1356,15 +1475,26 @@ fn platform_capabilities(probe: LiveKitFfiProbeResult) -> NativeMediaCapabilitie
         preferred_video_codec,
         available_video_codecs,
         capture_diagnostics,
-    ) = (
-        false,
-        "unsupported".to_string(),
-        "screencapturekit".to_string(),
-        "macos".to_string(),
-        "h264".to_string(),
-        vec!["h264".to_string(), "vp8".to_string()],
-        Vec::new(),
-    );
+    ) = {
+        let sck = media_macos::is_screencapturekit_available();
+        (
+            sck,
+            if sck {
+                "screencapturekit-audio".to_string()
+            } else {
+                "screencapturekit-unavailable".to_string()
+            },
+            "screencapturekit".to_string(),
+            "macos".to_string(),
+            "h264".to_string(),
+            vec!["h264".to_string(), "vp8".to_string()],
+            if sck {
+                Vec::new()
+            } else {
+                vec!["ScreenCaptureKit.framework not available (requires macOS 13+).".to_string()]
+            },
+        )
+    };
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let (
         app_audio_loopback_supported,
@@ -1435,7 +1565,13 @@ pub async fn media_list_audio_apps(
             .await
             .map_err(|e| format!("Audio app enumeration failed: {e}"))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(media_macos::list_macos_audio_apps)
+            .await
+            .map_err(|e| format!("Audio app enumeration failed: {e}"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Ok(Vec::new())
     }
@@ -1452,18 +1588,70 @@ pub async fn media_start_app_audio_capture(
     #[cfg(target_os = "linux")]
     {
         let inner = Arc::clone(&state.inner);
-        tokio::task::spawn_blocking(move || start_linux_app_audio_capture(app, &inner, target_id))
-            .await
-            .map_err(|e| format!("Failed to start app audio capture: {e}"))?
+        tokio::task::spawn_blocking(move || {
+            start_linux_app_audio_capture(app, &inner, target_id, None)
+        })
+        .await
+        .map_err(|e| format!("Failed to start app audio capture: {e}"))?
     }
     #[cfg(target_os = "windows")]
     {
         let _ = (app, state, target_id);
-        Err("Windows WASAPI per-app loopback capture is not active in this build".into())
+        Err("Windows WASAPI process loopback requires media_start_app_audio_capture_channel".into())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
     {
         let _ = (app, state, target_id);
+        Err("macOS ScreenCaptureKit audio capture requires media_start_app_audio_capture_channel".into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (app, state, target_id);
+        Err("Per-app audio loopback capture is not supported on this platform".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_start_app_audio_capture_channel(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, NativeMediaState>,
+    target_id: Option<String>,
+    on_pcm: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<bool, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        let inner = Arc::clone(&state.inner);
+        tokio::task::spawn_blocking(move || {
+            start_linux_app_audio_capture(app, &inner, target_id, Some(on_pcm))
+        })
+        .await
+        .map_err(|e| format!("Failed to start app audio capture: {e}"))?
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        let inner = Arc::clone(&state.inner);
+        tokio::task::spawn_blocking(move || {
+            media_windows::start_windows_app_audio_capture(&inner, target_id, Some(on_pcm))
+        })
+        .await
+        .map_err(|e| format!("Failed to start Windows WASAPI app audio capture: {e}"))?
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        let inner = Arc::clone(&state.inner);
+        tokio::task::spawn_blocking(move || {
+            media_macos::start_macos_app_audio_capture(&inner, target_id, Some(on_pcm))
+        })
+        .await
+        .map_err(|e| format!("Failed to start macOS ScreenCaptureKit audio capture: {e}"))?
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (app, state, target_id, on_pcm);
         Err("Per-app audio loopback capture is not supported on this platform".into())
     }
 }
@@ -1948,5 +2136,68 @@ mod tests {
         assert_eq!(pref2, "h264");
         assert_eq!(codecs2, vec!["h264".to_string()]);
         assert!(diags2.is_empty());
+    }
+
+    #[test]
+    fn cfap_pcm_frame_roundtrip_and_validation() {
+        let pcm = [0x01u8, 0x02, 0x03, 0x04];
+        let frame = encode_app_audio_pcm_frame(48_000, 1, APP_AUDIO_FMT_S16LE, &pcm);
+        assert_eq!(&frame[0..4], b"CFAP");
+        assert_eq!(frame.len(), APP_AUDIO_PCM_HEADER_LEN + pcm.len());
+        let (rate, ch, fmt, payload) = decode_app_audio_pcm_frame(&frame).expect("valid cfap");
+        assert_eq!(rate, 48_000);
+        assert_eq!(ch, 1);
+        assert_eq!(fmt, APP_AUDIO_FMT_S16LE);
+        assert_eq!(payload, &pcm);
+
+        assert!(decode_app_audio_pcm_frame(&frame[..8]).is_err());
+        let mut bad_magic = frame.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_app_audio_pcm_frame(&bad_magic).is_err());
+        let bad_rate = encode_app_audio_pcm_frame(1_000, 1, APP_AUDIO_FMT_S16LE, &pcm);
+        assert!(decode_app_audio_pcm_frame(&bad_rate).is_err());
+        let bad_ch = encode_app_audio_pcm_frame(48_000, 0, APP_AUDIO_FMT_S16LE, &pcm);
+        assert!(decode_app_audio_pcm_frame(&bad_ch).is_err());
+        let bad_fmt = encode_app_audio_pcm_frame(48_000, 1, 9, &pcm);
+        assert!(decode_app_audio_pcm_frame(&bad_fmt).is_err());
+        let unaligned = encode_app_audio_pcm_frame(48_000, 2, APP_AUDIO_FMT_F32LE, &[0u8; 6]);
+        assert!(decode_app_audio_pcm_frame(&unaligned).is_err());
+    }
+
+    #[test]
+    fn converts_interleaved_f32_to_mono_s16le_safely() {
+        let samples = [1.0f32, 1.0, -1.0, -1.0, f32::NAN, f32::INFINITY, 2.0, -2.0];
+        let out = convert_f32_interleaved_to_s16le_mono(&samples, 2);
+        assert_eq!(out.len(), 8);
+        let s0 = i16::from_le_bytes([out[0], out[1]]);
+        let s1 = i16::from_le_bytes([out[2], out[3]]);
+        let s2 = i16::from_le_bytes([out[4], out[5]]);
+        let s3 = i16::from_le_bytes([out[6], out[7]]);
+        assert_eq!(s0, 32767);
+        assert_eq!(s1, -32767);
+        assert_eq!(s2, 0);
+        assert_eq!(s3, 0);
+        assert!(convert_f32_interleaved_to_s16le_mono(&samples, 0).is_empty());
+    }
+
+    #[test]
+    fn resolves_process_loopback_target_and_blocks_self() {
+        assert_eq!(
+            resolve_process_loopback_target(None, 4242).unwrap(),
+            ProcessLoopbackTarget::ExcludeSelfTree(4242)
+        );
+        assert_eq!(
+            resolve_process_loopback_target(Some("   "), 4242).unwrap(),
+            ProcessLoopbackTarget::ExcludeSelfTree(4242)
+        );
+        assert_eq!(
+            resolve_process_loopback_target(Some("1337"), 4242).unwrap(),
+            ProcessLoopbackTarget::IncludeProcessTree(1337)
+        );
+        assert!(resolve_process_loopback_target(Some("4242"), 4242).is_err());
+        assert!(resolve_process_loopback_target(Some("0"), 4242).is_err());
+        assert!(resolve_process_loopback_target(Some("-5"), 4242).is_err());
+        assert!(resolve_process_loopback_target(Some("abc"), 4242).is_err());
+        assert!(resolve_process_loopback_target(Some("12345678901"), 4242).is_err());
     }
 }
