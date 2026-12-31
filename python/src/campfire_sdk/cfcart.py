@@ -27,9 +27,13 @@ import binascii
 import hashlib
 import io
 import json
+import os
 import re
 import stat
+import struct
+import tempfile
 import zipfile
+import zlib
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -555,6 +559,10 @@ def _validate_manifest_str(
         raise CfcartError(f"manifest.{key} must be a string")
     if _CONTROL_CHAR_RE.search(val) or "|" in val:
         raise CfcartError(f"manifest.{key} must not contain '|' or control characters")
+    if not val.strip() or val != val.strip():
+        raise CfcartError(
+            f"manifest.{key} must not be empty or have leading/trailing whitespace"
+        )
     if not (min_len <= len(val) <= max_len):
         raise CfcartError(
             f"manifest.{key} length must be in [{min_len}, {max_len}], got {len(val)}"
@@ -688,12 +696,15 @@ def sign_cartridge_bytes(
         )
     manifest_sha384 = hashlib.sha384(manifest_bytes).hexdigest()
     wasm_sha384 = hashlib.sha384(wasm_bytes).hexdigest()
-    payload = crypto.build_cartridge_pack_sig_payload(
-        manifest.cartridge_id,
-        manifest.version,
-        wasm_sha384,
-        manifest_sha384,
-    )
+    try:
+        payload = crypto.build_cartridge_pack_sig_payload(
+            manifest.cartridge_id,
+            manifest.version,
+            wasm_sha384,
+            manifest_sha384,
+        )
+    except ValueError as exc:
+        raise CfcartError(f"Invalid cartridge signature payload: {exc}") from exc
     sig = crypto.sig_sign(sig_priv, payload, domain_prefix=b"")
     fp = hashlib.sha384(derived_pub).hexdigest()
     return CfcartSignature(
@@ -761,12 +772,15 @@ def verify_signature(
 
     manifest_sha384 = hashlib.sha384(manifest_bytes).hexdigest()
     wasm_sha384 = hashlib.sha384(wasm_bytes).hexdigest()
-    payload = crypto.build_cartridge_pack_sig_payload(
-        manifest.cartridge_id,
-        manifest.version,
-        wasm_sha384,
-        manifest_sha384,
-    )
+    try:
+        payload = crypto.build_cartridge_pack_sig_payload(
+            manifest.cartridge_id,
+            manifest.version,
+            wasm_sha384,
+            manifest_sha384,
+        )
+    except ValueError as exc:
+        raise CfcartError(f"Invalid cartridge signature payload: {exc}") from exc
     if not crypto.sig_verify(signer_pub, payload, sig_raw, domain_prefix=b""):
         raise CfcartError("Invalid Hybrid Ed25519 + ML-DSA-65 cartridge signature")
 
@@ -795,15 +809,157 @@ def _validate_zip_entry_name(name: str) -> None:
         raise CfcartError(f"Unsafe ZIP entry path {name!r}")
 
 
+def _read_archive_bounded(path: str | Path) -> bytes:
+    p = Path(path)
+    try:
+        with open(p, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise CfcartError(f".cfcart path is not a regular file: {p}")
+            data = fh.read(CFCART_MAX_ARCHIVE_BYTES + 1)
+    except OSError as exc:
+        raise CfcartError(f"Failed to read .cfcart archive {p}: {exc}") from exc
+    if len(data) > CFCART_MAX_ARCHIVE_BYTES:
+        raise CfcartError(
+            f".cfcart archive size exceeds maximum {CFCART_MAX_ARCHIVE_BYTES} B"
+        )
+    return data
+
+
+def _has_zip64_extra(extra: bytes) -> bool:
+    pos = 0
+    total = len(extra)
+    while pos + 4 <= total:
+        tag, size = struct.unpack("<HH", extra[pos : pos + 4])
+        pos += 4
+        if tag == 0x0001:
+            return True
+        if pos + size > total:
+            break
+        pos += size
+    return False
+
+
+def _validate_zip_structure_and_read(
+    archive_bytes: bytes,
+    info: zipfile.ZipInfo,
+    limit: int,
+) -> tuple[bytes, int, int]:
+    """Validate LFH/CD consistency and inflate strictly bounded raw bytes."""
+    off = info.header_offset
+    if off < 0 or off + 30 > len(archive_bytes):
+        raise CfcartError(f"Invalid local header offset for {info.filename!r}")
+    if archive_bytes[off : off + 4] != b"PK\x03\x04":
+        raise CfcartError(f"Missing local file header signature for {info.filename!r}")
+    (
+        _ver,
+        lfh_flags,
+        lfh_method,
+        _mod_time,
+        _mod_date,
+        lfh_crc,
+        lfh_comp_size,
+        lfh_file_size,
+        lfh_name_len,
+        lfh_extra_len,
+    ) = struct.unpack("<HHHHHIIIHH", archive_bytes[off + 4 : off + 30])
+    name_start = off + 30
+    extra_start = name_start + lfh_name_len
+    data_start = extra_start + lfh_extra_len
+    if data_start > len(archive_bytes):
+        raise CfcartError(f"Truncated local file header for {info.filename!r}")
+    lfh_name = archive_bytes[name_start:extra_start]
+    lfh_extra = archive_bytes[extra_start:data_start]
+    if _has_zip64_extra(info.extra) or _has_zip64_extra(lfh_extra):
+        raise CfcartError(f"ZIP64 extra field forbidden in {info.filename!r}")
+    if (
+        info.file_size == 0xFFFFFFFF
+        or info.compress_size == 0xFFFFFFFF
+        or lfh_file_size == 0xFFFFFFFF
+        or lfh_comp_size == 0xFFFFFFFF
+        or info.header_offset == 0xFFFFFFFF
+    ):
+        raise CfcartError(f"ZIP64 size sentinel forbidden in {info.filename!r}")
+    if lfh_flags & 0x0001 or info.flag_bits & 0x0001:
+        raise CfcartError(f".cfcart entry {info.filename!r} must not be encrypted")
+    if (lfh_flags & 0x0060) or (info.flag_bits & 0x0060):
+        raise CfcartError(f".cfcart entry {info.filename!r} uses unsupported ZIP flags")
+    if lfh_method != info.compress_type:
+        raise CfcartError(f"LFH/CD compression method mismatch for {info.filename!r}")
+    if lfh_flags != info.flag_bits:
+        raise CfcartError(f"LFH/CD flags mismatch for {info.filename!r}")
+    if not (lfh_flags & 0x0008):
+        if lfh_crc != info.CRC or lfh_comp_size != info.compress_size or lfh_file_size != info.file_size:
+            raise CfcartError(f"LFH/CD metadata mismatch for {info.filename!r}")
+    try:
+        lfh_name_str = lfh_name.decode("utf-8" if (lfh_flags & 0x0800) else "cp437")
+    except UnicodeDecodeError as exc:
+        raise CfcartError(f"Invalid filename encoding in LFH for {info.filename!r}") from exc
+    if lfh_name_str != info.filename or "\x00" in lfh_name_str:
+        raise CfcartError(f"LFH/CD filename mismatch for {info.filename!r}")
+    if info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size:
+        raise CfcartError(f"STORED size mismatch for {info.filename!r}")
+    data_end = data_start + info.compress_size
+    if data_end > len(archive_bytes):
+        raise CfcartError(f"Truncated payload for {info.filename!r}")
+    comp = archive_bytes[data_start:data_end]
+    if info.compress_type == zipfile.ZIP_STORED:
+        raw = comp
+        if len(raw) > limit:
+            raise CfcartError(
+                f".cfcart entry {info.filename!r} decompressed size exceeds limit ({limit} B)"
+            )
+    else:
+        try:
+            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+            raw = decomp.decompress(comp, limit + 1)
+            if len(raw) <= limit and not decomp.eof:
+                raw += decomp.flush(limit + 1 - len(raw))
+        except zlib.error as exc:
+            raise CfcartError(f"Corrupt DEFLATE stream in {info.filename!r}: {exc}") from exc
+        if len(raw) > limit:
+            raise CfcartError(
+                f".cfcart entry {info.filename!r} decompressed size exceeds limit ({limit} B)"
+            )
+        if not decomp.eof or decomp.unconsumed_tail:
+            raise CfcartError(f"Incomplete or oversized DEFLATE stream in {info.filename!r}")
+    if len(raw) != info.file_size:
+        raise CfcartError(f"Decompressed size mismatch for {info.filename!r}")
+    if (zlib.crc32(raw) & 0xFFFFFFFF) != (info.CRC & 0xFFFFFFFF):
+        raise CfcartError(f"CRC-32 mismatch for {info.filename!r}")
+    return raw, off, data_end
+
+
 def _extract_archive_entries(archive_bytes: bytes) -> dict[str, bytes]:
     if len(archive_bytes) > CFCART_MAX_ARCHIVE_BYTES:
         raise CfcartError(
             f".cfcart archive size ({len(archive_bytes)} B) exceeds maximum "
             f"{CFCART_MAX_ARCHIVE_BYTES} B"
         )
+    eocd_off = archive_bytes.rfind(b"PK\x05\x06")
+    if eocd_off < 0 or eocd_off + 22 > len(archive_bytes):
+        raise CfcartError("Not a valid ZIP/.cfcart archive")
+    disk_no, cd_disk, disk_entries, total_entries, cd_size, cd_offset, comment_len = struct.unpack(
+        "<HHHHIIH", archive_bytes[eocd_off + 4 : eocd_off + 22]
+    )
+    if (
+        disk_no != 0
+        or cd_disk != 0
+        or disk_entries != total_entries
+        or total_entries == 0xFFFF
+        or disk_entries == 0xFFFF
+        or cd_size == 0xFFFFFFFF
+        or cd_offset == 0xFFFFFFFF
+    ):
+        raise CfcartError("Multi-disk or ZIP64 .cfcart archives are forbidden")
+    if eocd_off + 22 + comment_len != len(archive_bytes):
+        raise CfcartError("Unexpected trailing data after ZIP EOCD record")
+    if eocd_off >= 20 and archive_bytes[eocd_off - 20 : eocd_off - 16] == b"PK\x06\x07":
+        raise CfcartError("ZIP64 locator forbidden in .cfcart archive")
+
     try:
         zf = zipfile.ZipFile(io.BytesIO(archive_bytes), mode="r")
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, UnicodeDecodeError, NotImplementedError, ValueError, OSError) as exc:
         raise CfcartError("Not a valid ZIP/.cfcart archive") from exc
 
     limits = {
@@ -812,6 +968,7 @@ def _extract_archive_entries(archive_bytes: bytes) -> dict[str, bytes]:
         "cartridge.wasm": CFCART_MAX_WASM_BYTES,
     }
     extracted: dict[str, bytes] = {}
+    spans: list[tuple[int, int]] = []
     with zf:
         infos = zf.infolist()
         if len(infos) != len(CFCART_REQUIRED_FILES):
@@ -821,7 +978,9 @@ def _extract_archive_entries(archive_bytes: bytes) -> dict[str, bytes]:
             )
         seen: set[str] = set()
         for info in infos:
-            _validate_zip_entry_name(info.filename)
+            if info.filename != info.orig_filename:
+                raise CfcartError(f"ZIP entry filename mismatch/spoofing detected: {info.orig_filename!r}")
+            _validate_zip_entry_name(info.orig_filename)
             if info.is_dir():
                 raise CfcartError(f".cfcart must not contain directories: {info.filename!r}")
             mode = info.external_attr >> 16
@@ -848,12 +1007,11 @@ def _extract_archive_entries(archive_bytes: bytes) -> dict[str, bytes]:
                     f".cfcart entry {info.filename!r} declared size ({info.file_size} B) "
                     f"exceeds limit ({limit} B)"
                 )
-            with zf.open(info, mode="r") as stream:
-                raw = stream.read(limit + 1)
-            if len(raw) > limit:
-                raise CfcartError(
-                    f".cfcart entry {info.filename!r} decompressed size exceeds limit ({limit} B)"
-                )
+            raw, span_start, span_end = _validate_zip_structure_and_read(archive_bytes, info, limit)
+            for prev_start, prev_end in spans:
+                if span_start < prev_end and prev_start < span_end:
+                    raise CfcartError(f"Overlapping ZIP entry payload detected for {info.filename!r}")
+            spans.append((span_start, span_end))
             extracted[info.filename] = raw
 
     if set(extracted.keys()) != CFCART_REQUIRED_FILES:
@@ -862,8 +1020,7 @@ def _extract_archive_entries(archive_bytes: bytes) -> dict[str, bytes]:
     return extracted
 
 
-def _write_archive(
-    output_path: str | Path,
+def _build_archive_bytes(
     manifest_bytes: bytes,
     wasm_bytes: bytes,
     sig_bytes: bytes,
@@ -885,7 +1042,34 @@ def _write_archive(
             f"Packed .cfcart size ({len(archive_bytes)} B) exceeds maximum "
             f"{CFCART_MAX_ARCHIVE_BYTES} B"
         )
-    Path(output_path).write_bytes(archive_bytes)
+    return archive_bytes
+
+
+def _write_archive_atomic(output_path: str | Path, archive_bytes: bytes) -> None:
+    out = Path(output_path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(archive_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, out)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _write_archive(
+    output_path: str | Path,
+    manifest_bytes: bytes,
+    wasm_bytes: bytes,
+    sig_bytes: bytes,
+) -> bytes:
+    archive_bytes = _build_archive_bytes(manifest_bytes, wasm_bytes, sig_bytes)
+    _write_archive_atomic(output_path, archive_bytes)
     return archive_bytes
 
 
@@ -897,7 +1081,7 @@ def pack_cfcart(
     sig_priv: bytes,
     sig_pub: bytes | None = None,
 ) -> VerifiedCfcart:
-    """Validate, canonicalize, PQ-sign, and write a `.cfcart` archive."""
+    """Validate, canonicalize, PQ-sign, verify in memory, and atomically write a `.cfcart`."""
     wasm_report = validate_wasm_module(wasm_bytes)
     enriched = dict(manifest_dict)
     enriched.setdefault("schema_version", CFCART_SCHEMA_VERSION)
@@ -906,8 +1090,10 @@ def pack_cfcart(
     validate_manifest(manifest_bytes, wasm_bytes=wasm_bytes)
     sig_obj = sign_cartridge_bytes(manifest_bytes, wasm_bytes, sig_priv, sig_pub=sig_pub)
     sig_bytes = json.dumps(sig_obj.to_dict(), sort_keys=True, indent=2).encode("utf-8") + b"\n"
-    archive_bytes = _write_archive(output_path, manifest_bytes, wasm_bytes, sig_bytes)
-    return verify_cfcart(archive_bytes)
+    archive_bytes = _build_archive_bytes(manifest_bytes, wasm_bytes, sig_bytes)
+    verified = verify_cfcart(archive_bytes)
+    _write_archive_atomic(output_path, archive_bytes)
+    return verified
 
 
 def sign_cfcart(
@@ -917,15 +1103,17 @@ def sign_cfcart(
     sig_priv: bytes,
     sig_pub: bytes | None = None,
 ) -> VerifiedCfcart:
-    """Re-sign an existing `.cfcart` archive with a Hybrid Ed25519 + ML-DSA-65 key."""
-    archive_bytes = Path(input_path).read_bytes()
+    """Re-sign an existing `.cfcart` archive, self-verifying before atomically overwriting."""
+    archive_bytes = _read_archive_bounded(input_path)
     entries = _extract_archive_entries(archive_bytes)
     manifest_bytes = entries["manifest.json"]
     wasm_bytes = entries["cartridge.wasm"]
     sig_obj = sign_cartridge_bytes(manifest_bytes, wasm_bytes, sig_priv, sig_pub=sig_pub)
     sig_bytes = json.dumps(sig_obj.to_dict(), sort_keys=True, indent=2).encode("utf-8") + b"\n"
-    signed_bytes = _write_archive(output_path, manifest_bytes, wasm_bytes, sig_bytes)
-    return verify_cfcart(signed_bytes)
+    signed_bytes = _build_archive_bytes(manifest_bytes, wasm_bytes, sig_bytes)
+    verified = verify_cfcart(signed_bytes)
+    _write_archive_atomic(output_path, signed_bytes)
+    return verified
 
 
 def verify_cfcart(
@@ -933,16 +1121,15 @@ def verify_cfcart(
     *,
     trusted_fingerprints: Collection[str] | None = None,
 ) -> VerifiedCfcart:
-    """Strictly verify a `.cfcart` archive (ZIP limits, manifest, WASM ABI, PQ signature)."""
+    """Strictly verify a `.cfcart` archive (ZIP limits, manifest, PQ signature, then WASM ABI)."""
     archive_bytes = (
-        bytes(source) if isinstance(source, (bytes, bytearray)) else Path(source).read_bytes()
+        bytes(source) if isinstance(source, (bytes, bytearray)) else _read_archive_bounded(source)
     )
     entries = _extract_archive_entries(archive_bytes)
     manifest_bytes = entries["manifest.json"]
     wasm_bytes = entries["cartridge.wasm"]
     sig_bytes = entries["signature.json"]
 
-    wasm_report = validate_wasm_module(wasm_bytes)
     manifest = validate_manifest(manifest_bytes, wasm_bytes=wasm_bytes)
     signature = verify_signature(
         sig_bytes,
@@ -951,6 +1138,8 @@ def verify_cfcart(
         wasm_bytes,
         trusted_fingerprints=trusted_fingerprints,
     )
+    # Parse untrusted WASM binary strictly AFTER manifest & PQ signature verification.
+    wasm_report = validate_wasm_module(wasm_bytes)
     return VerifiedCfcart(
         manifest=manifest,
         signature=signature,

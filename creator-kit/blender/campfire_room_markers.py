@@ -240,7 +240,7 @@ def extract_manifest_from_nodes(
         "screens": screens,
         "colliders": colliders,
         "audio": {
-            "default_track_id": default_track_id,
+            "default_track_id": sanitize_scene_id(default_track_id),
             "music_bus": "Music",
             "ambience_bus": "AmbienceSFX",
             "default_music_volume_db": -16.0,
@@ -249,9 +249,9 @@ def extract_manifest_from_nodes(
             "crossfade_seconds": 1.5,
             "playlist": [
                 {
-                    "id": default_track_id,
+                    "id": sanitize_scene_id(default_track_id),
                     "title": display_name,
-                    "resource_path": f"res://assets/audio/music/{default_track_id}.ogg",
+                    "resource_path": f"res://assets/audio/music/{sanitize_scene_id(default_track_id)}.ogg",
                     "loop": True,
                 }
             ],

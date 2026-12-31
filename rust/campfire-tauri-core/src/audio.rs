@@ -11,6 +11,184 @@
 use serde::Serialize;
 #[cfg(any(target_os = "linux", test))]
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Parse a `pactl subscribe` output line for a newly created sink-input index.
+///
+/// Example: `"Event 'new' on sink-input #123"` -> `Some(123)`.
+pub fn parse_pactl_subscribe_new_sink_input(line: &str) -> Option<u32> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("Event 'new' on sink-input #")?;
+    rest.trim().parse::<u32>().ok()
+}
+
+struct AudioOutputRouterInner {
+    target_sink: Mutex<Option<String>>,
+    stop_flag: Arc<AtomicBool>,
+    done_flag: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    child: Arc<Mutex<Option<Child>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Persistent background Linux `pactl subscribe` sink-input router.
+///
+/// Watches for new audio playback streams spawned by this app's process tree
+/// and moves them to the pinned output sink without frontend polling timers.
+pub struct AudioOutputRouterState {
+    inner: Arc<AudioOutputRouterInner>,
+}
+
+impl Default for AudioOutputRouterState {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(AudioOutputRouterInner {
+                target_sink: Mutex::new(None),
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                done_flag: Arc::new(AtomicBool::new(true)),
+                #[cfg(target_os = "linux")]
+                child: Arc::new(Mutex::new(None)),
+                thread: Mutex::new(None),
+            }),
+        }
+    }
+}
+
+impl AudioOutputRouterInner {
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut target) = self.target_sink.lock() {
+            *target = None;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let handle = self.thread.lock().ok().and_then(|mut g| g.take());
+        if let Some(thread) = handle {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !self.done_flag.load(Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if self.done_flag.load(Ordering::Acquire) {
+                let _ = thread.join();
+            }
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_target_and_ensure_watcher(self: &Arc<Self>, target_sink: String) {
+        if let Ok(mut target) = self.target_sink.lock() {
+            *target = Some(target_sink);
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        let Ok(mut thread_guard) = self.thread.lock() else {
+            return;
+        };
+        if thread_guard.is_some() && !self.done_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(old) = thread_guard.take() {
+            if self.done_flag.load(Ordering::Acquire) {
+                let _ = old.join();
+            }
+        }
+        let inner = Arc::clone(self);
+        inner.done_flag.store(false, Ordering::Release);
+        let spawned = std::thread::Builder::new()
+            .name("campfire-pactl-sub".into())
+            .spawn(move || {
+                let child_res = Command::new("pactl")
+                    .arg("subscribe")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn();
+                let Ok(mut child) = child_res else {
+                    inner.done_flag.store(true, Ordering::Release);
+                    return;
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    inner.done_flag.store(true, Ordering::Release);
+                    return;
+                };
+                if let Ok(mut guard) = inner.child.lock() {
+                    *guard = Some(child);
+                }
+                let root_pid = std::process::id();
+                let reader = BufReader::new(stdout);
+                for line_res in reader.lines() {
+                    if inner.stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    let Some(new_idx) = parse_pactl_subscribe_new_sink_input(&line) else {
+                        continue;
+                    };
+                    let Some(sink) = inner.target_sink.lock().ok().and_then(|g| g.clone()) else {
+                        continue;
+                    };
+                    if !is_safe_sink_name(&sink) {
+                        continue;
+                    }
+                    let pids = collect_process_tree_pids(root_pid);
+                    let owned = if let Some(json) =
+                        run_cmd_stdout("pactl", &["-f", "json", "list", "sink-inputs"])
+                    {
+                        parse_pactl_sink_inputs_for_pids(&json, &pids)
+                    } else if let Some(text) = run_cmd_stdout("pactl", &["list", "sink-inputs"]) {
+                        parse_pactl_text_sink_inputs_for_pids(&text, &pids)
+                    } else {
+                        Vec::new()
+                    };
+                    if owned.contains(&new_idx) {
+                        let idx_str = new_idx.to_string();
+                        let _ = Command::new("pactl")
+                            .args(["move-sink-input", &idx_str, &sink])
+                            .status();
+                    }
+                }
+                if let Ok(mut guard) = inner.child.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                inner.done_flag.store(true, Ordering::Release);
+            });
+        match spawned {
+            Ok(handle) => *thread_guard = Some(handle),
+            Err(_) => self.done_flag.store(true, Ordering::Release),
+        }
+    }
+}
+
+impl AudioOutputRouterState {
+    /// Stop the persistent `pactl subscribe` watcher thread (if running) and clear the target sink.
+    pub fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
+impl Drop for AudioOutputRouterState {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AudioOutputDeviceDto {
@@ -332,9 +510,14 @@ fn collect_process_tree_pids(root_pid: u32) -> HashSet<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_output_sink(label_or_id: &str) -> Result<usize, String> {
+fn apply_linux_output_sink(
+    label_or_id: &str,
+    router: &Arc<AudioOutputRouterInner>,
+) -> Result<usize, String> {
     let requested = label_or_id.trim();
-    let target_sink = if requested.is_empty() || requested.eq_ignore_ascii_case("default") {
+    let is_default = requested.is_empty() || requested.eq_ignore_ascii_case("default");
+    let target_sink = if is_default {
+        router.stop();
         get_default_sink_name().ok_or_else(|| "Could not determine system default output sink".to_string())?
     } else {
         let sinks = list_linux_output_sinks();
@@ -356,6 +539,9 @@ fn apply_linux_output_sink(label_or_id: &str) -> Result<usize, String> {
     } else if let Some(text) = run_cmd_stdout("pactl", &["list", "sink-inputs"]) {
         parse_pactl_text_sink_inputs_for_pids(&text, &pids)
     } else {
+        if !is_default {
+            router.set_target_and_ensure_watcher(target_sink);
+        }
         return Ok(0);
     };
 
@@ -370,6 +556,9 @@ fn apply_linux_output_sink(label_or_id: &str) -> Result<usize, String> {
                 moved += 1;
             }
         }
+    }
+    if !is_default {
+        router.set_target_and_ensure_watcher(target_sink);
     }
     Ok(moved)
 }
@@ -394,18 +583,20 @@ pub async fn media_list_output_devices(
 #[tauri::command]
 pub async fn media_apply_output_device(
     window: tauri::WebviewWindow,
+    state: tauri::State<'_, AudioOutputRouterState>,
     label_or_id: String,
 ) -> Result<usize, String> {
     crate::require_main_window(&window)?;
     #[cfg(target_os = "linux")]
     {
-        tokio::task::spawn_blocking(move || apply_linux_output_sink(&label_or_id))
+        let inner = Arc::clone(&state.inner);
+        tokio::task::spawn_blocking(move || apply_linux_output_sink(&label_or_id, &inner))
             .await
             .map_err(|e| format!("Audio output switch failed: {e}"))?
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = label_or_id;
+        let _ = (state, label_or_id);
         Ok(0)
     }
 }
@@ -522,5 +713,36 @@ Sink Input #22
         assert!(!is_safe_sink_name("-r"));
         assert!(!is_safe_sink_name("sink;rm -rf /"));
         assert!(!is_safe_sink_name("sink with spaces"));
+    }
+
+    #[test]
+    fn parses_pactl_subscribe_new_sink_input_events() {
+        assert_eq!(
+            parse_pactl_subscribe_new_sink_input("Event 'new' on sink-input #123"),
+            Some(123)
+        );
+        assert_eq!(
+            parse_pactl_subscribe_new_sink_input("  Event 'new' on sink-input #42\n"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_pactl_subscribe_new_sink_input("Event 'remove' on sink-input #123"),
+            None
+        );
+        assert_eq!(
+            parse_pactl_subscribe_new_sink_input("Event 'change' on sink #1"),
+            None
+        );
+        assert_eq!(
+            parse_pactl_subscribe_new_sink_input("Event 'new' on sink-input #notanumber"),
+            None
+        );
+    }
+
+    #[test]
+    fn router_state_stop_is_idempotent() {
+        let state = AudioOutputRouterState::default();
+        state.stop();
+        state.stop();
     }
 }

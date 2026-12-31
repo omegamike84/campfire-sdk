@@ -22,6 +22,15 @@ from campfire_sdk.bridge.types import BridgeConfig, load_bridge_config
 from campfire_sdk.client import CampfireClient
 
 
+def _strict_bool_opt(opts: dict[str, object], key: str, default: bool) -> bool:
+    if key not in opts or opts[key] is None:
+        return default
+    val = opts[key]
+    if not isinstance(val, bool):
+        raise BridgeError(f"adapter_options.{key} must be a boolean")
+    return val
+
+
 def _build_adapter(config: BridgeConfig) -> BridgeAdapter:
     opts = config.adapter_options
     secret = config.resolve_adapter_secret()
@@ -47,7 +56,7 @@ def _build_adapter(config: BridgeConfig) -> BridgeAdapter:
             nick=str(opts.get("nick") or "campfire-bridge"),
             secret=secret,
             room_jids=rooms,
-            use_tls=bool(opts.get("use_tls", True)),
+            use_tls=_strict_bool_opt(opts, "use_tls", True),
             **common,
         )
     if config.network == "discord":
@@ -55,7 +64,7 @@ def _build_adapter(config: BridgeConfig) -> BridgeAdapter:
             secret,
             bot_user_id=str(opts["bot_user_id"]) if opts.get("bot_user_id") else None,
             channel_ids=rooms,
-            ignore_bots=bool(opts.get("ignore_bots", True)),
+            ignore_bots=_strict_bool_opt(opts, "ignore_bots", True),
             **common,
         )
     if config.network == "irc":
@@ -67,7 +76,7 @@ def _build_adapter(config: BridgeConfig) -> BridgeAdapter:
             realname=str(opts.get("realname") or "Campfire Bridge"),
             password=secret,
             channels=rooms,
-            use_tls=bool(opts.get("use_tls", True)),
+            use_tls=_strict_bool_opt(opts, "use_tls", True),
             **common,
         )
     raise BridgeError(f"Unsupported bridge network: {config.network!r}")

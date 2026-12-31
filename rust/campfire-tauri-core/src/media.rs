@@ -53,6 +53,12 @@ pub struct NativeMediaCapabilitiesDto {
     pub app_audio_backend: String,
     pub capture_backend: String,
     pub platform: String,
+    #[serde(default)]
+    pub preferred_video_codec: String,
+    #[serde(default)]
+    pub available_video_codecs: Vec<String>,
+    #[serde(default)]
+    pub capture_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1115,23 +1121,6 @@ fn list_windows_audio_apps() -> Vec<AudioAppDto> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-fn detect_linux_capture_backend() -> String {
-    let has_wayland = std::env::var("WAYLAND_DISPLAY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    let has_x11 = std::env::var("DISPLAY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    if has_wayland {
-        "wayland-portal".into()
-    } else if has_x11 {
-        "x11-xshm".into()
-    } else {
-        "none".into()
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn list_linux_capture_sources() -> Vec<CaptureSourceDto> {
     let mut sources = Vec::new();
     let has_wayland = std::env::var("WAYLAND_DISPLAY")
@@ -1184,34 +1173,215 @@ fn list_linux_capture_sources() -> Vec<CaptureSourceDto> {
     sources
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_capture_probe(
+    has_wayland: bool,
+    has_x11: bool,
+    portal_available: bool,
+    pipewire_available: bool,
+    has_vp8enc: bool,
+    has_h264enc: bool,
+) -> (String, String, Vec<String>, Vec<String>) {
+    let capture_backend = if has_wayland {
+        "wayland-portal".to_string()
+    } else if has_x11 {
+        "x11-xshm".to_string()
+    } else {
+        "none".to_string()
+    };
+
+    let mut codecs = Vec::new();
+    if has_vp8enc {
+        codecs.push("vp8".to_string());
+    }
+    if has_h264enc {
+        codecs.push("h264".to_string());
+    }
+    let preferred = if codecs.iter().any(|c| c == "vp8") {
+        "vp8".to_string()
+    } else if codecs.iter().any(|c| c == "h264") {
+        "h264".to_string()
+    } else {
+        "vp8".to_string()
+    };
+
+    let mut diagnostics = Vec::new();
+    if has_wayland && !portal_available {
+        diagnostics.push(
+            "Wayland detected, but org.freedesktop.portal.ScreenCast is unavailable (install xdg-desktop-portal and your compositor's portal backend).".to_string(),
+        );
+    }
+    if (has_wayland || has_x11) && !pipewire_available {
+        diagnostics.push(
+            "PipeWire socket not detected; screen capture and per-app audio loopback require PipeWire (pipewire + pipewire-pulse).".to_string(),
+        );
+    }
+    if !has_vp8enc && !has_h264enc {
+        diagnostics.push(
+            "No GStreamer VP8/H.264 video encoders detected (gst-inspect-1.0); install gst-plugins-good (vp8enc) or gst-plugins-bad/ugly (openh264enc/x264enc).".to_string(),
+        );
+    }
+    (capture_backend, preferred, codecs, diagnostics)
+}
+
+#[cfg(target_os = "linux")]
+fn gst_plugin_exists(element: &str) -> bool {
+    std::process::Command::new("gst-inspect-1.0")
+        .arg(element)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wayland_screencast_portal() -> bool {
+    // Check D-Bus owner using existing tokio-enabled zbus feature (zero extra crates).
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        let Ok(Ok(conn)) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            zbus::Connection::session(),
+        )
+        .await
+        else {
+            return false;
+        };
+        let proxy_res = zbus::fdo::DBusProxy::new(&conn).await;
+        let Ok(proxy) = proxy_res else {
+            return false;
+        };
+        let Ok(name) = zbus::names::BusName::try_from("org.freedesktop.portal.Desktop") else {
+            return false;
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            proxy.name_has_owner(name),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(false)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_capture_stack() -> (String, String, Vec<String>, Vec<String>) {
+    let has_wayland = std::env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let has_x11 = std::env::var("DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let portal_available = if has_wayland {
+        probe_wayland_screencast_portal()
+    } else {
+        false
+    };
+    let pipewire_available = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .map(|dir| std::path::Path::new(&dir).join("pipewire-0").exists())
+        .unwrap_or(false)
+        || std::process::Command::new("pactl")
+            .arg("info")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    let has_vp8enc = gst_plugin_exists("vp8enc");
+    let has_h264enc = gst_plugin_exists("x264enc") || gst_plugin_exists("openh264enc");
+    build_linux_capture_probe(
+        has_wayland,
+        has_x11,
+        portal_available,
+        pipewire_available,
+        has_vp8enc,
+        has_h264enc,
+    )
+}
+
 fn platform_capabilities(probe: LiveKitFfiProbeResult) -> NativeMediaCapabilitiesDto {
     #[cfg(target_os = "linux")]
-    let (app_audio_loopback_supported, app_audio_backend, capture_backend, platform) = (
-        true,
-        "pipewire-pulse".to_string(),
-        detect_linux_capture_backend(),
-        "linux".to_string(),
-    );
+    let (
+        app_audio_loopback_supported,
+        app_audio_backend,
+        capture_backend,
+        platform,
+        preferred_video_codec,
+        available_video_codecs,
+        capture_diagnostics,
+    ) = {
+        let (cap_backend, pref_codec, avail_codecs, diags) = probe_linux_capture_stack();
+        (
+            true,
+            "pipewire-pulse".to_string(),
+            cap_backend,
+            "linux".to_string(),
+            pref_codec,
+            avail_codecs,
+            diags,
+        )
+    };
     #[cfg(target_os = "windows")]
-    let (app_audio_loopback_supported, app_audio_backend, capture_backend, platform) = (
+    let (
+        app_audio_loopback_supported,
+        app_audio_backend,
+        capture_backend,
+        platform,
+        preferred_video_codec,
+        available_video_codecs,
+        capture_diagnostics,
+    ) = (
         false,
         "wasapi-loopback-unavailable".to_string(),
         "dxgi-wgc".to_string(),
         "windows".to_string(),
+        "h264".to_string(),
+        vec!["h264".to_string(), "vp8".to_string()],
+        Vec::new(),
     );
     #[cfg(target_os = "macos")]
-    let (app_audio_loopback_supported, app_audio_backend, capture_backend, platform) = (
+    let (
+        app_audio_loopback_supported,
+        app_audio_backend,
+        capture_backend,
+        platform,
+        preferred_video_codec,
+        available_video_codecs,
+        capture_diagnostics,
+    ) = (
         false,
         "unsupported".to_string(),
         "screencapturekit".to_string(),
         "macos".to_string(),
+        "h264".to_string(),
+        vec!["h264".to_string(), "vp8".to_string()],
+        Vec::new(),
     );
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    let (app_audio_loopback_supported, app_audio_backend, capture_backend, platform) = (
+    let (
+        app_audio_loopback_supported,
+        app_audio_backend,
+        capture_backend,
+        platform,
+        preferred_video_codec,
+        available_video_codecs,
+        capture_diagnostics,
+    ) = (
         false,
         "unsupported".to_string(),
         "none".to_string(),
         std::env::consts::OS.to_string(),
+        "vp8".to_string(),
+        vec!["vp8".to_string()],
+        Vec::new(),
     );
 
     NativeMediaCapabilitiesDto {
@@ -1222,6 +1392,9 @@ fn platform_capabilities(probe: LiveKitFfiProbeResult) -> NativeMediaCapabilitie
         app_audio_backend,
         capture_backend,
         platform,
+        preferred_video_codec,
+        available_video_codecs,
+        capture_diagnostics,
     }
 }
 
@@ -1755,5 +1928,25 @@ mod tests {
         verify_regular_non_symlink_file(&validated).expect("regular non-symlink .so");
         dynlib::probe_and_verify_symbols(&validated)
             .expect("all 4 liblivekit_ffi symbols must resolve cleanly");
+    }
+
+    #[test]
+    fn linux_capture_probe_reports_codecs_and_actionable_diagnostics() {
+        let (cap, pref, codecs, diags) =
+            build_linux_capture_probe(true, false, false, false, false, false);
+        assert_eq!(cap, "wayland-portal");
+        assert_eq!(pref, "vp8");
+        assert!(codecs.is_empty());
+        assert_eq!(diags.len(), 3);
+        assert!(diags.iter().any(|d| d.contains("ScreenCast")));
+        assert!(diags.iter().any(|d| d.contains("PipeWire")));
+        assert!(diags.iter().any(|d| d.contains("GStreamer")));
+
+        let (cap2, pref2, codecs2, diags2) =
+            build_linux_capture_probe(true, false, true, true, false, true);
+        assert_eq!(cap2, "wayland-portal");
+        assert_eq!(pref2, "h264");
+        assert_eq!(codecs2, vec!["h264".to_string()]);
+        assert!(diags2.is_empty());
     }
 }

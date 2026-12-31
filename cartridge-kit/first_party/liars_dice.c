@@ -122,8 +122,10 @@ static void ld_action_liar(int32_t caller) {
         return;
     }
     int32_t matches = 0;
-    for (int32_t s = 0; s < g_seat_count; ++s) {
-        for (int32_t d = 0; d < (int32_t)g_dice_left[s]; ++d) {
+    for (int32_t s = 0; s < g_seat_count && s < MAX_SEATS; ++s) {
+        int32_t count = (int32_t)g_dice_left[s];
+        if (count > DICE_MAX) count = DICE_MAX;
+        for (int32_t d = 0; d < count && d < DICE_MAX; ++d) {
             uint8_t v = g_all_dice[s][d];
             if (v == g_bid_face || (g_bid_face != 1 && v == 1)) {
                 matches++;
@@ -281,7 +283,9 @@ void cf_on_state_sync(const uint8_t *ptr, int32_t len) {
     g_match_count = ptr[13];
     g_draft_qty = ptr[14] > 0 ? ptr[14] : 1;
     g_draft_face = (uint8_t)cf_clamp_i32((int32_t)ptr[15], 1, 6);
-    cf_memcpy(g_dice_left, &ptr[16], MAX_SEATS);
+    for (int32_t s = 0; s < MAX_SEATS; ++s) {
+        g_dice_left[s] = ptr[16 + s] <= DICE_MAX ? ptr[16 + s] : DICE_MAX;
+    }
     cf_memcpy(g_all_dice, &ptr[24], MAX_SEATS * DICE_MAX);
 }
 

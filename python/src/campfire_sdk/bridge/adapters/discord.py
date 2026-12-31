@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -13,11 +14,16 @@ import websockets
 
 from campfire_sdk.bridge.base import (
     DEFAULT_MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
     BridgeAdapter,
     BridgeError,
     MessageCallback,
     format_bridged_body,
+    neutralize_mass_mentions,
+    sanitize_attachment_filename,
     sanitize_bridge_text,
+    sanitize_content_type,
+    validate_tls_endpoint_url,
 )
 from campfire_sdk.bridge.types import ExternalAttachment, ExternalMessage
 from campfire_sdk.models import BridgeNetwork
@@ -27,6 +33,11 @@ DEFAULT_DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 DISCORD_MAX_CONTENT_LEN = 2000
 DISCORD_INTENTS_GUILD_MESSAGES = (1 << 9) | (1 << 15)  # GUILD_MESSAGES | MESSAGE_CONTENT
 _DISCORD_SNOWFLAKE_RE = re.compile(r"^[0-9]{15,22}$")
+_DISCORD_MD_ESCAPE_RE = re.compile(r"([\\*_~`|>]|\|\|)")
+
+
+def _escape_discord_markdown(text: str) -> str:
+    return _DISCORD_MD_ESCAPE_RE.sub(lambda m: "\\" + m.group(0), text)
 
 
 class DiscordBridgeAdapter(BridgeAdapter):
@@ -57,8 +68,27 @@ class DiscordBridgeAdapter(BridgeAdapter):
         self._bot_token = bot_token.strip() if bot_token else None
         self.bot_user_id = bot_user_id.strip() if bot_user_id else None
         self._channel_ids = {c.strip() for c in channel_ids if c.strip()}
-        self.api_base_url = api_base_url.rstrip("/")
-        self.gateway_url = gateway_url
+        self.api_base_url = validate_tls_endpoint_url(
+            api_base_url,
+            allowed_tls_schemes=("https",),
+            allowed_loopback_schemes=("https", "http"),
+            label="Discord api_base_url",
+        )
+        # Gateway URL may carry ?v=10&encoding=json; validate scheme/host/credentials directly.
+        from urllib.parse import urlsplit as _urlsplit
+
+        gw_stripped = gateway_url.strip()
+        gw_parsed = _urlsplit(gw_stripped)
+        if gw_parsed.username is not None or gw_parsed.password is not None or "@" in gw_parsed.netloc:
+            raise BridgeError("Rejected Discord gateway_url containing embedded credentials")
+        gw_base = f"{gw_parsed.scheme}://{gw_parsed.netloc}{gw_parsed.path or '/'}"
+        validate_tls_endpoint_url(
+            gw_base,
+            allowed_tls_schemes=("wss",),
+            allowed_loopback_schemes=("wss", "ws"),
+            label="Discord gateway_url",
+        )
+        self.gateway_url = gw_stripped
         self.intents = int(intents)
         self.ignore_bots = bool(ignore_bots)
         self._http = http_client
@@ -67,7 +97,11 @@ class DiscordBridgeAdapter(BridgeAdapter):
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
-            self._http = httpx.AsyncClient(timeout=20.0)
+            self._http = httpx.AsyncClient(
+                timeout=20.0,
+                follow_redirects=False,
+                trust_env=False,
+            )
         return self._http
 
     def _auth_headers(self) -> dict[str, str]:
@@ -120,18 +154,23 @@ class DiscordBridgeAdapter(BridgeAdapter):
         attachments: list[ExternalAttachment] = []
         raw_atts = data.get("attachments")
         if isinstance(raw_atts, list):
-            for att in raw_atts:
+            for att in raw_atts[:MAX_ATTACHMENTS_PER_MESSAGE]:
                 if not isinstance(att, Mapping):
                     continue
                 url = att.get("url")
-                filename = str(att.get("filename") or "attachment")
-                ctype = str(att.get("content_type") or "application/octet-stream")
+                filename = sanitize_attachment_filename(
+                    att.get("filename") if isinstance(att.get("filename"), str) else None,
+                    fallback="attachment",
+                )
+                ctype = sanitize_content_type(
+                    att.get("content_type") if isinstance(att.get("content_type"), str) else None
+                )
                 raw_size = att.get("size")
                 size_bytes = int(raw_size) if isinstance(raw_size, int) and raw_size >= 0 else None
                 if isinstance(url, str) and url.strip():
                     attachments.append(
                         ExternalAttachment(
-                            filename=sanitize_bridge_text(filename, max_chars=128) or "attachment",
+                            filename=filename,
                             content_type=ctype,
                             url=url.strip(),
                             size_bytes=size_bytes,
@@ -161,8 +200,17 @@ class DiscordBridgeAdapter(BridgeAdapter):
         if not self._bot_token:
             raise BridgeError("Discord bot_token is required to connect to Gateway v10")
         async with websockets.connect(self.gateway_url, max_size=2 * 1024 * 1024) as ws:
-            hello = json.loads(await ws.recv())
-            interval_ms = int((hello.get("d") or {}).get("heartbeat_interval", 41_250))
+            try:
+                hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=15.0))
+            except (json.JSONDecodeError, UnicodeDecodeError, TypeError, TimeoutError) as exc:
+                raise BridgeError(f"Invalid Discord Gateway HELLO frame: {exc}") from exc
+            if not isinstance(hello, Mapping):
+                raise BridgeError("Invalid Discord Gateway HELLO frame: expected object")
+            hello_d = hello.get("d")
+            raw_interval = hello_d.get("heartbeat_interval", 41_250) if isinstance(hello_d, Mapping) else 41_250
+            if isinstance(raw_interval, bool) or not isinstance(raw_interval, (int, float)):
+                raise BridgeError("Invalid Discord Gateway heartbeat_interval")
+            interval_ms = max(1000, int(raw_interval))
             identify = {
                 "op": 2,
                 "d": {
@@ -185,11 +233,17 @@ class DiscordBridgeAdapter(BridgeAdapter):
             hb_task = asyncio.create_task(_heartbeat())
             try:
                 while stop_event is None or not stop_event.is_set():
-                    raw = await ws.recv()
-                    frame = json.loads(raw)
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    except TimeoutError:
+                        continue
+                    try:
+                        frame = json.loads(raw)
+                    except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                        continue
                     if not isinstance(frame, Mapping):
                         continue
-                    if isinstance(frame.get("s"), int):
+                    if isinstance(frame.get("s"), int) and not isinstance(frame.get("s"), bool):
                         self._seq = frame["s"]
                     op = frame.get("op")
                     if op == 0:
@@ -205,6 +259,8 @@ class DiscordBridgeAdapter(BridgeAdapter):
                                 await on_message(msg)
             finally:
                 hb_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await hb_task
 
     async def send_to_external(
         self,
@@ -214,7 +270,10 @@ class DiscordBridgeAdapter(BridgeAdapter):
         *,
         attachments: Sequence[ExternalAttachment] = (),
     ) -> str | None:
-        clean_sender = sanitize_bridge_text(sender_display, max_chars=64) or "Campfire"
+        raw_sender = neutralize_mass_mentions(
+            sanitize_bridge_text(sender_display, max_chars=64) or "Campfire"
+        )
+        clean_sender = _escape_discord_markdown(raw_sender)
         clean_body = format_bridged_body(body, max_chars=DISCORD_MAX_CONTENT_LEN - 80)
         content = f"**<{clean_sender}>** {clean_body}".strip() if clean_body else ""
         if len(content) > DISCORD_MAX_CONTENT_LEN:
@@ -231,14 +290,14 @@ class DiscordBridgeAdapter(BridgeAdapter):
         inline_files = [a for a in attachments if a.data is not None]
         if inline_files:
             files_arg: dict[str, tuple[str, bytes, str]] = {}
-            for idx, att in enumerate(inline_files[:10]):
+            for idx, att in enumerate(inline_files[:MAX_ATTACHMENTS_PER_MESSAGE]):
                 assert att.data is not None
                 if len(att.data) > self.max_attachment_bytes:
                     raise BridgeError(f"Discord attachment exceeds {self.max_attachment_bytes} B")
                 files_arg[f"files[{idx}]"] = (
-                    sanitize_bridge_text(att.filename, max_chars=128) or f"file_{idx}",
+                    sanitize_attachment_filename(att.filename, fallback=f"file_{idx}"),
                     att.data,
-                    att.content_type,
+                    sanitize_content_type(att.content_type),
                 )
             resp = await self._client().post(
                 url,

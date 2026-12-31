@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import posixpath
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -49,15 +52,25 @@ def _parse_ambient_sfx_id(marker_name: str) -> str:
     return "ambient"
 
 
-def _iter_layers(layers: list[Any]) -> list[dict[str, Any]]:
+def _iter_layers(layers: list[Any], cap: int = cfroom_cli.TILED_MAX_LAYERS) -> list[dict[str, Any]]:
     flat: list[dict[str, Any]] = []
-    for layer in layers:
-        if not isinstance(layer, dict):
+    stack: list[Any] = [list(reversed(layers))]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, list):
             continue
-        flat.append(layer)
-        sub = layer.get("layers")
-        if isinstance(sub, list):
-            flat.extend(_iter_layers(sub))
+        while cur:
+            layer = cur.pop()
+            if not isinstance(layer, dict):
+                continue
+            flat.append(layer)
+            if len(flat) > cap:
+                raise ValueError(f"Tiled .tmj exceeds maximum layer count of {cap}.")
+            sub = layer.get("layers")
+            if isinstance(sub, list):
+                stack.append(cur)
+                stack.append(list(reversed(sub)))
+                break
     return flat
 
 
@@ -101,7 +114,13 @@ def _collect_tileset_images(tmj: dict[str, Any], tmj_path: Path) -> list[tuple[s
                 continue
             if resolved in seen:
                 continue
-            src = (tmj_path.parent / Path(*posixpath.normpath(resolved).split("/"))).resolve()
+            parts = posixpath.normpath(resolved).split("/")
+            raw_src = tmj_path.parent
+            for comp in parts:
+                raw_src = raw_src / comp
+                if raw_src.is_symlink():
+                    raise ValueError(f"{label}: Tileset image or parent directory must not be a symlink: {uri!r}.")
+            src = raw_src.resolve()
             root_resolved = tmj_path.parent.resolve()
             try:
                 src.relative_to(root_resolved)
@@ -109,8 +128,6 @@ def _collect_tileset_images(tmj: dict[str, Any], tmj_path: Path) -> list[tuple[s
                 raise ValueError(
                     f"{label}: Tileset image escapes map directory: {uri!r}."
                 ) from exc
-            if src.is_symlink():
-                raise ValueError(f"{label}: Tileset image must not be a symlink: {uri!r}.")
             if not src.is_file():
                 raise ValueError(f"{label}: Tileset image not found: {src}")
             seen.add(resolved)
@@ -140,6 +157,10 @@ def build_manifest_from_tmj(
     if not cfroom_cli._is_strict_int(map_w) or not cfroom_cli._is_strict_int(map_h):
         raise ValueError(f"Map width/height must be integers, got {map_w!r}x{map_h!r}.")
 
+    if not cfroom_cli.SCENE_ID_RE.fullmatch(default_track_id):
+        raise ValueError(
+            f"default_track_id must match ^[a-z0-9_]{{1,64}}$, got {default_track_id!r}."
+        )
     ppm = float(tw)
     half_w_m = (map_w * tw) / (2.0 * ppm)
     half_h_m = (map_h * th) / (2.0 * ppm)
@@ -172,6 +193,8 @@ def build_manifest_from_tmj(
             oh = float(obj.get("height", 0.0))
             props = _object_props(obj)
             rot_y = round(float(props.get("rotation_y", 0.0)), 4)
+            if not all(math.isfinite(v) for v in (ox, oy, ow, oh, rot_y)):
+                raise ValueError(f"Non-finite coordinate in Tiled object {name!r}.")
 
             if name.endswith("-col") or layer_name == "Collisions":
                 if name:
@@ -307,7 +330,16 @@ def export_cfroom_2d(
         return report, {}
 
     try:
-        tmj = json.loads(tmj_file.read_text(encoding="utf-8"))
+        with open(tmj_file, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Tiled map is not a regular file: {tmj_file}")
+            raw_tmj_bytes = fh.read(cfroom_cli.MAX_SINGLE_ENTRY_BYTES + 1)
+        if len(raw_tmj_bytes) > cfroom_cli.MAX_SINGLE_ENTRY_BYTES:
+            raise ValueError(
+                f"Tiled map exceeds maximum entry size of {cfroom_cli.MAX_SINGLE_ENTRY_BYTES} bytes."
+            )
+        tmj = cfroom_cli._strict_json_loads(raw_tmj_bytes.decode("utf-8"))
         if not isinstance(tmj, dict):
             raise TypeError("Tiled .tmj root must be a JSON object.")
         tileset_images = _collect_tileset_images(tmj, tmj_file)
@@ -319,7 +351,7 @@ def export_cfroom_2d(
             default_track_id=default_track_id,
             max_occupants=max_occupants,
         )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
         report = cfroom_cli.ValidationReport(path=str(out_file))
         report.errors.append(str(exc))
         return report, {}
@@ -327,7 +359,7 @@ def export_cfroom_2d(
     with tempfile.TemporaryDirectory(prefix="cfroom_2d_") as tmp:
         stage = Path(tmp)
         (stage / "manifest.json").write_text(
-            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
         )
         shutil.copyfile(tmj_file, stage / "map.tmj")
 

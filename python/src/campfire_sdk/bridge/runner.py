@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
 
 from campfire_sdk import crypto
 from campfire_sdk.bridge.base import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
     BoundedEchoDeduplicator,
     BridgeAdapter,
     BridgeError,
     format_bridged_body,
+    sanitize_attachment_filename,
     sanitize_bridge_text,
+    sanitize_content_type,
 )
 from campfire_sdk.bridge.types import (
     BridgeConfig,
@@ -55,11 +59,17 @@ class BridgeRunner:
             m.campfire_channel_id.lower(): m for m in config.mappings
         }
         self._by_room: dict[str, ChannelBridgeMapping] = {
-            m.external_room_id: m for m in config.mappings
+            (
+                m.external_room_id.lower()
+                if config.network in ("irc", "xmpp")
+                else m.external_room_id
+            ): m
+            for m in config.mappings
         }
         self._active_channels: set[str] = set()
         self._revoked_channels: set[str] = set()
-        self._user_names: dict[str, str] = {}
+        self._user_names: OrderedDict[str, str] = OrderedDict()
+        self._user_names_max = 4096
         self._self_badge: BridgeBadge | None = None
 
     @property
@@ -201,7 +211,12 @@ class BridgeRunner:
         """Encrypt and relay an external message into its mapped Campfire channel."""
         if msg.is_bot_echo or msg.network != self.config.network:
             return None
-        mapping = self._by_room.get(msg.external_room_id)
+        room_key = (
+            msg.external_room_id.lower()
+            if self.config.network in ("irc", "xmpp")
+            else msg.external_room_id
+        )
+        mapping = self._by_room.get(room_key)
         if mapping is None:
             return None
         norm_cid = mapping.campfire_channel_id.lower()
@@ -255,7 +270,9 @@ class BridgeRunner:
         body = format_bridged_body(msg.body)
         att_descriptors: list[dict[str, Any]] = []
         if mapping.relay_attachments and msg.attachments:
-            for att in msg.attachments:
+            aggregate_bytes = 0
+            aggregate_limit = self.config.max_attachment_bytes * 2
+            for att in msg.attachments[:MAX_ATTACHMENTS_PER_MESSAGE]:
                 try:
                     raw_bytes = await self.adapter.download_attachment(
                         att,
@@ -263,8 +280,16 @@ class BridgeRunner:
                     )
                     if raw_bytes is None:
                         continue
+                    if aggregate_bytes + len(raw_bytes) > aggregate_limit:
+                        logger.warning(
+                            "Aggregate attachment limit exceeded (%d B); skipping %r",
+                            aggregate_limit,
+                            att.filename,
+                        )
+                        continue
                     att_uuid = str(uuid4())
-                    enc = crypto.encrypt_attachment_blob(
+                    enc = await asyncio.to_thread(
+                        crypto.encrypt_attachment_blob,
                         plaintext=raw_bytes,
                         channel_id=mapping.campfire_channel_id,
                         attachment_id=att_uuid,
@@ -275,11 +300,12 @@ class BridgeRunner:
                         attachment_id=att_uuid,
                     )
                     server_att_id = str(upload_res.get("attachment_id") or att_uuid)
+                    aggregate_bytes += len(raw_bytes)
                     att_descriptors.append(
                         {
                             "attachment_id": server_att_id,
-                            "filename": sanitize_bridge_text(att.filename, max_chars=128) or "file",
-                            "content_type": att.content_type or "application/octet-stream",
+                            "filename": sanitize_attachment_filename(att.filename, fallback="file"),
+                            "content_type": sanitize_content_type(att.content_type),
                             "size_bytes": len(raw_bytes),
                             "file_key_b64": crypto.b64_encode(enc.file_key),
                             "nonce_b64": crypto.b64_encode(enc.nonce),
@@ -320,6 +346,7 @@ class BridgeRunner:
         norm_uid = author_id.strip().lower()
         cached = self._user_names.get(norm_uid)
         if cached:
+            self._user_names.move_to_end(norm_uid)
             return cached
         fallback = f"user-{norm_uid[:8]}" if norm_uid else "Campfire"
         return fallback
@@ -328,7 +355,11 @@ class BridgeRunner:
         """Cache a human-readable display name for outbound Campfire -> external relays."""
         clean = sanitize_bridge_text(display_name, max_chars=64)
         if user_id and clean:
-            self._user_names[user_id.strip().lower()] = clean
+            key = user_id.strip().lower()
+            self._user_names[key] = clean
+            self._user_names.move_to_end(key)
+            while len(self._user_names) > self._user_names_max:
+                self._user_names.popitem(last=False)
 
     async def relay_campfire_event(self, event: Mapping[str, Any]) -> str | None:
         """Process a Campfire WS event (revocation or encrypted message relay)."""
@@ -366,7 +397,9 @@ class BridgeRunner:
 
         ext_attachments: list[ExternalAttachment] = []
         if mapping.relay_attachments and decrypted.envelope.attachments:
-            for meta in decrypted.envelope.attachments:
+            aggregate_bytes = 0
+            aggregate_limit = self.config.max_attachment_bytes * 2
+            for meta in decrypted.envelope.attachments[:MAX_ATTACHMENTS_PER_MESSAGE]:
                 att_id = meta.get("attachment_id")
                 file_key_b64 = meta.get("file_key_b64")
                 nonce_b64 = meta.get("nonce_b64")
@@ -387,16 +420,22 @@ class BridgeRunner:
                             "Unsupported pad_v %r on attachment %s; skipping", raw_pad_v, att_id
                         )
                         continue
-                    max_download_bytes = (
-                        crypto.select_attachment_pad_bucket(self.config.max_attachment_bytes)
-                        + crypto.AES256GCM_TAG_LEN
-                        + 64
-                    )
+                    if raw_pad_v == 0:
+                        max_download_bytes = (
+                            self.config.max_attachment_bytes + crypto.AES256GCM_TAG_LEN
+                        )
+                    else:
+                        max_download_bytes = (
+                            crypto.select_attachment_pad_bucket(self.config.max_attachment_bytes)
+                            + crypto.AES256GCM_TAG_LEN
+                            + 64
+                        )
                     enc_blob = await self.client.download_attachment(
                         att_id,
                         max_bytes=max_download_bytes,
                     )
-                    plaintext = crypto.decrypt_attachment_blob(
+                    plaintext = await asyncio.to_thread(
+                        crypto.decrypt_attachment_blob,
                         ciphertext=enc_blob,
                         channel_id=channel_id,
                         attachment_id=att_id,
@@ -408,14 +447,33 @@ class BridgeRunner:
                         pad_v=raw_pad_v,
                         max_plaintext_bytes=self.config.max_attachment_bytes,
                     )
+                    if len(plaintext) > self.config.max_attachment_bytes:
+                        logger.warning(
+                            "Decrypted attachment %s exceeds max_attachment_bytes (%d B); skipping",
+                            att_id,
+                            self.config.max_attachment_bytes,
+                        )
+                        continue
+                    if aggregate_bytes + len(plaintext) > aggregate_limit:
+                        logger.warning(
+                            "Aggregate outbound attachment limit exceeded (%d B); skipping %s",
+                            aggregate_limit,
+                            att_id,
+                        )
+                        continue
+                    aggregate_bytes += len(plaintext)
                     ext_attachments.append(
                         ExternalAttachment(
-                            filename=sanitize_bridge_text(
-                                str(meta.get("filename") or "attachment"), max_chars=128
-                            )
-                            or "attachment",
-                            content_type=str(
-                                meta.get("content_type") or "application/octet-stream"
+                            filename=sanitize_attachment_filename(
+                                meta.get("filename")
+                                if isinstance(meta.get("filename"), str)
+                                else None,
+                                fallback="attachment",
+                            ),
+                            content_type=sanitize_content_type(
+                                meta.get("content_type")
+                                if isinstance(meta.get("content_type"), str)
+                                else None
                             ),
                             data=plaintext,
                             size_bytes=len(plaintext),
@@ -451,14 +509,27 @@ class BridgeRunner:
             async for frame in self.client.listen_ws(stop_event=ev):
                 if ev.is_set():
                     break
-                await self.relay_campfire_event(frame)
+                try:
+                    await self.relay_campfire_event(frame)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Failed to relay Campfire event: %s", exc)
                 if not self._active_channels:
                     ev.set()
                     break
 
+        async def _safe_external_callback(m: ExternalMessage) -> None:
+            try:
+                await self.relay_external_to_campfire(m)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Failed to relay external message: %s", exc)
+
         ext_task = asyncio.create_task(
             self.adapter.listen(
-                lambda m: self.relay_external_to_campfire(m),
+                _safe_external_callback,
                 stop_event=ev,
             )
         )

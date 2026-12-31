@@ -4,27 +4,35 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
 
 from campfire_sdk.bridge.base import (
     DEFAULT_MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
     BridgeAdapter,
     BridgeError,
     MessageCallback,
     _origin_tuple,
     download_external_attachment,
     format_bridged_body,
+    neutralize_mass_mentions,
+    sanitize_attachment_filename,
     sanitize_bridge_text,
+    sanitize_content_type,
+    validate_tls_endpoint_url,
 )
 from campfire_sdk.bridge.types import ExternalAttachment, ExternalMessage
 from campfire_sdk.models import BridgeNetwork
 
 _MATRIX_MEDIA_MSG_TYPES = frozenset({"m.image", "m.file", "m.audio", "m.video"})
+_MATRIX_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+_MATRIX_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 
 
 class MatrixBridgeAdapter(BridgeAdapter):
@@ -51,10 +59,12 @@ class MatrixBridgeAdapter(BridgeAdapter):
             max_attachment_bytes=max_attachment_bytes,
             allow_private_attachment_urls=allow_private_attachment_urls,
         )
-        cleaned_url = homeserver_url.strip().rstrip("/")
-        parsed = urlsplit(cleaned_url)
-        if parsed.scheme not in ("https", "http") or not parsed.hostname:
-            raise BridgeError(f"Invalid Matrix homeserver_url: {homeserver_url!r}")
+        cleaned_url = validate_tls_endpoint_url(
+            homeserver_url,
+            allowed_tls_schemes=("https",),
+            allowed_loopback_schemes=("https", "http"),
+            label="Matrix homeserver_url",
+        )
         self.homeserver_url = cleaned_url
         self._access_token = access_token.strip() if access_token else None
         self._hs_token = hs_token.strip() if hs_token else None
@@ -67,7 +77,11 @@ class MatrixBridgeAdapter(BridgeAdapter):
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
-            self._http = httpx.AsyncClient(timeout=max(30.0, self._sync_timeout_ms / 1000.0 + 10.0))
+            self._http = httpx.AsyncClient(
+                timeout=max(30.0, self._sync_timeout_ms / 1000.0 + 10.0),
+                follow_redirects=False,
+                trust_env=False,
+            )
         return self._http
 
     def _auth_headers(self) -> dict[str, str]:
@@ -89,6 +103,10 @@ class MatrixBridgeAdapter(BridgeAdapter):
         if len(parts) != 2 or not parts[0] or not parts[1]:
             return None
         server_name, media_id = parts
+        if ".." in server_name or not _MATRIX_SERVER_NAME_RE.fullmatch(server_name):
+            return None
+        if media_id in (".", "..") or not _MATRIX_MEDIA_ID_RE.fullmatch(media_id):
+            return None
         return (
             f"{self.homeserver_url}/_matrix/media/v3/download/"
             f"{quote(server_name, safe='')}/{quote(media_id, safe='')}"
@@ -123,12 +141,12 @@ class MatrixBridgeAdapter(BridgeAdapter):
             mxc = content.get("url")
             dl_url = self.mxc_to_download_url(mxc) if isinstance(mxc, str) else None
             info = content.get("info") if isinstance(content.get("info"), Mapping) else {}
-            mime = str(info.get("mimetype") or "application/octet-stream")
+            mime = sanitize_content_type(
+                info.get("mimetype") if isinstance(info.get("mimetype"), str) else None
+            )
             raw_size = info.get("size")
             size_bytes = int(raw_size) if isinstance(raw_size, int) and raw_size >= 0 else None
-            filename = sanitize_bridge_text(body_text or "attachment", max_chars=128)
-            if not filename:
-                filename = "attachment"
+            filename = sanitize_attachment_filename(body_text or "attachment", fallback="attachment")
             if dl_url:
                 attachments.append(
                     ExternalAttachment(
@@ -193,13 +211,16 @@ class MatrixBridgeAdapter(BridgeAdapter):
         params: dict[str, Any] = {"timeout": self._sync_timeout_ms}
         if self._since:
             params["since"] = self._since
-        resp = await self._client().get(
-            f"{self.homeserver_url}/_matrix/client/v3/sync",
-            params=params,
-            headers=self._auth_headers(),
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            resp = await self._client().get(
+                f"{self.homeserver_url}/_matrix/client/v3/sync",
+                params=params,
+                headers=self._auth_headers(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except (ValueError, httpx.HTTPError) as exc:
+            raise BridgeError(f"Matrix /sync failed: {exc}") from exc
         if not isinstance(data, Mapping):
             return []
         return self.parse_sync_response(data)
@@ -250,7 +271,13 @@ class MatrixBridgeAdapter(BridgeAdapter):
         stop_event: asyncio.Event | None = None,
     ) -> None:
         while stop_event is None or not stop_event.is_set():
-            messages = await self.sync_once()
+            try:
+                messages = await self.sync_once()
+            except (BridgeError, ValueError, httpx.HTTPError):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                await asyncio.sleep(1.0)
+                continue
             for msg in messages:
                 await on_message(msg)
 
@@ -265,10 +292,10 @@ class MatrixBridgeAdapter(BridgeAdapter):
         if len(data) > self.max_attachment_bytes:
             raise BridgeError(f"Media exceeds max_attachment_bytes ({self.max_attachment_bytes})")
         headers = self._auth_headers()
-        headers["Content-Type"] = content_type
+        headers["Content-Type"] = sanitize_content_type(content_type)
         resp = await self._client().post(
             f"{self.homeserver_url}/_matrix/media/v3/upload",
-            params={"filename": sanitize_bridge_text(filename, max_chars=128) or "file"},
+            params={"filename": sanitize_attachment_filename(filename, fallback="file")},
             headers=headers,
             content=data,
         )
@@ -287,7 +314,18 @@ class MatrixBridgeAdapter(BridgeAdapter):
         *,
         attachments: Sequence[ExternalAttachment] = (),
     ) -> str | None:
-        clean_sender = sanitize_bridge_text(sender_display, max_chars=64) or "Campfire"
+        if (
+            not isinstance(room_id, str)
+            or not room_id.startswith("!")
+            or ":" not in room_id
+            or ".." in room_id
+            or "/" in room_id
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in room_id)
+        ):
+            raise BridgeError(f"Invalid Matrix room_id: {room_id!r}")
+        clean_sender = neutralize_mass_mentions(
+            sanitize_bridge_text(sender_display, max_chars=64) or "Campfire"
+        )
         clean_body = format_bridged_body(body)
         encoded_room = quote(room_id, safe="")
         last_event_id: str | None = None
@@ -297,6 +335,7 @@ class MatrixBridgeAdapter(BridgeAdapter):
             content: dict[str, Any] = {
                 "msgtype": "m.text",
                 "body": f"<{clean_sender}> {clean_body}",
+                "m.mentions": {},
             }
             resp = await self._client().put(
                 f"{self.homeserver_url}/_matrix/client/v3/rooms/{encoded_room}"
@@ -309,23 +348,26 @@ class MatrixBridgeAdapter(BridgeAdapter):
             if isinstance(data, Mapping) and isinstance(data.get("event_id"), str):
                 last_event_id = data["event_id"]
 
-        for att in attachments:
+        for att in attachments[:MAX_ATTACHMENTS_PER_MESSAGE]:
             raw_bytes = att.data
             if raw_bytes is None:
                 continue
+            safe_mime = sanitize_content_type(att.content_type)
+            safe_name = sanitize_attachment_filename(att.filename, fallback="attachment")
             mxc_uri = await self.upload_media(
                 raw_bytes,
-                filename=att.filename,
-                content_type=att.content_type,
+                filename=safe_name,
+                content_type=safe_mime,
             )
-            msgtype = "m.image" if att.content_type.startswith("image/") else "m.file"
+            msgtype = "m.image" if safe_mime.startswith("image/") else "m.file"
             txn_id = str(uuid4())
             media_content: dict[str, Any] = {
                 "msgtype": msgtype,
-                "body": f"{clean_sender}: {sanitize_bridge_text(att.filename, max_chars=128)}",
+                "body": f"{clean_sender}: {safe_name}",
                 "url": mxc_uri,
+                "m.mentions": {},
                 "info": {
-                    "mimetype": att.content_type,
+                    "mimetype": safe_mime,
                     "size": len(raw_bytes),
                 },
             }
@@ -358,10 +400,13 @@ class MatrixBridgeAdapter(BridgeAdapter):
             target_url = self.mxc_to_download_url(attachment.extra["mxc_url"])
         if not target_url:
             return None
-        same_origin = _origin_tuple(target_url) == _origin_tuple(self.homeserver_url)
+        try:
+            same_origin = _origin_tuple(target_url) == _origin_tuple(self.homeserver_url)
+        except ValueError as exc:
+            raise BridgeError(f"Malformed Matrix attachment URL: {exc}") from exc
         return await download_external_attachment(
             target_url,
-            client=self._http,
+            client=None if self._owns_http else self._http,
             max_bytes=limit,
             allow_private=self.allow_private_attachment_urls,
             headers=self._auth_headers() if same_origin else None,

@@ -4,22 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import re
 import ssl
 from collections.abc import Sequence
 
 from campfire_sdk.bridge.base import (
     DEFAULT_MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
     BridgeAdapter,
     BridgeError,
     MessageCallback,
     neutralize_mass_mentions,
+    sanitize_attachment_filename,
     sanitize_bridge_text,
 )
 from campfire_sdk.bridge.types import ExternalAttachment, ExternalMessage
 from campfire_sdk.models import BridgeNetwork
 
 IRC_MAX_LINE_BYTES = 510  # 512 bytes minus trailing CRLF
+_IRC_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_IRC_CHANNEL_PREFIXES = ("#", "&", "+", "!")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _PREFIX_RE = re.compile(
     r"^(?:@(?P<tags>\S+)\s+)?(?::(?P<prefix>\S+)\s+)?(?P<cmd>[A-Za-z0-9]+)(?:\s+(?P<rest>.*))?$"
 )
@@ -29,6 +35,42 @@ def _assert_no_irc_injection(value: str, field_name: str) -> str:
     if "\r" in value or "\n" in value or "\x00" in value:
         raise ValueError(f"IRC {field_name} must not contain CR, LF, or NUL bytes")
     return value
+
+
+def _assert_safe_irc_token(value: str, field_name: str, *, is_channel: bool = False) -> str:
+    _assert_no_irc_injection(value, field_name)
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"IRC {field_name} must be non-empty")
+    if (
+        any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        or "," in cleaned
+        or ":" in cleaned
+    ):
+        raise ValueError(f"IRC {field_name} contains forbidden separator or control characters")
+    if is_channel:
+        if cleaned == "0" or not cleaned.startswith(_IRC_CHANNEL_PREFIXES):
+            raise ValueError(f"IRC channel {cleaned!r} must start with #, &, +, or !")
+    return cleaned
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = host.strip().lower().strip("[]").rstrip(".")
+    if norm in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
 
 
 class IrcBridgeAdapter(BridgeAdapter):
@@ -68,14 +110,16 @@ class IrcBridgeAdapter(BridgeAdapter):
             raise BridgeError(f"Invalid IRC port: {port}")
         self.host = host.strip()
         self.port = int(port)
-        self.nick = nick.strip()
-        self.username = username.strip()
+        self.use_tls = bool(use_tls)
+        if not self.use_tls and not _is_loopback_host(self.host):
+            raise BridgeError("IRC connections to non-loopback hosts must use TLS (use_tls=True)")
+        self.nick = _assert_safe_irc_token(nick, "nick")
+        self.username = _assert_safe_irc_token(username, "username")
         self.realname = realname.strip()
         self._password = password
         self._channels = [
-            _assert_no_irc_injection(c.strip(), "channel") for c in channels if c.strip()
+            _assert_safe_irc_token(c, "channel", is_channel=True) for c in channels if c.strip()
         ]
-        self.use_tls = bool(use_tls)
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
 
@@ -182,33 +226,46 @@ class IrcBridgeAdapter(BridgeAdapter):
         target: str,
         sender_display: str,
         body: str,
+        *,
+        max_lines: int = 8,
     ) -> list[str]:
         """Sanitize and chunk *body* into safe RFC 1459 ``PRIVMSG`` lines."""
-        _assert_no_irc_injection(target, "target")
-        clean_target = target.strip()
-        if not clean_target:
-            raise ValueError("IRC target must be non-empty")
-        clean_sender = sanitize_bridge_text(sender_display, max_chars=64) or "Campfire"
+        clean_target = _assert_safe_irc_token(target, "target")
+        raw_sender = _IRC_CTRL_RE.sub(
+            "",
+            sanitize_bridge_text(neutralize_mass_mentions(sender_display), max_chars=96),
+        )
+        raw_sender = neutralize_mass_mentions(raw_sender)
+        clean_sender = _truncate_utf8_bytes(raw_sender or "Campfire", 96)
         prefix = f"PRIVMSG {clean_target} :<{clean_sender}> "
         prefix_bytes = len(prefix.encode("utf-8"))
-        max_chunk_bytes = max(32, IRC_MAX_LINE_BYTES - prefix_bytes)
+        max_chunk_bytes = IRC_MAX_LINE_BYTES - prefix_bytes
+        if max_chunk_bytes < 32:
+            raise ValueError("IRC target/sender header leaves fewer than 32 payload bytes")
 
-        cleaned = neutralize_mass_mentions(body.replace("\x00", "").replace("\r", "\n"))
+        cleaned = neutralize_mass_mentions(
+            _IRC_CTRL_RE.sub("", body.replace("\r", "\n"))
+        )
         raw_lines = [seg.strip() for seg in cleaned.split("\n") if seg.strip()]
         out: list[str] = []
         for seg in raw_lines:
+            if len(out) >= max_lines:
+                break
             current = ""
             current_bytes = 0
             for ch in seg:
                 ch_bytes = len(ch.encode("utf-8"))
                 if current and current_bytes + ch_bytes > max_chunk_bytes:
                     out.append(prefix + current)
+                    if len(out) >= max_lines:
+                        current = ""
+                        break
                     current = ch
                     current_bytes = ch_bytes
                 else:
                     current += ch
                     current_bytes += ch_bytes
-            if current:
+            if current and len(out) < max_lines:
                 out.append(prefix + current)
         return out
 
@@ -221,12 +278,23 @@ class IrcBridgeAdapter(BridgeAdapter):
         if self._reader is None:
             raise BridgeError("IRC connection is not started")
         while stop_event is None or not stop_event.is_set():
-            raw_bytes = await self._reader.readline()
+            try:
+                raw_bytes = await asyncio.wait_for(self._reader.readline(), timeout=5.0)
+            except TimeoutError:
+                continue
+            except ValueError:
+                # Overlong line exceeded StreamReader limit; drain until newline.
+                while True:
+                    chunk = await self._reader.read(4096)
+                    if not chunk or b"\n" in chunk:
+                        break
+                continue
             if not raw_bytes:
                 break
             line = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
             if line.startswith("PING "):
-                token = line[5:].replace("\r", "").replace("\n", "").replace("\x00", "")
+                raw_token = line[5:].replace("\r", "").replace("\n", "")
+                token = _truncate_utf8_bytes(_IRC_CTRL_RE.sub("", raw_token), 500)
                 await self.send_raw_line(f"PONG {token}")
                 continue
             msg = self.parse_irc_line(line)
@@ -244,8 +312,8 @@ class IrcBridgeAdapter(BridgeAdapter):
         lines = self.format_privmsg_lines(room_id, sender_display, body)
         for line in lines:
             await self.send_raw_line(line)
-        for att in attachments:
-            note = f"[attachment: {sanitize_bridge_text(att.filename, max_chars=128)}]"
+        for att in attachments[:MAX_ATTACHMENTS_PER_MESSAGE]:
+            note = f"[attachment: {sanitize_attachment_filename(att.filename, fallback='attachment')}]"
             for line in self.format_privmsg_lines(room_id, sender_display, note):
                 await self.send_raw_line(line)
         return None
