@@ -374,7 +374,8 @@ export class CampfireBot {
         );
       });
       if (this.stopped) break;
-      await new Promise((r) => setTimeout(r, delayMs));
+      const jitterMs = Math.floor(Math.random() * delayMs * 0.2);
+      await new Promise((r) => setTimeout(r, delayMs + jitterMs));
       delayMs = Math.min(maxDelayMs, delayMs * 2);
     }
   }

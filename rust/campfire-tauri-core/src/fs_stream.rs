@@ -71,7 +71,28 @@ pub fn sanitize_filename(raw: &str) -> String {
         .trim();
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '/' | '\\'
+                        | ':'
+                        | '*'
+                        | '?'
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '|'
+                        | '\''
+                        | '`'
+                        | '$'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2018}'..='\u{201F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
         .take(128)
         .collect();
     let trimmed = cleaned.trim_matches(['.', ' ']).trim_start_matches('-').trim_matches(['.', ' ']);
@@ -557,11 +578,41 @@ impl P2pStreamState {
 // Native OS File / Save Dialog Helpers (Zero new crates)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SAVE_SCRIPT: &str =
+    r#"POSIX path of (choose file name default name (system attribute "CF_SUGGESTED_NAME"))"#;
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_SAVE_SCRIPT: &str =
+    "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.SaveFileDialog; $f.FileName=$env:CF_SUGGESTED_NAME; if($f.ShowDialog() -eq 'OK'){Write-Output $f.FileName}";
+
+#[cfg(target_os = "linux")]
+fn linux_default_dialog_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        let downloads = home_path.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        if home_path.is_dir() {
+            return home_path;
+        }
+    }
+    PathBuf::from(".")
+}
+
 fn native_pick_open_file() -> Result<Option<PathBuf>, String> {
     #[cfg(target_os = "linux")]
     {
+        let default_dir = linux_default_dialog_dir();
+        let default_dir_arg = format!("{}/", default_dir.display());
+        let zenity_filename_arg = format!("--filename={default_dir_arg}");
         if let Ok(out) = std::process::Command::new("zenity")
-            .args(["--file-selection", "--title=Select File to Attach"])
+            .args([
+                "--file-selection",
+                "--title=Select File to Attach",
+                &zenity_filename_arg,
+            ])
             .output()
         {
             if out.status.success() {
@@ -573,7 +624,7 @@ fn native_pick_open_file() -> Result<Option<PathBuf>, String> {
             }
         }
         if let Ok(out) = std::process::Command::new("kdialog")
-            .args(["--getopenfilename", ".", "All files (*)"])
+            .args(["--getopenfilename", &default_dir_arg, "All files (*)"])
             .output()
         {
             if out.status.success() {
@@ -603,6 +654,7 @@ fn native_pick_open_file() -> Result<Option<PathBuf>, String> {
         let out = std::process::Command::new("powershell")
             .args([
                 "-NoProfile",
+                "-NonInteractive",
                 "-Command",
                 "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.OpenFileDialog; if($f.ShowDialog() -eq 'OK'){Write-Output $f.FileName}",
             ])
@@ -620,13 +672,15 @@ fn native_pick_save_file(suggested_name: &str) -> Result<Option<PathBuf>, String
     let safe = sanitize_filename(suggested_name);
     #[cfg(target_os = "linux")]
     {
+        let default_path = linux_default_dialog_dir().join(&safe);
+        let default_path_str = default_path.to_string_lossy().into_owned();
         if let Ok(out) = std::process::Command::new("zenity")
             .args([
                 "--file-selection",
                 "--save",
                 "--confirm-overwrite",
                 "--title=Save Encrypted File",
-                &format!("--filename={safe}"),
+                &format!("--filename={default_path_str}"),
             ])
             .output()
         {
@@ -639,7 +693,7 @@ fn native_pick_save_file(suggested_name: &str) -> Result<Option<PathBuf>, String
             }
         }
         if let Ok(out) = std::process::Command::new("kdialog")
-            .args(["--getsavefilename", &safe])
+            .args(["--getsavefilename", &default_path_str])
             .output()
         {
             if out.status.success() {
@@ -654,10 +708,9 @@ fn native_pick_save_file(suggested_name: &str) -> Result<Option<PathBuf>, String
     }
     #[cfg(target_os = "macos")]
     {
-        let escaped = safe.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!("POSIX path of (choose file name default name \"{escaped}\")");
         let out = std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args(["-e", MACOS_SAVE_SCRIPT])
+            .env("CF_SUGGESTED_NAME", &safe)
             .output()
             .map_err(|e| format!("Failed opening save dialog: {e}"))?;
         if !out.status.success() {
@@ -668,12 +721,14 @@ fn native_pick_save_file(suggested_name: &str) -> Result<Option<PathBuf>, String
     }
     #[cfg(target_os = "windows")]
     {
-        let escaped = safe.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.SaveFileDialog; $f.FileName='{escaped}'; if($f.ShowDialog() -eq 'OK'){{Write-Output $f.FileName}}"
-        );
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_SAVE_SCRIPT,
+            ])
+            .env("CF_SUGGESTED_NAME", &safe)
             .output()
             .map_err(|e| format!("Failed opening save dialog: {e}"))?;
         if !out.status.success() {
@@ -1161,5 +1216,33 @@ mod tests {
         assert!(read_approved_chunk_blocking(&state, &picked.token, 0, 1024).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_filename_strips_shell_and_smart_quotes_and_bidi() {
+        for payload in [
+            "a\u{2019};calc;\u{2019}.txt",
+            "a\u{2018}+$(calc)+\u{2018}.txt",
+            "a\u{201A};calc;\u{201B}.txt",
+            "a\u{201C}b\u{201D}c\u{201E}d\u{201F}.txt",
+            "a'$(calc)'.txt",
+            "a`id`.txt",
+            "hi\u{202E}\u{200B}\u{0007}file.txt",
+        ] {
+            let cleaned = sanitize_filename(payload);
+            assert!(!cleaned.is_empty());
+            assert!(
+                !cleaned.chars().any(|c| matches!(
+                    c,
+                    '\'' | '`' | '$' | '\u{2018}'..='\u{201F}' | '\u{202E}' | '\u{200B}' | '\u{0007}'
+                )),
+                "Unsafe character survived in {cleaned:?} from {payload:?}"
+            );
+        }
+        assert_eq!(sanitize_filename("a\u{2019};calc;\u{2019}.txt"), "a;calc;.txt");
+        assert_eq!(sanitize_filename("a\u{2018}+$(calc)+\u{2018}.txt"), "a+(calc)+.txt");
+        assert!(WINDOWS_SAVE_SCRIPT.contains("$env:CF_SUGGESTED_NAME"));
+        assert!(!WINDOWS_SAVE_SCRIPT.contains("'{"));
+        assert!(MACOS_SAVE_SCRIPT.contains(r#"system attribute "CF_SUGGESTED_NAME""#));
     }
 }

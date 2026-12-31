@@ -600,6 +600,19 @@ export async function decryptCustomEmojiImpl(this: PortableClientThis, params: {
   return this.crypto.aeadDecrypt(fek, blobNonce, blobCt, blobAad);
 }
 
+async function fetchChannelKeysRateLimited(
+  client: PortableClientThis,
+  channelId: string,
+  verifyTofu = true,
+): Promise<DeviceKey[]> {
+  const cid = channelId.trim().toLowerCase();
+  const lastTs = client.channelKeyFetchTs.get(cid);
+  if (lastTs !== undefined && Date.now() - lastTs < client.channelKeyRefreshCooldownMs) {
+    return [];
+  }
+  return client.getChannelKeys(channelId, verifyTofu);
+}
+
 export async function getChannelKeysImpl(this: PortableClientThis, 
     channelId: string,
     verifyTofu = true,
@@ -711,7 +724,7 @@ export async function fetchAndUnwrapEnvelopesImpl(this: PortableClientThis, chan
     const senderDev = String(r.sender_device_id).toLowerCase();
     let dk = this.deviceKeyCache.get(senderDev);
     if (!dk) {
-      const keys = await this.getChannelKeys(channelId, true);
+      const keys = await fetchChannelKeysRateLimited(this, channelId, true);
       dk = keys.find((k: any) => k.device_id.toLowerCase() === senderDev);
     }
     if (!dk) continue;
@@ -1224,7 +1237,7 @@ export async function decryptMessagePayloadImpl(this: PortableClientThis,
 
   let dk = hasSig || deniableAccepted ? this.deviceKeyCache.get(senderDeviceId.toLowerCase()) : undefined;
   if ((hasSig || deniableAccepted) && !dk) {
-    const keys = await this.getChannelKeys(channelId, true);
+    const keys = await fetchChannelKeysRateLimited(this, channelId, true);
     dk = keys.find((k: any) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
   }
   if ((hasSig || deniableAccepted) && !dk && requireValidSignature) {
@@ -1694,7 +1707,7 @@ export async function applyTreekemCommitEventImpl(this: PortableClientThis,
     if (!senderDeviceId) continue;
     let senderKey = this.deviceKeyCache.get(senderDeviceId);
     if (!senderKey) {
-      const keys = await this.getChannelKeys(normCid, true);
+      const keys = await fetchChannelKeysRateLimited(this, normCid, true);
       senderKey = keys.find((k: any) => k.device_id.toLowerCase() === senderDeviceId);
     }
     if (!senderKey) continue;

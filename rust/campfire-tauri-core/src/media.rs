@@ -117,6 +117,7 @@ struct LiveKitFfiProbeResult {
 
 struct AppAudioCaptureHandle {
     stop_flag: Arc<AtomicBool>,
+    done_flag: Arc<AtomicBool>,
     child: Arc<Mutex<Option<std::process::Child>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -131,7 +132,15 @@ impl AppAudioCaptureHandle {
             }
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !self.done_flag.load(Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if self.done_flag.load(Ordering::Acquire) {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -978,8 +987,10 @@ fn start_linux_app_audio_capture(
         .ok_or_else(|| "Failed to attach stdout pipe to pw-record".to_string())?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::new(AtomicBool::new(false));
     let child_arc = Arc::new(Mutex::new(Some(child)));
     let thread_stop = Arc::clone(&stop_flag);
+    let thread_done = Arc::clone(&done_flag);
     let thread_child = Arc::clone(&child_arc);
     let target_label = resolved_target;
 
@@ -1015,6 +1026,7 @@ fn start_linux_app_audio_capture(
                     let _ = c.wait();
                 }
             }
+            thread_done.store(true, Ordering::Release);
         })
         .map_err(|e| {
             if let Ok(mut guard) = child_arc.lock() {
@@ -1029,12 +1041,14 @@ fn start_linux_app_audio_capture(
     if let Ok(mut guard) = inner.capture.lock() {
         *guard = Some(AppAudioCaptureHandle {
             stop_flag,
+            done_flag,
             child: child_arc,
             thread: Some(thread),
         });
     } else {
         let handle = AppAudioCaptureHandle {
             stop_flag,
+            done_flag,
             child: child_arc,
             thread: Some(thread),
         };
@@ -1218,11 +1232,15 @@ fn platform_capabilities(probe: LiveKitFfiProbeResult) -> NativeMediaCapabilitie
 #[tauri::command]
 pub async fn media_native_capabilities(
     window: tauri::WebviewWindow,
-    state: State<'_, NativeMediaState>,
+    _state: State<'_, NativeMediaState>,
 ) -> Result<NativeMediaCapabilitiesDto, String> {
     crate::require_main_window(&window)?;
-    let inner = Arc::clone(&state.inner);
-    tokio::task::spawn_blocking(move || platform_capabilities(get_or_probe_livekit_ffi(&inner)))
+    let probe = LiveKitFfiProbeResult {
+        available: false,
+        path: None,
+        error: Some("Native liblivekit_ffi transport is disabled; using JS LiveKit transport".into()),
+    };
+    tokio::task::spawn_blocking(move || platform_capabilities(probe))
         .await
         .map_err(|e| format!("Failed to probe native media capabilities: {e}"))
 }

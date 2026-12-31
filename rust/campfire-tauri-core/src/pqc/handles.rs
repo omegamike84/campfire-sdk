@@ -14,12 +14,15 @@ use super::primitives::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const CFKH_MAGIC: [u8; 8] = *b"CFKHv1\0\0";
 pub const CFKH_HANDLE_LEN: usize = 24;
 const MAX_KEY_HANDLES: usize = 65536;
+const VAULT_EXPORT_CEREMONY_BUDGET: u8 = 2;
+const VAULT_EXPORT_CEREMONY_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub enum StoredSecretKey {
@@ -34,7 +37,8 @@ pub enum StoredSecretKey {
 
 struct HandleEntry {
     key: StoredSecretKey,
-    vault_exportable: bool,
+    vault_export_budget: u8,
+    vault_export_expires_at: Option<Instant>,
 }
 
 impl StoredSecretKey {
@@ -108,14 +112,16 @@ impl KeyHandleRegistry {
             .write()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
         // Deduplicate identical secret material to avoid exhausting MAX_KEY_HANDLES on re-seal.
-        // Upgrade vault_exportable when proven by vault unwrap (`seal_vault_json`).
+        // Refresh ceremony-bounded vault export lease when explicitly proven by keygen or vault unwrap.
         for (existing_id, existing) in map.iter_mut() {
             if existing.key.same_kind(&key)
                 && existing.key.as_bytes().len() == key.as_bytes().len()
                 && bool::from(existing.key.as_bytes().ct_eq(key.as_bytes()))
             {
-                if vault_exportable && !existing.vault_exportable {
-                    existing.vault_exportable = true;
+                if vault_exportable {
+                    existing.vault_export_budget = VAULT_EXPORT_CEREMONY_BUDGET;
+                    existing.vault_export_expires_at =
+                        Some(Instant::now() + VAULT_EXPORT_CEREMONY_TTL);
                 }
                 return Ok(encode_handle(existing_id));
             }
@@ -126,7 +132,22 @@ impl KeyHandleRegistry {
         let raw_id = random_bytes_vec(16)?;
         let mut id = [0u8; 16];
         id.copy_from_slice(&raw_id);
-        map.insert(id, HandleEntry { key, vault_exportable });
+        let (vault_export_budget, vault_export_expires_at) = if vault_exportable {
+            (
+                VAULT_EXPORT_CEREMONY_BUDGET,
+                Some(Instant::now() + VAULT_EXPORT_CEREMONY_TTL),
+            )
+        } else {
+            (0, None)
+        };
+        map.insert(
+            id,
+            HandleEntry {
+                key,
+                vault_export_budget,
+                vault_export_expires_at,
+            },
+        );
         Ok(encode_handle(&id))
     }
 
@@ -474,20 +495,29 @@ impl KeyHandleRegistry {
             return Ok(decoded);
         }
         let id = extract_handle_id(&decoded)?;
-        let map = self
+        let mut map = self
             .inner
-            .read()
+            .write()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
-            Some(HandleEntry {
-                key: StoredSecretKey::SigPrivate(v),
-                vault_exportable: true,
-            }) => Ok(Zeroizing::new(v.clone())),
-            Some(HandleEntry {
-                key: StoredSecretKey::SigPrivate(_),
-                vault_exportable: false,
-            }) => Err("Signing key handle is not exportable to vault".into()),
-            Some(_) => Err("Key handle kind mismatch: expected signing private key".into()),
+        let now = Instant::now();
+        match map.get_mut(&id) {
+            Some(entry) => match &entry.key {
+                StoredSecretKey::SigPrivate(v) => {
+                    let lease_valid = entry.vault_export_budget > 0
+                        && entry.vault_export_expires_at.is_some_and(|exp| now <= exp);
+                    if !lease_valid {
+                        entry.vault_export_budget = 0;
+                        entry.vault_export_expires_at = None;
+                        return Err("Signing key handle is not exportable to vault".into());
+                    }
+                    entry.vault_export_budget -= 1;
+                    if entry.vault_export_budget == 0 {
+                        entry.vault_export_expires_at = None;
+                    }
+                    Ok(Zeroizing::new(v.clone()))
+                }
+                _ => Err("Key handle kind mismatch: expected signing private key".into()),
+            },
             None => Err("Unknown or released signing key handle".into()),
         }
     }
@@ -498,21 +528,48 @@ impl KeyHandleRegistry {
             return Ok(decoded);
         }
         let id = extract_handle_id(&decoded)?;
-        let map = self
+        let mut map = self
             .inner
-            .read()
+            .write()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
-            Some(HandleEntry {
-                key: StoredSecretKey::KemPrivate(v),
-                vault_exportable: true,
-            }) => Ok(Zeroizing::new(v.clone())),
-            Some(HandleEntry {
-                key: StoredSecretKey::KemPrivate(_),
-                vault_exportable: false,
-            }) => Err("KEM key handle is not exportable to vault".into()),
-            Some(_) => Err("Key handle kind mismatch: expected KEM private key".into()),
+        let now = Instant::now();
+        match map.get_mut(&id) {
+            Some(entry) => match &entry.key {
+                StoredSecretKey::KemPrivate(v) => {
+                    let lease_valid = entry.vault_export_budget > 0
+                        && entry.vault_export_expires_at.is_some_and(|exp| now <= exp);
+                    if !lease_valid {
+                        entry.vault_export_budget = 0;
+                        entry.vault_export_expires_at = None;
+                        return Err("KEM key handle is not exportable to vault".into());
+                    }
+                    entry.vault_export_budget -= 1;
+                    if entry.vault_export_budget == 0 {
+                        entry.vault_export_expires_at = None;
+                    }
+                    Ok(Zeroizing::new(v.clone()))
+                }
+                _ => Err("Key handle kind mismatch: expected KEM private key".into()),
+            },
             None => Err("Unknown or released KEM key handle".into()),
+        }
+    }
+
+    fn revoke_vault_export_for_b64(&self, b64: &str) {
+        let Ok(decoded) = b64_dec_secret(b64, HYBRID_KEM_PRIV_LEN + 64) else {
+            return;
+        };
+        if !is_handle_bytes(&decoded) {
+            return;
+        }
+        let Ok(id) = extract_handle_id(&decoded) else {
+            return;
+        };
+        if let Ok(mut map) = self.inner.write() {
+            if let Some(entry) = map.get_mut(&id) {
+                entry.vault_export_budget = 0;
+                entry.vault_export_expires_at = None;
+            }
         }
     }
 
@@ -694,12 +751,14 @@ impl KeyHandleRegistry {
             if let Some(sig_s) = obj.get("ik_sig_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !sig_s.is_empty() && is_handle_b64(&sig_s) {
                     let real = self.resolve_sig_priv_b64(&sig_s, HYBRID_SIG_PRIV_LEN + 64)?;
+                    self.revoke_vault_export_for_b64(&sig_s);
                     obj.insert("ik_sig_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
                 }
             }
             if let Some(kem_s) = obj.get("dk_kem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !kem_s.is_empty() && is_handle_b64(&kem_s) {
                     let real = self.resolve_kem_priv_b64(&kem_s, HYBRID_KEM_PRIV_LEN + 64)?;
+                    self.revoke_vault_export_for_b64(&kem_s);
                     obj.insert("dk_kem_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
                 }
             }
@@ -840,5 +899,54 @@ impl KeyHandleRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_export_ceremony_lease_allows_two_wraps_and_revokes_on_persist() {
+        let reg = KeyHandleRegistry::default();
+        let sig_raw = vec![0x11u8; 64];
+        let kem_raw = vec![0x22u8; 96];
+
+        // Startup-sealed account handles must NOT be vault-exportable.
+        let acct_json = serde_json::json!({
+            "ik_sig_priv_b64": b64_enc(&sig_raw),
+            "dk_kem_priv_b64": b64_enc(&kem_raw),
+        })
+        .to_string();
+        let sealed_acct = reg.seal_account_payload_json(&acct_json).unwrap();
+        assert!(reg.unseal_vault_json(sealed_acct.as_bytes()).is_err());
+
+        // Freshly generated / unwrapped vault handles grant a 2-wrap ceremony budget.
+        let reg_fresh = KeyHandleRegistry::default();
+        let sig_h = b64_enc(&reg_fresh.insert_sig_priv(sig_raw.clone()).unwrap());
+        let kem_h = b64_enc(&reg_fresh.insert_kem_priv(kem_raw.clone()).unwrap());
+        let vault_json = serde_json::to_vec(&serde_json::json!({
+            "ik_sig_priv_b64": sig_h,
+            "dk_kem_priv_b64": kem_h,
+        }))
+        .unwrap();
+        assert!(reg_fresh.unseal_vault_json(&vault_json).is_ok()); // password wrap
+        assert!(reg_fresh.unseal_vault_json(&vault_json).is_ok()); // recovery wrap
+        assert!(reg_fresh.unseal_vault_json(&vault_json).is_err()); // 3rd wrap rejected
+
+        // Persisting the account after 1 wrap immediately revokes the remaining lease.
+        let reg_persist = KeyHandleRegistry::default();
+        let sig_h2 = b64_enc(&reg_persist.insert_sig_priv(sig_raw).unwrap());
+        let kem_h2 = b64_enc(&reg_persist.insert_kem_priv(kem_raw).unwrap());
+        let vault_json2 = serde_json::to_vec(&serde_json::json!({
+            "ik_sig_priv_b64": sig_h2,
+            "dk_kem_priv_b64": kem_h2,
+        }))
+        .unwrap();
+        assert!(reg_persist.unseal_vault_json(&vault_json2).is_ok());
+        assert!(reg_persist
+            .unseal_account_payload_json(&String::from_utf8(vault_json2.clone()).unwrap())
+            .is_ok());
+        assert!(reg_persist.unseal_vault_json(&vault_json2).is_err());
     }
 }

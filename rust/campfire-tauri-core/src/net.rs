@@ -27,6 +27,30 @@ use zeroize::Zeroizing;
 const MAX_DEFAULT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_KEYS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATTACHMENT_PLAINTEXT_BYTES: usize = 60 * 1024 * 1024;
+const WS_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
+
+fn annotate_tls_error(prefix: &str, err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let is_tls_version_issue = lower.contains("protocol version")
+        || lower.contains("peerincompatible")
+        || lower.contains("tls12")
+        || lower.contains("inappropriatefallback")
+        || lower.contains("handshake failure")
+        || lower.contains("invalid message");
+    if is_tls_version_issue {
+        format!(
+            "{prefix}: {raw} (Hint: Campfire requires TLS 1.3; ensure your server or reverse proxy enables TLS 1.3)"
+        )
+    } else {
+        format!("{prefix}: {raw}")
+    }
+}
 // Headroom for one full 64 KiB cf_pad_v1 block plus 16-byte AES-256-GCM tag.
 const MAX_ATTACHMENT_RESPONSE_BYTES: usize = MAX_ATTACHMENT_PLAINTEXT_BYTES + 65_536 + 16;
 const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
@@ -317,10 +341,12 @@ pub(crate) async fn resolve_and_validate_addrs(url: &Url) -> Result<Vec<std::net
         }
         None => return Err("WebSocket URL missing host".into()),
     };
-    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str.as_str(), port))
-        .await
-        .map_err(|e| format!("DNS lookup failed: {e}"))?
-        .collect();
+    let resolved: Vec<std::net::SocketAddr> =
+        tokio::time::timeout(WS_DNS_TIMEOUT, tokio::net::lookup_host((host_str.as_str(), port)))
+            .await
+            .map_err(|_| "DNS lookup timed out".to_string())?
+            .map_err(|e| format!("DNS lookup failed: {e}"))?
+            .collect();
     if resolved.is_empty() {
         return Err("No safe IP addresses resolved".into());
     }
@@ -351,25 +377,30 @@ pub(crate) async fn connect_ws_safe(
     let mut last_err = None;
     let mut connected = None;
     for addr in addrs {
-        match tokio::net::TcpStream::connect(addr).await {
-            Ok(stream) => {
+        match tokio::time::timeout(WS_TCP_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr))
+            .await
+        {
+            Ok(Ok(stream)) => {
                 connected = Some(stream);
                 break;
             }
-            Err(e) => last_err = Some(e),
+            Ok(Err(e)) => last_err = Some(e.to_string()),
+            Err(_) => last_err = Some("connection timed out".to_string()),
         }
     }
     let stream = connected.ok_or_else(|| {
         format!(
             "TCP connect failed: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "no reachable address".into())
+            last_err.unwrap_or_else(|| "no reachable address".into())
         )
     })?;
-    tokio_tungstenite::client_async_tls_with_config(url.as_str(), stream, config, connector)
-        .await
-        .map_err(|e| format!("WebSocket connect failed: {e}"))
+    tokio::time::timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::client_async_tls_with_config(url.as_str(), stream, config, connector),
+    )
+    .await
+    .map_err(|_| "WebSocket TLS/handshake timed out".to_string())?
+    .map_err(|e| annotate_tls_error("WebSocket connect failed", e))
 }
 
 impl NetState {
@@ -388,9 +419,8 @@ impl NetState {
     }
 
     async fn get_http_client(&self, origin: &str) -> Result<reqwest::Client, String> {
-        let mut clients = self.http_clients.lock().await;
-        if let Some(c) = clients.get(origin) {
-            return Ok(c.clone());
+        if let Some(c) = self.http_clients.lock().await.get(origin).cloned() {
+            return Ok(c);
         }
         let ca_pem = self.ca_pems.lock().await.get(origin).cloned();
         let tls_cfg = build_rustls_client_config(ca_pem.as_deref())?;
@@ -401,8 +431,11 @@ impl NetState {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
-        clients.insert(origin.to_string(), client.clone());
-        Ok(client)
+        let mut clients = self.http_clients.lock().await;
+        Ok(clients
+            .entry(origin.to_string())
+            .or_insert_with(|| client.clone())
+            .clone())
     }
 }
 
@@ -626,7 +659,7 @@ pub async fn net_http_request(
     let mut resp = builder
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| annotate_tls_error("HTTP request failed", e))?;
     let status = resp.status().as_u16();
     let mut headers_out = HashMap::new();
     for (k, v) in resp.headers() {
@@ -1139,13 +1172,37 @@ pub async fn net_ws_connect(
         let (mut write, mut read) = ws_stream.split();
         let mut close_code = None;
         let mut close_reason = None;
+        let mut last_rx = tokio::time::Instant::now();
+        let mut ping_tick = tokio::time::interval(WS_PING_INTERVAL);
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_tick.tick().await;
 
         loop {
             tokio::select! {
+                _ = ping_tick.tick() => {
+                    if last_rx.elapsed() >= WS_IDLE_TIMEOUT {
+                        close_code = Some(1006);
+                        close_reason = Some("idle_timeout".into());
+                        break;
+                    }
+                    if !matches!(
+                        tokio::time::timeout(WS_WRITE_TIMEOUT, write.send(WsMessage::Ping(Vec::new().into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        close_code = Some(1006);
+                        close_reason = Some("ping_send_failed".into());
+                        break;
+                    }
+                }
                 cmd = rx.recv() => {
                     match cmd {
                         Some(WsCommand::SendText(txt)) => {
-                            if write.send(WsMessage::Text(txt.into())).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(WS_WRITE_TIMEOUT, write.send(WsMessage::Text(txt.into()))).await,
+                                Ok(Ok(()))
+                            ) {
+                                close_code = Some(1006);
+                                close_reason = Some("write_failed".into());
                                 break;
                             }
                         }
@@ -1156,7 +1213,7 @@ pub async fn net_ws_connect(
                                     .unwrap_or(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal),
                                 reason: reason.unwrap_or_default().into(),
                             };
-                            let _ = write.send(WsMessage::Close(Some(frame))).await;
+                            let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, write.send(WsMessage::Close(Some(frame)))).await;
                             break;
                         }
                         None => break,
@@ -1165,6 +1222,7 @@ pub async fn net_ws_connect(
                 msg = read.next() => {
                     match msg {
                         Some(Ok(WsMessage::Text(txt))) => {
+                            last_rx = tokio::time::Instant::now();
                             if txt.len() > MAX_WS_FRAME_BYTES {
                                 close_code = Some(1009);
                                 close_reason = Some("Message too big".into());
@@ -1188,7 +1246,7 @@ pub async fn net_ws_connect(
                                 code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Unsupported,
                                 reason: "Binary frames not supported".into(),
                             };
-                            let _ = write.send(WsMessage::Close(Some(frame))).await;
+                            let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, write.send(WsMessage::Close(Some(frame)))).await;
                             break;
                         }
                         Some(Ok(WsMessage::Close(frame))) => {
@@ -1199,16 +1257,19 @@ pub async fn net_ws_connect(
                             break;
                         }
                         Some(Ok(WsMessage::Ping(payload))) => {
-                            let _ = write.send(WsMessage::Pong(payload)).await;
+                            last_rx = tokio::time::Instant::now();
+                            let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, write.send(WsMessage::Pong(payload))).await;
                         }
-                        Some(Ok(_)) => {}
+                        Some(Ok(_)) => {
+                            last_rx = tokio::time::Instant::now();
+                        }
                         Some(Err(e)) => {
                             let _ = app.emit_to(
                                 "main",
                                 "net-ws-error",
                                 WsEventPayload {
                                     conn_id: cid.clone(),
-                                    data: Some(format!("WebSocket error: {e}")),
+                                    data: Some(annotate_tls_error("WebSocket error", e)),
                                     code: None,
                                     reason: None,
                                 },
@@ -1506,5 +1567,15 @@ mod tests {
         let addrs = resolve_and_validate_addrs(&ok_loopback).await.unwrap();
         assert_eq!(addrs.len(), 1);
         assert_eq!(addrs[0].port(), 8080);
+    }
+
+    #[test]
+    fn annotate_tls_error_adds_tls13_hint_when_appropriate() {
+        let hinted = annotate_tls_error("HTTP request failed", "peer sent TLS alert: Protocol Version");
+        assert!(hinted.contains("requires TLS 1.3"));
+        let hinted2 = annotate_tls_error("WS", "PeerIncompatible(Tls12NotOffered)");
+        assert!(hinted2.contains("requires TLS 1.3"));
+        let plain = annotate_tls_error("HTTP request failed", "connection refused");
+        assert!(!plain.contains("requires TLS 1.3"));
     }
 }

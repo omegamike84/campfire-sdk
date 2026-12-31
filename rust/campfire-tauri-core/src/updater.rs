@@ -16,7 +16,7 @@ use sha2::{Digest, Sha384};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
-use tauri::State;
+use tauri::{Manager, State};
 use url::Url;
 
 pub const RELEASE_MANIFEST_SIG_DOMAIN: &[u8] = b"campfire-desktop-release-v1|";
@@ -359,9 +359,10 @@ pub fn current_platform_slug() -> &'static str {
 pub async fn updater_check_update(
     window: tauri::WebviewWindow,
     manifest_url: Option<String>,
-    current_version: String,
+    _current_version: Option<String>,
 ) -> Result<UpdateCheckResultDto, String> {
     crate::require_main_window(&window)?;
+    let current_version = window.app_handle().package_info().version.to_string();
     let _ = parse_semver(&current_version)?;
 
     let Some(pub_b64) = DEFAULT_RELEASE_SIGNING_PUB_B64
@@ -462,10 +463,11 @@ pub async fn updater_download_and_verify_release(
     window: tauri::WebviewWindow,
     paths: State<'_, ApprovedFilePathsState>,
     manifest_url: Option<String>,
-    current_version: String,
+    _current_version: Option<String>,
     save_token: String,
 ) -> Result<DownloadReleaseResultDto, String> {
     crate::require_main_window(&window)?;
+    let current_version = window.app_handle().package_info().version.to_string();
     let _ = parse_semver(&current_version)?;
 
     let pub_b64 = DEFAULT_RELEASE_SIGNING_PUB_B64
@@ -663,6 +665,15 @@ mod tests {
             1024,
         );
         assert!(verify_signed_release_manifest(&old_json, &old_pub, "0.1.0", "linux-x86_64").is_err());
+
+        // Even a validly signed older release (e.g. 0.1.5) is rejected against authoritative 0.2.0.
+        let (older_json, older_pub) = make_signed_manifest(
+            "0.1.5",
+            "https://releases.campfire.example/desktop-0.1.5.AppImage",
+            1024,
+        );
+        assert!(verify_signed_release_manifest(&older_json, &older_pub, "0.2.0", "linux-x86_64").is_err());
+        assert!(!is_newer_semver("0.1.5", "0.2.0").unwrap());
     }
 
     #[test]
