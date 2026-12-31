@@ -39,6 +39,7 @@ hmac = "0.12"
 sha2 = "0.10"
 argon2 = "0.5"
 subtle = "2"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["tokio"] }

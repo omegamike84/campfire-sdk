@@ -3,7 +3,7 @@
 //! Eliminates WebView CORS restrictions and enables per-server custom CA PEM
 //! trust for LAN / Tailscale `tls internal` Campfire deployments.
 
-use crate::fs_stream::{pick_save_destination_for_rust, write_bytes_atomic, ApprovedFilePathsState};
+use crate::fs_stream::{pick_save_file_async, write_bytes_atomic, ApprovedFilePathsState};
 use crate::pqc::{
     aead_decrypt, aead_encrypt, build_attachment_aad, pad_attachment_payload, random_bytes_vec,
     sha384_bytes, unpad_attachment_payload, AES256GCM_KEY_LEN, AES256GCM_NONCE_LEN,
@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tauri::{AppHandle, Emitter, State};
+use tauri::State;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::{Host, Url};
@@ -100,22 +100,68 @@ impl Default for NetState {
     }
 }
 
-#[derive(Deserialize)]
-pub struct HttpRequestDto {
+const MAX_HTTP_META_BYTES: usize = 128 * 1024;
+
+#[derive(Deserialize, Serialize)]
+pub struct HttpRequestMetaDto {
     pub method: String,
     pub url: String,
     #[serde(default)]
     pub headers: HashMap<String, String>,
-    pub body_b64: Option<String>,
     pub max_response_bytes: Option<usize>,
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Serialize)]
-pub struct HttpResponseDto {
+#[derive(Deserialize, Serialize)]
+pub struct HttpResponseMetaDto {
     pub status: u16,
     pub headers: HashMap<String, String>,
-    pub body_b64: String,
+}
+
+/// Decode a binary `net_http_request` frame: `[u32_be meta_len][UTF-8 JSON meta][raw body]`.
+pub fn decode_http_request_frame(raw: &[u8]) -> Result<(HttpRequestMetaDto, Vec<u8>), String> {
+    if raw.len() < 4 {
+        return Err("Binary HTTP request frame truncated (missing meta length)".into());
+    }
+    let meta_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if meta_len == 0 || meta_len > MAX_HTTP_META_BYTES {
+        return Err(format!("HTTP request metadata length ({meta_len}) out of bounds"));
+    }
+    let body_start = 4usize
+        .checked_add(meta_len)
+        .ok_or_else(|| "HTTP request metadata length overflow".to_string())?;
+    if body_start > raw.len() {
+        return Err("Binary HTTP request frame truncated (incomplete metadata)".into());
+    }
+    let body_len = raw.len() - body_start;
+    if body_len > MAX_ATTACHMENT_RESPONSE_BYTES {
+        return Err(format!(
+            "HTTP request body exceeded {MAX_ATTACHMENT_RESPONSE_BYTES} byte cap"
+        ));
+    }
+    let meta: HttpRequestMetaDto = serde_json::from_slice(&raw[4..body_start])
+        .map_err(|e| format!("Invalid HTTP request metadata JSON: {e}"))?;
+    Ok((meta, raw[body_start..].to_vec()))
+}
+
+/// Encode a binary `net_http_request` response frame: `[u32_be meta_len][UTF-8 JSON meta][raw body]`.
+pub fn encode_http_response_frame(
+    status: u16,
+    headers: HashMap<String, String>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    let meta_bytes = serde_json::to_vec(&HttpResponseMetaDto { status, headers })
+        .map_err(|e| format!("Failed serializing HTTP response metadata: {e}"))?;
+    if meta_bytes.len() > MAX_HTTP_META_BYTES * 2 {
+        return Err("HTTP response metadata exceeded cap".into());
+    }
+    let meta_len = u32::try_from(meta_bytes.len())
+        .map_err(|_| "HTTP response metadata length overflow".to_string())?;
+    let mut out = Vec::with_capacity(4 + meta_bytes.len() + body.len());
+    out.extend_from_slice(&meta_len.to_be_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(body);
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,11 +199,15 @@ pub struct StreamedDownloadParamsDto {
 }
 
 #[derive(Clone, Serialize)]
-struct WsEventPayload {
-    conn_id: String,
-    data: Option<String>,
-    code: Option<u16>,
-    reason: Option<String>,
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum WsChannelEvent {
+    Open,
+    Message { data: String },
+    Error { message: String },
+    Close {
+        code: Option<u16>,
+        reason: Option<String>,
+    },
 }
 
 fn origin_key(url_str: &str) -> Result<String, String> {
@@ -606,13 +656,21 @@ pub async fn net_set_server_ca_pem(
     Ok(())
 }
 
+/// Zero-Base64 binary IPC HTTP request bridge.
+/// Wire format (request & response): `[u32_be meta_len][UTF-8 JSON meta][raw body bytes]`.
 #[tauri::command]
 pub async fn net_http_request(
     window: tauri::WebviewWindow,
     state: State<'_, NetState>,
-    req: HttpRequestDto,
-) -> Result<HttpResponseDto, String> {
+    req_ipc: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, String> {
     crate::require_main_window(&window)?;
+    let (req, body_bytes_in) = match req_ipc.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => decode_http_request_frame(bytes)?,
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("net_http_request requires raw binary IPC frame".into());
+        }
+    };
     let origin = state.validate_registered_origin(&req.url).await?;
     let client = state.get_http_client(&origin).await?;
     let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes())
@@ -630,25 +688,8 @@ pub async fn net_http_request(
         validate_header_no_crlf(v, k)?;
         builder = builder.header(k.as_str(), v.as_str());
     }
-    if let Some(b64) = &req.body_b64 {
-        let trimmed = b64.trim();
-        let max_b64_len = (MAX_ATTACHMENT_RESPONSE_BYTES / 3)
-            .saturating_add(2)
-            .saturating_mul(4);
-        if trimmed.len() > max_b64_len {
-            return Err(format!(
-                "HTTP request body exceeded {MAX_ATTACHMENT_RESPONSE_BYTES} byte cap"
-            ));
-        }
-        let bytes = B64
-            .decode(trimmed)
-            .map_err(|e| format!("Invalid request body base64: {e}"))?;
-        if bytes.len() > MAX_ATTACHMENT_RESPONSE_BYTES {
-            return Err(format!(
-                "HTTP request body exceeded {MAX_ATTACHMENT_RESPONSE_BYTES} byte cap"
-            ));
-        }
-        builder = builder.body(bytes);
+    if !body_bytes_in.is_empty() {
+        builder = builder.body(body_bytes_in);
     }
 
     let max_cap = req
@@ -680,11 +721,8 @@ pub async fn net_http_request(
         body_bytes.extend_from_slice(&chunk);
     }
 
-    Ok(HttpResponseDto {
-        status,
-        headers: headers_out,
-        body_b64: B64.encode(&body_bytes),
-    })
+    let frame = encode_http_response_frame(status, headers_out, &body_bytes)?;
+    Ok(tauri::ipc::Response::new(frame))
 }
 
 /// Zero-Base64 binary IPC command: encrypts raw plaintext bytes in Rust (`cf_pad_v1` + AES-256-GCM)
@@ -1024,17 +1062,13 @@ pub async fn net_download_and_decrypt_attachment_to_path(
         .unwrap_or_else(|| "attachment.bin".into());
     let save_token = params.save_token.clone();
 
-    let dest_path = tokio::task::spawn_blocking(move || -> Result<Option<std::path::PathBuf>, String> {
-        if let Some(tok) = save_token.filter(|s| !s.trim().is_empty()) {
-            Ok(Some(paths_clone.resolve_write(&tok, true)?.path))
-        } else {
-            pick_save_destination_for_rust(&suggested)
+    let dest_path = if let Some(tok) = save_token.filter(|s| !s.trim().is_empty()) {
+        paths_clone.resolve_write(&tok, true)?.path
+    } else {
+        match pick_save_file_async(&window, &suggested).await {
+            Some(p) => p,
+            None => return Ok(None),
         }
-    })
-    .await
-    .map_err(|e| format!("Save dialog task failed: {e}"))??;
-    let Some(dest_path) = dest_path else {
-        return Ok(None);
     };
 
     let client = state.get_http_client(&origin).await?;
@@ -1099,10 +1133,10 @@ pub async fn net_download_and_decrypt_attachment_to_path(
 #[tauri::command]
 pub async fn net_ws_connect(
     window: tauri::WebviewWindow,
-    app: AppHandle,
     state: State<'_, NetState>,
     conn_id: String,
     url: String,
+    on_event: tauri::ipc::Channel<WsChannelEvent>,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
     let parsed = validate_ws_url(&url)?;
@@ -1134,40 +1168,16 @@ pub async fn net_ws_connect(
                     map.remove(&cid);
                 }
                 drop(map);
-                let _ = app.emit_to(
-                    "main",
-                    "net-ws-error",
-                    WsEventPayload {
-                        conn_id: cid.clone(),
-                        data: Some(e),
-                        code: None,
-                        reason: None,
-                    },
-                );
-                let _ = app.emit_to(
-                    "main",
-                    "net-ws-close",
-                    WsEventPayload {
-                        conn_id: cid,
-                        data: None,
-                        code: Some(1006),
-                        reason: Some("connect_failed".into()),
-                    },
-                );
+                let _ = on_event.send(WsChannelEvent::Error { message: e });
+                let _ = on_event.send(WsChannelEvent::Close {
+                    code: Some(1006),
+                    reason: Some("connect_failed".into()),
+                });
                 return;
             }
         };
 
-        let _ = app.emit_to(
-            "main",
-            "net-ws-open",
-            WsEventPayload {
-                conn_id: cid.clone(),
-                data: None,
-                code: None,
-                reason: None,
-            },
-        );
+        let _ = on_event.send(WsChannelEvent::Open);
 
         let (mut write, mut read) = ws_stream.split();
         let mut close_code = None;
@@ -1228,16 +1238,14 @@ pub async fn net_ws_connect(
                                 close_reason = Some("Message too big".into());
                                 break;
                             }
-                            let _ = app.emit_to(
-                                "main",
-                                "net-ws-message",
-                                WsEventPayload {
-                                    conn_id: cid.clone(),
-                                    data: Some(txt.to_string()),
-                                    code: None,
-                                    reason: None,
-                                },
-                            );
+                            if on_event
+                                .send(WsChannelEvent::Message {
+                                    data: txt.to_string(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Some(Ok(WsMessage::Binary(_))) => {
                             close_code = Some(1003);
@@ -1264,16 +1272,9 @@ pub async fn net_ws_connect(
                             last_rx = tokio::time::Instant::now();
                         }
                         Some(Err(e)) => {
-                            let _ = app.emit_to(
-                                "main",
-                                "net-ws-error",
-                                WsEventPayload {
-                                    conn_id: cid.clone(),
-                                    data: Some(annotate_tls_error("WebSocket error", e)),
-                                    code: None,
-                                    reason: None,
-                                },
-                            );
+                            let _ = on_event.send(WsChannelEvent::Error {
+                                message: annotate_tls_error("WebSocket error", e),
+                            });
                             break;
                         }
                         None => break,
@@ -1288,16 +1289,10 @@ pub async fn net_ws_connect(
         }
         drop(map);
 
-        let _ = app.emit_to(
-            "main",
-            "net-ws-close",
-            WsEventPayload {
-                conn_id: cid,
-                data: None,
-                code: close_code,
-                reason: close_reason,
-            },
-        );
+        let _ = on_event.send(WsChannelEvent::Close {
+            code: close_code,
+            reason: close_reason,
+        });
     });
 
     Ok(())
@@ -1577,5 +1572,47 @@ mod tests {
         assert!(hinted2.contains("requires TLS 1.3"));
         let plain = annotate_tls_error("HTTP request failed", "connection refused");
         assert!(!plain.contains("requires TLS 1.3"));
+    }
+
+    #[test]
+    fn binary_http_framing_round_trips_and_validates_bounds() {
+        // Empty body request.
+        let meta = serde_json::json!({
+            "method": "GET",
+            "url": "https://cf.example/api/v1/info",
+            "headers": {"accept": "application/json"},
+            "max_response_bytes": null,
+            "timeout_ms": 5000
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let mut req_frame = Vec::new();
+        req_frame.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+        req_frame.extend_from_slice(&meta_bytes);
+        let (decoded_meta, decoded_body) = decode_http_request_frame(&req_frame).unwrap();
+        assert_eq!(decoded_meta.method, "GET");
+        assert_eq!(decoded_meta.timeout_ms, Some(5000));
+        assert!(decoded_body.is_empty());
+
+        // Binary body request.
+        let payload = vec![0x00, 0xff, 0x13, 0x37, 0xab, 0xcd];
+        req_frame.extend_from_slice(&payload);
+        let (_, decoded_body2) = decode_http_request_frame(&req_frame).unwrap();
+        assert_eq!(decoded_body2, payload);
+
+        // Error bounds checks.
+        assert!(decode_http_request_frame(&[0, 1]).is_err());
+        assert!(decode_http_request_frame(&[0, 0, 0, 0]).is_err());
+        assert!(decode_http_request_frame(&((MAX_HTTP_META_BYTES + 1) as u32).to_be_bytes()).is_err());
+        assert!(decode_http_request_frame(&[0, 0, 0, 10, b'{']).is_err());
+
+        // Response frame round-trip.
+        let mut hdrs = HashMap::new();
+        hdrs.insert("content-type".to_string(), "application/octet-stream".to_string());
+        let resp_frame = encode_http_response_frame(201, hdrs, &payload).unwrap();
+        let r_len = u32::from_be_bytes([resp_frame[0], resp_frame[1], resp_frame[2], resp_frame[3]]) as usize;
+        let r_meta: HttpResponseMetaDto = serde_json::from_slice(&resp_frame[4..4 + r_len]).unwrap();
+        assert_eq!(r_meta.status, 201);
+        assert_eq!(r_meta.headers.get("content-type").map(String::as_str), Some("application/octet-stream"));
+        assert_eq!(&resp_frame[4 + r_len..], payload.as_slice());
     }
 }

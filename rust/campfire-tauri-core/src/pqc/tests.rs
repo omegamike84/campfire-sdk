@@ -827,6 +827,93 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
     }
 
     #[test]
+    fn batch_decrypt_messages_resolves_handles_per_epoch_and_isolates_errors() {
+        let reg = KeyHandleRegistry::new();
+        let cek1_raw = random_bytes_vec(AES256GCM_KEY_LEN).unwrap();
+        let cek2_raw = random_bytes_vec(AES256GCM_KEY_LEN).unwrap();
+        let cek1_h = b64_enc(&reg.insert_sym32(&cek1_raw).unwrap());
+        let cek2_h = b64_enc(&reg.insert_sym32(&cek2_raw).unwrap());
+
+        let make_item = |cek: &[u8], ch: &str, id: &str, ep: u64, pt: &[u8], tamper: bool| {
+            let nonce = random_bytes_vec(AES256GCM_NONCE_LEN).unwrap();
+            let k_obj = derive_obj_key(cek, &nonce, id).unwrap();
+            let aad = build_message_aad(ch, id, "alice", ep, None).unwrap();
+            let mut ct = aead_encrypt(&k_obj, &nonce, pt, &aad).unwrap();
+            if tamper {
+                let last = ct.len() - 1;
+                ct[last] ^= 0xff;
+            }
+            BatchDecryptItemDto {
+                channel_id: ch.to_string(),
+                obj_uuid: id.to_string(),
+                author_id: "alice".to_string(),
+                epoch: ep,
+                nonce_b64: b64_enc(&nonce),
+                ciphertext_b64: b64_enc(&ct),
+                reply_to_id: None,
+            }
+        };
+
+        let keys = vec![
+            BatchDecryptKeyEntryDto {
+                channel_id: "chan-a".into(),
+                epoch: 1,
+                cek_b64: cek1_h,
+            },
+            BatchDecryptKeyEntryDto {
+                channel_id: "chan-a".into(),
+                epoch: 2,
+                cek_b64: cek2_h,
+            },
+        ];
+        let items = vec![
+            make_item(&cek1_raw, "CHAN-A", "m1", 1, b"epoch-one-ok", false),
+            make_item(&cek2_raw, "chan-a", "m2", 2, b"epoch-two-tampered", true),
+            make_item(&cek2_raw, "chan-a", "m3", 2, b"epoch-two-ok", false),
+            make_item(&cek1_raw, "chan-a", "m4", 99, b"missing-key", false),
+        ];
+
+        let frame = batch_decrypt_messages_core(&reg, &keys, &items).unwrap();
+        let count = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        assert_eq!(count, 4);
+
+        let mut cursor = 4usize;
+        let mut decoded = Vec::with_capacity(count);
+        for _ in 0..count {
+            let status = frame[cursor];
+            let len = u32::from_be_bytes([
+                frame[cursor + 1],
+                frame[cursor + 2],
+                frame[cursor + 3],
+                frame[cursor + 4],
+            ]) as usize;
+            cursor += 5;
+            let bytes = frame[cursor..cursor + len].to_vec();
+            cursor += len;
+            decoded.push((status, bytes));
+        }
+        assert_eq!(cursor, frame.len());
+        assert_eq!(decoded[0].0, 1);
+        assert_eq!(decoded[0].1, b"epoch-one-ok");
+        assert_eq!(decoded[1].0, 0); // tampered item fails independently
+        assert_eq!(decoded[2].0, 1);
+        assert_eq!(decoded[2].1, b"epoch-two-ok");
+        assert_eq!(decoded[3].0, 0); // missing key fails independently
+
+        // Empty batch returns [0,0,0,0].
+        assert_eq!(
+            batch_decrypt_messages_core(&reg, &[], &[]).unwrap(),
+            vec![0, 0, 0, 0]
+        );
+
+        // Over-cap batch rejected.
+        let too_many: Vec<BatchDecryptItemDto> = std::iter::repeat_with(|| items[0].clone())
+            .take(MAX_BATCH_DECRYPT_ITEMS + 1)
+            .collect();
+        assert!(batch_decrypt_messages_core(&reg, &keys, &too_many).is_err());
+    }
+
+    #[test]
     fn legacy_empty_aad_fallback_is_disabled_by_default() {
         let key = random_bytes_vec(AES256GCM_KEY_LEN).unwrap();
         let nonce = random_bytes_vec(AES256GCM_NONCE_LEN).unwrap();

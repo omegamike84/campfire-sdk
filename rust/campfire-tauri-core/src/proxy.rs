@@ -12,26 +12,39 @@ use crate::net::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tauri::State;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use url::Url;
 
 const MAX_CONCURRENT_PROXY_CONNS: usize = 4;
+const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct ProxyState {
-    handles: Mutex<HashMap<String, JoinHandle<()>>>,
+    handles: StdMutex<HashMap<String, JoinHandle<()>>>,
 }
 
 impl Default for ProxyState {
     fn default() -> Self {
         Self {
-            handles: Mutex::new(HashMap::new()),
+            handles: StdMutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl ProxyState {
+    /// Abort all active loopback WSS proxy listeners (and their `JoinSet` child tasks).
+    pub fn stop_all(&self) {
+        if let Ok(mut map) = self.handles.lock() {
+            for (_, handle) in map.drain() {
+                handle.abort();
+            }
         }
     }
 }
@@ -109,6 +122,97 @@ fn is_target_host_allowed(target: &Url, origin: &Url) -> bool {
     normalized_scheme_and_host(origin).as_ref() == Some(&target_sh)
 }
 
+async fn run_proxy_accept_loop(
+    listener: TcpListener,
+    sem: Arc<Semaphore>,
+    connector: tokio_tungstenite::Connector,
+    target: Url,
+    cap_token: String,
+    handshake_timeout: Duration,
+) {
+    let mut conns = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let conn = connector.clone();
+                let tgt_base = target.clone();
+                let expected_tok = cap_token.clone();
+                conns.spawn(async move {
+                    let _permit = permit;
+                    let mut upstream_url: Option<Url> = None;
+                    let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                        let path_and_query = req
+                            .uri()
+                            .path_and_query()
+                            .map(|pq| pq.as_str())
+                            .unwrap_or(req.uri().path());
+                        match parse_and_rewrite_proxy_uri(path_and_query, &expected_tok, &tgt_base) {
+                            Ok(rewritten) => {
+                                upstream_url = Some(rewritten);
+                                Ok(resp)
+                            }
+                            Err(_) => {
+                                let err = tokio_tungstenite::tungstenite::http::Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(Some("Forbidden".to_string()))
+                                    .unwrap_or_else(|_| ErrorResponse::new(Some("Forbidden".into())));
+                                Err(err)
+                            }
+                        }
+                    };
+                    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+                    ws_cfg.max_message_size = Some(1024 * 1024);
+                    ws_cfg.max_frame_size = Some(1024 * 1024);
+                    let Ok(Ok(client_ws)) = tokio::time::timeout(
+                        handshake_timeout,
+                        tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_cfg)),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let Some(upstream_target) = upstream_url else {
+                        return;
+                    };
+                    let Ok((upstream_ws, _)) =
+                        connect_ws_safe(&upstream_target, Some(ws_cfg), Some(conn)).await
+                    else {
+                        return;
+                    };
+                    let (mut c_tx, mut c_rx) = client_ws.split();
+                    let (mut u_tx, mut u_rx) = upstream_ws.split();
+                    let fwd_up = async {
+                        while let Some(Ok(msg)) = c_rx.next().await {
+                            if u_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let fwd_down = async {
+                        while let Some(Ok(msg)) = u_rx.next().await {
+                            if c_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = fwd_up => {}
+                        _ = fwd_down => {}
+                    }
+                });
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn proxy_start_wss(
     window: tauri::WebviewWindow,
@@ -146,82 +250,22 @@ pub async fn proxy_start_wss(
     let proxy_id = uuid::Uuid::new_v4().to_string();
     let local_ws_url = format!("ws://127.0.0.1:{port}/{cap_token}");
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
+    let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg));
 
-    let task = tokio::spawn(async move {
-        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg));
-        while let Ok((stream, _)) = listener.accept().await {
-            let Ok(permit) = sem.clone().try_acquire_owned() else {
-                drop(stream);
-                continue;
-            };
-            let conn = connector.clone();
-            let tgt_base = target.clone();
-            let expected_tok = cap_token.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let mut upstream_url: Option<Url> = None;
-                let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-                    let path_and_query = req
-                        .uri()
-                        .path_and_query()
-                        .map(|pq| pq.as_str())
-                        .unwrap_or(req.uri().path());
-                    match parse_and_rewrite_proxy_uri(path_and_query, &expected_tok, &tgt_base) {
-                        Ok(rewritten) => {
-                            upstream_url = Some(rewritten);
-                            Ok(resp)
-                        }
-                        Err(_) => {
-                            let err = tokio_tungstenite::tungstenite::http::Response::builder()
-                                .status(StatusCode::FORBIDDEN)
-                                .body(Some("Forbidden".to_string()))
-                                .unwrap_or_else(|_| ErrorResponse::new(Some("Forbidden".into())));
-                            Err(err)
-                        }
-                    }
-                };
-                let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-                ws_cfg.max_message_size = Some(1024 * 1024);
-                ws_cfg.max_frame_size = Some(1024 * 1024);
-                let Ok(client_ws) =
-                    tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_cfg))
-                        .await
-                else {
-                    return;
-                };
-                let Some(upstream_target) = upstream_url else {
-                    return;
-                };
-                let Ok((upstream_ws, _)) =
-                    connect_ws_safe(&upstream_target, Some(ws_cfg), Some(conn)).await
-                else {
-                    return;
-                };
-                let (mut c_tx, mut c_rx) = client_ws.split();
-                let (mut u_tx, mut u_rx) = upstream_ws.split();
-                let fwd_up = async {
-                    while let Some(Ok(msg)) = c_rx.next().await {
-                        if u_tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                };
-                let fwd_down = async {
-                    while let Some(Ok(msg)) = u_rx.next().await {
-                        if c_tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                };
-                tokio::select! {
-                    _ = fwd_up => {}
-                    _ = fwd_down => {}
-                }
-            });
-        }
-    });
+    let task = tokio::spawn(run_proxy_accept_loop(
+        listener,
+        sem,
+        connector,
+        target,
+        cap_token,
+        PROXY_HANDSHAKE_TIMEOUT,
+    ));
 
-    proxy_state.handles.lock().await.insert(proxy_id.clone(), task);
+    proxy_state
+        .handles
+        .lock()
+        .map_err(|_| "ProxyState lock poisoned".to_string())?
+        .insert(proxy_id.clone(), task);
     Ok(ProxyStartResult {
         proxy_id,
         local_ws_url,
@@ -235,8 +279,13 @@ pub async fn proxy_stop_wss(
     proxy_id: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    if let Some(handle) = proxy_state.handles.lock().await.remove(&proxy_id) {
-        handle.abort();
+    let handle = proxy_state
+        .handles
+        .lock()
+        .map_err(|_| "ProxyState lock poisoned".to_string())?
+        .remove(&proxy_id);
+    if let Some(h) = handle {
+        h.abort();
     }
     Ok(())
 }
@@ -337,5 +386,61 @@ mod tests {
             &Url::parse("ws://127.0.0.2:7880/rtc").unwrap(),
             &http_origin,
         ));
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_times_out_and_releases_permit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let tls_cfg = build_rustls_client_config_pub(None).unwrap();
+        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg));
+        let target = Url::parse("wss://127.0.0.1:1/rtc").unwrap();
+        let task = tokio::spawn(run_proxy_accept_loop(
+            listener,
+            Arc::clone(&sem),
+            connector,
+            target,
+            "tok".into(),
+            Duration::from_millis(100),
+        ));
+
+        // Connect and intentionally send nothing to stall the WS upgrade handshake.
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(sem.available_permits(), 0);
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(sem.available_permits(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_all_aborts_listener_and_child_joinset_tasks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let tls_cfg = build_rustls_client_config_pub(None).unwrap();
+        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg));
+        let target = Url::parse("wss://127.0.0.1:1/rtc").unwrap();
+        let task = tokio::spawn(run_proxy_accept_loop(
+            listener,
+            Arc::clone(&sem),
+            connector,
+            target,
+            "tok".into(),
+            Duration::from_secs(30),
+        ));
+        let state = ProxyState::default();
+        state.handles.lock().unwrap().insert("p1".into(), task);
+
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(sem.available_permits(), 0);
+
+        state.stop_all();
+        assert!(state.handles.lock().unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(sem.available_permits(), 1);
     }
 }

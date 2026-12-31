@@ -575,172 +575,70 @@ impl P2pStreamState {
 }
 
 // ---------------------------------------------------------------------------
-// Native OS File / Save Dialog Helpers (Zero new crates)
+// Native Parented Async File / Save Dialog Helpers (`rfd::AsyncFileDialog`)
 // ---------------------------------------------------------------------------
 
-#[cfg(any(target_os = "macos", test))]
-const MACOS_SAVE_SCRIPT: &str =
-    r#"POSIX path of (choose file name default name (system attribute "CF_SUGGESTED_NAME"))"#;
-
-#[cfg(any(target_os = "windows", test))]
-const WINDOWS_SAVE_SCRIPT: &str =
-    "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.SaveFileDialog; $f.FileName=$env:CF_SUGGESTED_NAME; if($f.ShowDialog() -eq 'OK'){Write-Output $f.FileName}";
-
-#[cfg(target_os = "linux")]
-fn linux_default_dialog_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_path = PathBuf::from(home);
-        let downloads = home_path.join("Downloads");
-        if downloads.is_dir() {
-            return downloads;
-        }
-        if home_path.is_dir() {
-            return home_path;
+fn default_dialog_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            let downloads = home_path.join("Downloads");
+            if downloads.is_dir() {
+                return Some(downloads);
+            }
+            if home_path.is_dir() {
+                return Some(home_path);
+            }
         }
     }
-    PathBuf::from(".")
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile_path = PathBuf::from(profile);
+            let downloads = profile_path.join("Downloads");
+            if downloads.is_dir() {
+                return Some(downloads);
+            }
+            if profile_path.is_dir() {
+                return Some(profile_path);
+            }
+        }
+    }
+    None
 }
 
-fn native_pick_open_file() -> Result<Option<PathBuf>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let default_dir = linux_default_dialog_dir();
-        let default_dir_arg = format!("{}/", default_dir.display());
-        let zenity_filename_arg = format!("--filename={default_dir_arg}");
-        if let Ok(out) = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--title=Select File to Attach",
-                &zenity_filename_arg,
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
-            }
-            if out.status.code() == Some(1) {
-                return Ok(None);
-            }
-        }
-        if let Ok(out) = std::process::Command::new("kdialog")
-            .args(["--getopenfilename", &default_dir_arg, "All files (*)"])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
-            }
-            if out.status.code() == Some(1) {
-                return Ok(None);
-            }
-        }
-        Err("No supported Linux file dialog found (install zenity or kdialog, or drag & drop the file).".into())
+/// Show a parented native async Open File dialog.
+///
+/// MUST be awaited on the async command task *before* entering `spawn_blocking`
+/// so macOS AppKit dialogs never run on a background worker thread.
+pub async fn pick_open_file_async(window: &tauri::WebviewWindow) -> Option<PathBuf> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Select File to Attach")
+        .set_parent(window);
+    if let Some(dir) = default_dialog_dir() {
+        dialog = dialog.set_directory(dir);
     }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("osascript")
-            .args(["-e", "POSIX path of (choose file with prompt \"Select File to Attach\")"])
-            .output()
-            .map_err(|e| format!("Failed opening file dialog: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.OpenFileDialog; if($f.ShowDialog() -eq 'OK'){Write-Output $f.FileName}",
-            ])
-            .output()
-            .map_err(|e| format!("Failed opening file dialog: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
-    }
+    dialog.pick_file().await.map(|fh| fh.path().to_path_buf())
 }
 
-fn native_pick_save_file(suggested_name: &str) -> Result<Option<PathBuf>, String> {
+/// Show a parented native async Save File dialog.
+///
+/// MUST be awaited on the async command task *before* entering `spawn_blocking`
+/// so macOS AppKit dialogs never run on a background worker thread.
+pub async fn pick_save_file_async(
+    window: &tauri::WebviewWindow,
+    suggested_name: &str,
+) -> Option<PathBuf> {
     let safe = sanitize_filename(suggested_name);
-    #[cfg(target_os = "linux")]
-    {
-        let default_path = linux_default_dialog_dir().join(&safe);
-        let default_path_str = default_path.to_string_lossy().into_owned();
-        if let Ok(out) = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                "--title=Save Encrypted File",
-                &format!("--filename={default_path_str}"),
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
-            }
-            if out.status.code() == Some(1) {
-                return Ok(None);
-            }
-        }
-        if let Ok(out) = std::process::Command::new("kdialog")
-            .args(["--getsavefilename", &default_path_str])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
-            }
-            if out.status.code() == Some(1) {
-                return Ok(None);
-            }
-        }
-        Err("No Linux file save dialog found (install zenity or kdialog)".to_string())
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Save Encrypted File")
+        .set_file_name(&safe)
+        .set_parent(window);
+    if let Some(dir) = default_dialog_dir() {
+        dialog = dialog.set_directory(dir);
     }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("osascript")
-            .args(["-e", MACOS_SAVE_SCRIPT])
-            .env("CF_SUGGESTED_NAME", &safe)
-            .output()
-            .map_err(|e| format!("Failed opening save dialog: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                WINDOWS_SAVE_SCRIPT,
-            ])
-            .env("CF_SUGGESTED_NAME", &safe)
-            .output()
-            .map_err(|e| format!("Failed opening save dialog: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
-    }
-}
-
-pub fn pick_save_destination_for_rust(suggested: &str) -> Result<Option<PathBuf>, String> {
-    native_pick_save_file(suggested)
+    dialog.save_file().await.map(|fh| fh.path().to_path_buf())
 }
 
 /// Stream-hash a regular file in 64 KiB chunks without loading it into RAM.
@@ -780,15 +678,13 @@ pub async fn fs_pick_file_for_upload(
     max_bytes: Option<u64>,
 ) -> Result<Option<PickedFileDto>, String> {
     crate::require_main_window(&window)?;
+    let Some(selected) = pick_open_file_async(&window).await else {
+        return Ok(None);
+    };
     let state = paths.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let Some(selected) = native_pick_open_file()? else {
-            return Ok(None);
-        };
-        Ok(Some(state.register_read_path(selected, max_bytes)?))
-    })
-    .await
-    .map_err(|e| format!("File dialog task failed: {e}"))?
+    tokio::task::spawn_blocking(move || Ok(Some(state.register_read_path(selected, max_bytes)?)))
+        .await
+        .map_err(|e| format!("File dialog task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -798,15 +694,13 @@ pub async fn fs_pick_save_path(
     suggested_filename: String,
 ) -> Result<Option<PickedSavePathDto>, String> {
     crate::require_main_window(&window)?;
+    let Some(selected) = pick_save_file_async(&window, &suggested_filename).await else {
+        return Ok(None);
+    };
     let state = paths.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let Some(selected) = native_pick_save_file(&suggested_filename)? else {
-            return Ok(None);
-        };
-        Ok(Some(state.register_write_path(selected)?))
-    })
-    .await
-    .map_err(|e| format!("Save dialog task failed: {e}"))?
+    tokio::task::spawn_blocking(move || Ok(Some(state.register_write_path(selected)?)))
+        .await
+        .map_err(|e| format!("Save dialog task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -868,25 +762,25 @@ pub async fn p2p_recv_finalize_to_save(
     crate::require_main_window(&window)?;
     let paths_st = paths.inner().clone();
     let p2p_st = p2p.inner().clone();
+    let dest = if let Some(tok) = save_token.filter(|s| !s.trim().is_empty()) {
+        match paths_st.resolve_write(&tok, true) {
+            Ok(entry) => entry.path,
+            Err(e) => {
+                p2p_st.abort(&transfer_id);
+                return Err(e);
+            }
+        }
+    } else {
+        let suggested = p2p_st.take_suggested_filename(&transfer_id)?;
+        match pick_save_file_async(&window, &suggested).await {
+            Some(p) => p,
+            None => {
+                p2p_st.abort(&transfer_id);
+                return Ok(None);
+            }
+        }
+    };
     tokio::task::spawn_blocking(move || {
-        let dest = if let Some(tok) = save_token.filter(|s| !s.trim().is_empty()) {
-            match paths_st.resolve_write(&tok, true) {
-                Ok(entry) => entry.path,
-                Err(e) => {
-                    p2p_st.abort(&transfer_id);
-                    return Err(e);
-                }
-            }
-        } else {
-            let suggested = p2p_st.take_suggested_filename(&transfer_id)?;
-            match native_pick_save_file(&suggested)? {
-                Some(p) => p,
-                None => {
-                    p2p_st.abort(&transfer_id);
-                    return Ok(None);
-                }
-            }
-        };
         let saved = p2p_st.finalize_to_path(&transfer_id, &dest)?;
         Ok(Some(saved))
     })
@@ -930,7 +824,7 @@ pub fn read_approved_image_bytes_blocking(
     paths: &ApprovedFilePathsState,
     file_token: &str,
     max_bytes: u64,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let cap = if max_bytes == 0 {
         MAX_APPROVED_IMAGE_BYTES
     } else {
@@ -969,7 +863,7 @@ pub fn read_approved_image_bytes_blocking(
     if !is_allowed_image_magic_bytes(&buf) {
         return Err("Approved file token is not a supported PNG, JPEG, or WebP image".into());
     }
-    Ok(B64.encode(&buf))
+    Ok(buf)
 }
 
 #[tauri::command]
@@ -978,13 +872,15 @@ pub async fn fs_read_approved_image_bytes(
     paths: State<'_, ApprovedFilePathsState>,
     file_token: String,
     max_bytes: Option<u64>,
-) -> Result<String, String> {
+) -> Result<tauri::ipc::Response, String> {
     crate::require_main_window(&window)?;
     let state = paths.inner().clone();
     let cap = max_bytes.unwrap_or(MAX_APPROVED_IMAGE_BYTES);
-    tokio::task::spawn_blocking(move || read_approved_image_bytes_blocking(&state, &file_token, cap))
-        .await
-        .map_err(|e| format!("Approved image read task failed: {e}"))?
+    let bytes =
+        tokio::task::spawn_blocking(move || read_approved_image_bytes_blocking(&state, &file_token, cap))
+            .await
+            .map_err(|e| format!("Approved image read task failed: {e}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 pub fn hash_approved_file_sha384_blocking(
@@ -1018,7 +914,7 @@ pub fn read_approved_chunk_blocking(
     file_token: &str,
     offset: u64,
     max_bytes: usize,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     if max_bytes == 0 || max_bytes > MAX_P2P_CHUNK_BYTES {
         return Err(format!(
             "Chunk max_bytes ({max_bytes}) must be in 1..={MAX_P2P_CHUNK_BYTES}"
@@ -1039,7 +935,7 @@ pub fn read_approved_chunk_blocking(
         .read(&mut buf)
         .map_err(|e| format!("Failed reading chunk: {e}"))?;
     buf.truncate(n);
-    Ok(B64.encode(&buf))
+    Ok(buf)
 }
 
 #[tauri::command]
@@ -1062,14 +958,15 @@ pub async fn fs_read_approved_chunk(
     file_token: String,
     offset: u64,
     max_bytes: usize,
-) -> Result<String, String> {
+) -> Result<tauri::ipc::Response, String> {
     crate::require_main_window(&window)?;
     let state = paths.inner().clone();
-    tokio::task::spawn_blocking(move || {
+    let bytes = tokio::task::spawn_blocking(move || {
         read_approved_chunk_blocking(&state, &file_token, offset, max_bytes)
     })
     .await
-    .map_err(|e| format!("Approved file chunk task failed: {e}"))?
+    .map_err(|e| format!("Approved file chunk task failed: {e}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1102,8 +999,8 @@ mod tests {
 
         let state = ApprovedFilePathsState::default();
         let picked_png = state.register_read_path(png_path, Some(1024)).unwrap();
-        let b64 = read_approved_image_bytes_blocking(&state, &picked_png.token, 1024).unwrap();
-        assert_eq!(B64.decode(b64).unwrap(), png);
+        let raw_img = read_approved_image_bytes_blocking(&state, &picked_png.token, 1024).unwrap();
+        assert_eq!(raw_img, png);
         assert!(read_approved_image_bytes_blocking(&state, &picked_png.token, 1024).is_err());
 
         let picked_txt = state.register_read_path(txt_path, Some(1024)).unwrap();
@@ -1196,17 +1093,11 @@ mod tests {
         assert_eq!(digest, hex::encode(sha384_bytes(&data)));
 
         // Chunk reads succeed up to MAX_P2P_CHUNK_BYTES and reject oversized max_bytes.
-        let c0 = B64
-            .decode(read_approved_chunk_blocking(&state, &picked.token, 0, 64 * 1024).unwrap())
-            .unwrap();
+        let c0 = read_approved_chunk_blocking(&state, &picked.token, 0, 64 * 1024).unwrap();
         assert_eq!(c0, &data[..64 * 1024]);
-        let c1 = B64
-            .decode(read_approved_chunk_blocking(&state, &picked.token, 140_000, 64 * 1024).unwrap())
-            .unwrap();
+        let c1 = read_approved_chunk_blocking(&state, &picked.token, 140_000, 64 * 1024).unwrap();
         assert_eq!(c1, &data[140_000..]);
-        let eof = B64
-            .decode(read_approved_chunk_blocking(&state, &picked.token, data.len() as u64, 1024).unwrap())
-            .unwrap();
+        let eof = read_approved_chunk_blocking(&state, &picked.token, data.len() as u64, 1024).unwrap();
         assert!(eof.is_empty());
         assert!(read_approved_chunk_blocking(&state, &picked.token, 0, MAX_P2P_CHUNK_BYTES + 1).is_err());
 
@@ -1241,8 +1132,5 @@ mod tests {
         }
         assert_eq!(sanitize_filename("a\u{2019};calc;\u{2019}.txt"), "a;calc;.txt");
         assert_eq!(sanitize_filename("a\u{2018}+$(calc)+\u{2018}.txt"), "a+(calc)+.txt");
-        assert!(WINDOWS_SAVE_SCRIPT.contains("$env:CF_SUGGESTED_NAME"));
-        assert!(!WINDOWS_SAVE_SCRIPT.contains("'{"));
-        assert!(MACOS_SAVE_SCRIPT.contains(r#"system attribute "CF_SUGGESTED_NAME""#));
     }
 }

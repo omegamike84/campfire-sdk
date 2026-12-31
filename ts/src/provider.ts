@@ -231,6 +231,19 @@ export interface CampfireCryptoProvider {
     }>,
   ): Promise<boolean[]>;
 
+  batchDecryptMessages?(
+    items: Array<{
+      cek: Uint8Array;
+      channelId: string;
+      objUuid: string;
+      authorId: string;
+      epoch: number;
+      nonce: Uint8Array;
+      ciphertext: Uint8Array;
+      replyToId?: string | null;
+    }>,
+  ): Promise<Array<{ ok: true; plaintext: Uint8Array } | { ok: false; error: string }>>;
+
   deriveMek(cek: Uint8Array, channelId: string, epoch: number): Promise<Uint8Array>;
 
   encryptAttachmentBlob(params: {

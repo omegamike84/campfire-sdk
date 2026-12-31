@@ -20,14 +20,16 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
@@ -47,6 +49,11 @@ const COMPACT_PREFIX_MAX_LEN: usize = 6;
 const DEFAULT_SEARCH_MAX_SCAN_INDEXED: usize = 500;
 const DEFAULT_SEARCH_MAX_SCAN_FALLBACK: usize = 1000;
 const PREF_ENC_PREFIX: &str = "enc:v1:";
+const BLIND_ACCOUNT_PREFIX: &str = "ba1:";
+const BLIND_PIN_PREFIX: &str = "bp1:";
+const READER_POOL_SIZE: usize = 4;
+const VACUUM_DELETE_THRESHOLD: u64 = 500;
+const BLIND_STORAGE_SCHEMA_VERSION: i64 = 1;
 
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
@@ -172,23 +179,151 @@ pub struct MetaContactDto {
     pub payload_json: String,
 }
 
-pub struct StoreInner {
-    config: StoreConfig,
-    data_dir: PathBuf,
-    conn: Connection,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SealedAccountEnvelope {
+    v: u32,
+    account_key: String,
+    server_url: String,
+    username: String,
+    payload_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SealedPinEnvelope {
+    v: u32,
+    pin_key: String,
+    fingerprint: String,
+}
+
+struct KeyMaterial {
     meta: KeystoreMeta,
     master_key: Option<Zeroizing<[u8; 32]>>,
     search_key: Option<Zeroizing<[u8; 32]>>,
     keyring_available: bool,
     auto_unlock_error: Option<String>,
-    use_os_keyring: bool,
 }
 
-pub struct StoreState(pub Arc<Mutex<Option<StoreInner>>>);
+struct ReaderPool {
+    conns: Mutex<Vec<Connection>>,
+    cvar: Condvar,
+    total: usize,
+}
+
+struct ReaderGuard<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReaderGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("reader connection present")
+    }
+}
+
+impl DerefMut for ReaderGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("reader connection present")
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut guard) = self.pool.conns.lock() {
+                guard.push(conn);
+                self.pool.cvar.notify_one();
+            }
+        }
+    }
+}
+
+struct AllReadersGuard<'a> {
+    pool: &'a ReaderPool,
+    conns: Vec<Connection>,
+}
+
+impl Drop for AllReadersGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pool.conns.lock() {
+            guard.append(&mut self.conns);
+            self.pool.cvar.notify_all();
+        }
+    }
+}
+
+impl ReaderPool {
+    fn open(db_path: &Path, size: usize) -> Result<Self, String> {
+        let mut conns = Vec::with_capacity(size);
+        for _ in 0..size {
+            let conn = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("SQLite reader open failed: {e}"))?;
+            conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+                .map_err(|e| format!("SQLite reader pragma failed: {e}"))?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            conns: Mutex::new(conns),
+            cvar: Condvar::new(),
+            total: size,
+        })
+    }
+
+    fn checkout(&self) -> Result<ReaderGuard<'_>, String> {
+        let mut guard = self
+            .conns
+            .lock()
+            .map_err(|_| "Reader pool lock poisoned".to_string())?;
+        loop {
+            if let Some(conn) = guard.pop() {
+                return Ok(ReaderGuard {
+                    pool: self,
+                    conn: Some(conn),
+                });
+            }
+            guard = self
+                .cvar
+                .wait(guard)
+                .map_err(|_| "Reader pool lock poisoned".to_string())?;
+        }
+    }
+
+    /// Exclusively check out all reader connections so `VACUUM` or migrations
+    /// never conflict with an open read snapshot.
+    fn drain_all(&self) -> Result<AllReadersGuard<'_>, String> {
+        let mut guard = self
+            .conns
+            .lock()
+            .map_err(|_| "Reader pool lock poisoned".to_string())?;
+        while guard.len() < self.total {
+            guard = self
+                .cvar
+                .wait(guard)
+                .map_err(|_| "Reader pool lock poisoned".to_string())?;
+        }
+        let conns = std::mem::take(&mut *guard);
+        Ok(AllReadersGuard { pool: self, conns })
+    }
+}
+
+pub struct StoreInner {
+    config: StoreConfig,
+    data_dir: PathBuf,
+    writer: Mutex<Connection>,
+    readers: ReaderPool,
+    keys: RwLock<KeyMaterial>,
+    use_os_keyring: bool,
+    deletes_since_vacuum: AtomicU64,
+}
+
+pub struct StoreState(pub Arc<RwLock<Option<Arc<StoreInner>>>>);
 
 impl Default for StoreState {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(None)))
+        Self(Arc::new(RwLock::new(None)))
     }
 }
 
@@ -502,15 +637,137 @@ fn tokenize_for_index(search_text: &str, author_name: &str) -> Vec<String> {
     tokens
 }
 
-fn compute_token_hmac(search_key: &[u8; 32], account_key: &str, token: &str) -> [u8; SEARCH_TOKEN_HMAC_LEN] {
+fn compute_token_hmac(search_key: &[u8; 32], account_id: &str, token: &str) -> [u8; SEARCH_TOKEN_HMAC_LEN] {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(search_key).expect("HMAC key");
-    mac.update(account_key.as_bytes());
+    mac.update(account_id.as_bytes());
     mac.update(b"\0");
     mac.update(token.as_bytes());
     let digest = mac.finalize().into_bytes();
     let mut out = [0u8; SEARCH_TOKEN_HMAC_LEN];
     out.copy_from_slice(&digest[..SEARCH_TOKEN_HMAC_LEN]);
     out
+}
+
+fn blind_account_id(search_key: &[u8; 32], canonical_account_key: &str) -> String {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(search_key).expect("HMAC key");
+    mac.update(b"campfire-blind-account-v1\0");
+    mac.update(canonical_account_key.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    format!("{BLIND_ACCOUNT_PREFIX}{}", hex::encode(&digest[..16]))
+}
+
+fn blind_pin_id(search_key: &[u8; 32], canonical_pin_key: &str) -> String {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(search_key).expect("HMAC key");
+    mac.update(b"campfire-blind-pin-v1\0");
+    mac.update(canonical_pin_key.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    format!("{BLIND_PIN_PREFIX}{}", hex::encode(&digest[..16]))
+}
+
+fn is_blind_account_id(s: &str) -> bool {
+    s.starts_with(BLIND_ACCOUNT_PREFIX) && s.len() == BLIND_ACCOUNT_PREFIX.len() + 32
+}
+
+fn is_blind_pin_id(s: &str) -> bool {
+    s.starts_with(BLIND_PIN_PREFIX) && s.len() == BLIND_PIN_PREFIX.len() + 32
+}
+
+fn split_account_granular_fields(
+    payload_json: &str,
+) -> Result<(
+    String,
+    Option<Vec<(String, String)>>,
+    Option<Vec<(String, i64, String)>>,
+    Option<Vec<(String, String)>>,
+), String> {
+    let mut val: serde_json::Value = serde_json::from_str(payload_json)
+        .map_err(|e| format!("Invalid account payload JSON: {e}"))?;
+    let mut dm_ratchets: Option<Vec<(String, String)>> = None;
+    let mut ceks: Option<Vec<(String, i64, String)>> = None;
+    let mut treekems: Option<Vec<(String, String)>> = None;
+
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(removed) = obj.remove("dm_ratchet_states") {
+            let mut list = Vec::new();
+            if let serde_json::Value::Object(map) = removed {
+                for (dm_id, state_val) in map {
+                    if !dm_id.is_empty() {
+                        let s = serde_json::to_string(&state_val).map_err(|e| e.to_string())?;
+                        list.push((dm_id, s));
+                    }
+                }
+            }
+            dm_ratchets = Some(list);
+        }
+        if let Some(removed) = obj.remove("cek_keyring") {
+            let mut list = Vec::new();
+            if let serde_json::Value::Object(map) = removed {
+                for (key_str, cek_val) in map {
+                    if let Some(cek_b64) = cek_val.as_str() {
+                        if let Some((cid, ep_str)) = key_str.rsplit_once(':') {
+                            if let Ok(epoch) = ep_str.parse::<i64>() {
+                                if !cid.is_empty() && !cek_b64.is_empty() {
+                                    list.push((cid.to_ascii_lowercase(), epoch, cek_b64.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ceks = Some(list);
+        }
+        if let Some(removed) = obj.remove("treekem_states") {
+            let mut list = Vec::new();
+            if let serde_json::Value::Object(map) = removed {
+                for (cid, state_val) in map {
+                    if !cid.is_empty() {
+                        let s = serde_json::to_string(&state_val).map_err(|e| e.to_string())?;
+                        list.push((cid.to_ascii_lowercase(), s));
+                    }
+                }
+            }
+            treekems = Some(list);
+        }
+    }
+    let slim_json = serde_json::to_string(&val).map_err(|e| e.to_string())?;
+    Ok((slim_json, dm_ratchets, ceks, treekems))
+}
+
+fn merge_granular_into_payload(
+    slim_payload_json: &str,
+    dm_ratchets: HashMap<String, serde_json::Value>,
+    ceks: HashMap<String, serde_json::Value>,
+    treekems: HashMap<String, serde_json::Value>,
+) -> Result<String, String> {
+    if dm_ratchets.is_empty() && ceks.is_empty() && treekems.is_empty() {
+        return Ok(slim_payload_json.to_string());
+    }
+    let mut val: serde_json::Value = serde_json::from_str(slim_payload_json)
+        .map_err(|e| format!("Invalid slim account payload JSON: {e}"))?;
+    if let Some(obj) = val.as_object_mut() {
+        if !dm_ratchets.is_empty() {
+            let mut m = serde_json::Map::new();
+            for (k, v) in dm_ratchets {
+                m.insert(k, v);
+            }
+            obj.insert("dm_ratchet_states".into(), serde_json::Value::Object(m));
+        }
+        if !ceks.is_empty() {
+            let mut m = serde_json::Map::new();
+            for (k, v) in ceks {
+                m.insert(k, v);
+            }
+            obj.insert("cek_keyring".into(), serde_json::Value::Object(m));
+        }
+        if !treekems.is_empty() {
+            let mut m = serde_json::Map::new();
+            for (k, v) in treekems {
+                m.insert(k, v);
+            }
+            obj.insert("treekem_states".into(), serde_json::Value::Object(m));
+        }
+    }
+    serde_json::to_string(&val).map_err(|e| e.to_string())
 }
 
 fn derive_local_kek(
@@ -540,7 +797,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
-        PRAGMA secure_delete = ON;
+        PRAGMA secure_delete = FAST;
+        PRAGMA busy_timeout = 5000;
         CREATE TABLE IF NOT EXISTS accounts (
             account_key TEXT PRIMARY KEY,
             server_url TEXT NOT NULL,
@@ -548,6 +806,28 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             enabled INTEGER NOT NULL DEFAULT 1,
             updated_at INTEGER NOT NULL,
             ciphertext BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS account_dm_ratchets (
+            blind_account_id TEXT NOT NULL,
+            dm_id TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            ciphertext BLOB NOT NULL,
+            PRIMARY KEY (blind_account_id, dm_id)
+        );
+        CREATE TABLE IF NOT EXISTS account_channel_ceks (
+            blind_account_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            epoch INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            ciphertext BLOB NOT NULL,
+            PRIMARY KEY (blind_account_id, channel_id, epoch)
+        );
+        CREATE TABLE IF NOT EXISTS account_treekem_states (
+            blind_account_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            ciphertext BLOB NOT NULL,
+            PRIMARY KEY (blind_account_id, channel_id)
         );
         CREATE TABLE IF NOT EXISTS tofu_pins (
             pin_key TEXT PRIMARY KEY,
@@ -705,6 +985,7 @@ impl StoreInner {
         let conn = Connection::open(&db_path).map_err(|e| format!("SQLite open failed: {e}"))?;
         init_schema(&conn)?;
         harden_wal_perms(&data_dir, &config.db_filename);
+        let readers = ReaderPool::open(&db_path, READER_POOL_SIZE)?;
 
         let meta_path = data_dir.join(META_FILENAME);
         let meta_exists = meta_path.is_file();
@@ -720,6 +1001,7 @@ impl StoreInner {
         let mut master_key: Option<Zeroizing<[u8; 32]>> = None;
         let mut search_key: Option<Zeroizing<[u8; 32]>> = None;
         let mut auto_unlock_error: Option<String> = None;
+        let mut save_initial_meta = false;
 
         if use_os_keyring {
             match probe_keyring_read(&config.keyring_service) {
@@ -740,19 +1022,7 @@ impl StoreInner {
                             } else {
                                 search_key = Some(derive_search_key(&fresh, &config.aad_namespace)?);
                                 master_key = Some(fresh);
-                                let s = Self {
-                                    config,
-                                    data_dir,
-                                    conn,
-                                    meta,
-                                    master_key,
-                                    search_key,
-                                    keyring_available,
-                                    auto_unlock_error,
-                                    use_os_keyring,
-                                };
-                                s.save_meta()?;
-                                return Ok(s);
+                                save_initial_meta = true;
                             }
                         } else {
                             auto_unlock_error = Some(
@@ -771,62 +1041,388 @@ impl StoreInner {
             }
         }
 
-        let mut store = Self {
+        let is_unlocked = master_key.is_some();
+        let store = Self {
             config,
             data_dir,
-            conn,
-            meta,
-            master_key,
-            search_key,
-            keyring_available,
-            auto_unlock_error,
+            writer: Mutex::new(conn),
+            readers,
+            keys: RwLock::new(KeyMaterial {
+                meta,
+                master_key,
+                search_key,
+                keyring_available,
+                auto_unlock_error,
+            }),
             use_os_keyring,
+            deletes_since_vacuum: AtomicU64::new(0),
         };
-        if store.master_key.is_some() {
+        if save_initial_meta {
+            store.save_meta()?;
+        }
+        if is_unlocked {
+            let _ = store.migrate_to_blinded_storage();
             let _ = store.backfill_missing_search_tokens();
         }
         Ok(store)
     }
 
-    fn set_unlocked_keys(&mut self, mk: Zeroizing<[u8; 32]>) -> Result<(), String> {
+    fn set_unlocked_keys(&self, mk: Zeroizing<[u8; 32]>) -> Result<(), String> {
         let sk = derive_search_key(&mk, &self.config.aad_namespace)?;
-        self.master_key = Some(mk);
-        self.search_key = Some(sk);
-        self.auto_unlock_error = None;
+        {
+            let mut k = self
+                .keys
+                .write()
+                .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            k.master_key = Some(mk);
+            k.search_key = Some(sk);
+            k.auto_unlock_error = None;
+        }
+        let _ = self.migrate_to_blinded_storage();
         let _ = self.backfill_missing_search_tokens();
         Ok(())
     }
 
-    fn backfill_missing_search_tokens(&mut self) -> Result<usize, String> {
-        let (key, sk) = match (self.master_key.as_deref(), self.search_key.as_deref()) {
-            (Some(k), Some(s)) => (*k, *s),
-            _ => return Ok(0),
-        };
-        // Fast-path check: skip full scan when every cached message already has at least one token row.
-        let has_missing: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM cached_messages m
-                 WHERE NOT EXISTS (
-                   SELECT 1 FROM cached_message_tokens t
-                   WHERE t.account_key = m.account_key
-                     AND t.channel_id = m.channel_id
-                     AND t.message_id = m.message_id
-                 )
-                 LIMIT 1",
-                [],
-                |r| r.get(0),
+    fn run_vacuum_and_checkpoint(&self) -> Result<(), String> {
+        // Lock ordering: ALWAYS drain readers before locking writer to prevent deadlocks.
+        let _readers = self.readers.drain_all()?;
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+            .map_err(|e| format!("SQLite VACUUM failed: {e}"))?;
+        harden_wal_perms(&self.data_dir, &self.config.db_filename);
+        self.deletes_since_vacuum.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn note_deletes_and_maybe_vacuum(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let prev = self.deletes_since_vacuum.fetch_add(count, Ordering::Relaxed);
+        if prev.saturating_add(count) >= VACUUM_DELETE_THRESHOLD {
+            let _ = self.run_vacuum_and_checkpoint();
+        }
+    }
+
+    fn write_granular_dm_ratchet_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        key: &[u8; 32],
+        blind_id: &str,
+        dm_id: &str,
+        state_json: &str,
+    ) -> Result<(), String> {
+        let aad = build_aad(&self.config.aad_prefix("dm-ratchet"), &[blind_id, dm_id]);
+        let ct = seal(key, &aad, state_json.as_bytes())?;
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO account_dm_ratchets (blind_account_id, dm_id, updated_at, ciphertext)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(blind_account_id, dm_id) DO UPDATE SET
+                   updated_at = excluded.updated_at,
+                   ciphertext = excluded.ciphertext",
             )
-            .optional()
             .map_err(|e| e.to_string())?;
-        if has_missing.is_none() {
-            return Ok(0);
+        stmt.execute(params![blind_id, dm_id, unix_now(), ct])
+            .map_err(|e| format!("Failed saving DM ratchet: {e}"))?;
+        Ok(())
+    }
+
+    fn write_granular_cek_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        key: &[u8; 32],
+        blind_id: &str,
+        channel_id: &str,
+        epoch: i64,
+        cek_b64: &str,
+    ) -> Result<(), String> {
+        let cid_norm = channel_id.to_ascii_lowercase();
+        let ep_str = epoch.to_string();
+        let aad = build_aad(&self.config.aad_prefix("cek"), &[blind_id, &cid_norm, &ep_str]);
+        let ct = seal(key, &aad, cek_b64.as_bytes())?;
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO account_channel_ceks (blind_account_id, channel_id, epoch, updated_at, ciphertext)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(blind_account_id, channel_id, epoch) DO UPDATE SET
+                   updated_at = excluded.updated_at,
+                   ciphertext = excluded.ciphertext",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.execute(params![blind_id, cid_norm, epoch, unix_now(), ct])
+            .map_err(|e| format!("Failed saving channel CEK: {e}"))?;
+        Ok(())
+    }
+
+    fn write_granular_treekem_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        key: &[u8; 32],
+        blind_id: &str,
+        channel_id: &str,
+        state_json: &str,
+    ) -> Result<(), String> {
+        let cid_norm = channel_id.to_ascii_lowercase();
+        let aad = build_aad(&self.config.aad_prefix("treekem"), &[blind_id, &cid_norm]);
+        let ct = seal(key, &aad, state_json.as_bytes())?;
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO account_treekem_states (blind_account_id, channel_id, updated_at, ciphertext)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(blind_account_id, channel_id) DO UPDATE SET
+                   updated_at = excluded.updated_at,
+                   ciphertext = excluded.ciphertext",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.execute(params![blind_id, cid_norm, unix_now(), ct])
+            .map_err(|e| format!("Failed saving TreeKEM state: {e}"))?;
+        Ok(())
+    }
+
+    /// Unlock-time transactional migration replacing plaintext `account_key`, `server_url`,
+    /// `username`, and `pin_key` columns on disk with keyed HMAC-SHA256 blind identifiers,
+    /// splitting embedded account ratchet/CEK/TreeKEM maps into granular tables, and running
+    /// `VACUUM` + `wal_checkpoint(TRUNCATE)` so freed plaintext pages are physically scrubbed.
+    fn migrate_to_blinded_storage(&self) -> Result<bool, String> {
+        let (key, sk) = self.require_keys_owned()?;
+        {
+            let reader = self.readers.checkout()?;
+            let ver: i64 = reader
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            if ver >= BLIND_STORAGE_SCHEMA_VERSION {
+                return Ok(false);
+            }
         }
 
-        let aad_prefix = self.config.aad_prefix("msg");
+        // Lock ordering: drain readers BEFORE locking writer.
+        let _readers = self.readers.drain_all()?;
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if ver >= BLIND_STORAGE_SCHEMA_VERSION {
+            return Ok(false);
+        }
+
+        let acct_v1_aad = self.config.aad_prefix("account");
+        let acct_v2_aad = self.config.aad_prefix("account-v2");
+        let pin_v1_aad = self.config.aad_prefix("pin");
+        let pin_v2_aad = self.config.aad_prefix("pin-v2");
+        let msg_aad = self.config.aad_prefix("msg");
+
+        let legacy_accounts: Vec<(String, String, String, i64, i64, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare("SELECT account_key, server_url, username, enabled, updated_at, ciphertext FROM accounts")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+
+        let legacy_pins: Vec<(String, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare("SELECT pin_key, ciphertext FROM tofu_pins")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+
+        let legacy_msgs: Vec<(String, String, String, String, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare("SELECT account_key, channel_id, message_id, created_at, ciphertext FROM cached_messages")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+
+        for (ak, server_url, username, enabled, updated_at, ct) in legacy_accounts {
+            if is_blind_account_id(&ak) {
+                continue;
+            }
+            let aad = build_aad(&acct_v1_aad, &[&ak]);
+            let Ok(pt) = open_sealed(&key, &aad, &ct) else {
+                continue;
+            };
+            let Ok(payload_json) = String::from_utf8(pt.to_vec()) else {
+                continue;
+            };
+            let blind_id = blind_account_id(&sk, &ak);
+            let (slim_json, dm_opt, cek_opt, tk_opt) = split_account_granular_fields(&payload_json)?;
+            let env = SealedAccountEnvelope {
+                v: 2,
+                account_key: ak.clone(),
+                server_url,
+                username,
+                payload_json: slim_json,
+            };
+            let env_bytes = Zeroizing::new(serde_json::to_vec(&env).map_err(|e| e.to_string())?);
+            let new_aad = build_aad(&acct_v2_aad, &[&blind_id]);
+            let new_ct = seal(&key, &new_aad, &env_bytes)?;
+            tx.execute("DELETE FROM accounts WHERE account_key = ?1", params![ak])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO accounts (account_key, server_url, username, enabled, updated_at, ciphertext)
+                 VALUES (?1, '', '', ?2, ?3, ?4)
+                 ON CONFLICT(account_key) DO UPDATE SET
+                   server_url = '', username = '', enabled = excluded.enabled,
+                   updated_at = excluded.updated_at, ciphertext = excluded.ciphertext",
+                params![blind_id, enabled, updated_at, new_ct],
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(dms) = dm_opt {
+                for (dm_id, s) in dms {
+                    self.write_granular_dm_ratchet_tx(&tx, &key, &blind_id, &dm_id, &s)?;
+                }
+            }
+            if let Some(ceks) = cek_opt {
+                for (cid, ep, b64) in ceks {
+                    self.write_granular_cek_tx(&tx, &key, &blind_id, &cid, ep, &b64)?;
+                }
+            }
+            if let Some(tks) = tk_opt {
+                for (cid, s) in tks {
+                    self.write_granular_treekem_tx(&tx, &key, &blind_id, &cid, &s)?;
+                }
+            }
+        }
+
+        for (pk, ct) in legacy_pins {
+            if is_blind_pin_id(&pk) {
+                continue;
+            }
+            let aad = build_aad(&pin_v1_aad, &[&pk]);
+            let Ok(pt) = open_sealed(&key, &aad, &ct) else {
+                continue;
+            };
+            let Ok(fp) = String::from_utf8(pt.to_vec()) else {
+                continue;
+            };
+            let blind_pid = blind_pin_id(&sk, &pk);
+            let env = SealedPinEnvelope {
+                v: 2,
+                pin_key: pk.clone(),
+                fingerprint: fp,
+            };
+            let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+            let new_aad = build_aad(&pin_v2_aad, &[&blind_pid]);
+            let new_ct = seal(&key, &new_aad, &env_bytes)?;
+            tx.execute("DELETE FROM tofu_pins WHERE pin_key = ?1", params![pk])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO tofu_pins (pin_key, ciphertext) VALUES (?1, ?2)
+                 ON CONFLICT(pin_key) DO UPDATE SET ciphertext = excluded.ciphertext",
+                params![blind_pid, new_ct],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        for (ak, cid, mid, created_at, ct) in legacy_msgs {
+            if is_blind_account_id(&ak) {
+                continue;
+            }
+            let aad = build_aad(&msg_aad, &[&ak, &cid, &mid]);
+            let Ok(pt) = open_sealed(&key, &aad, &ct) else {
+                continue;
+            };
+            let Ok(dto) = serde_json::from_slice::<CachedMessageDto>(&pt) else {
+                continue;
+            };
+            let blind_id = blind_account_id(&sk, &ak);
+            let new_aad = build_aad(&msg_aad, &[&blind_id, &cid, &mid]);
+            let new_ct = seal(&key, &new_aad, &pt)?;
+            tx.execute(
+                "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id = ?2 AND message_id = ?3",
+                params![ak, cid, mid],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO cached_messages (account_key, channel_id, message_id, created_at, ciphertext)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(account_key, channel_id, message_id) DO UPDATE SET
+                   created_at = excluded.created_at, ciphertext = excluded.ciphertext",
+                params![blind_id, cid, mid, created_at, new_ct],
+            )
+            .map_err(|e| e.to_string())?;
+            let tokens = tokenize_for_index(&dto.search_text, &dto.author_name);
+            let mut ins = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO cached_message_tokens (account_key, channel_id, message_id, token_hmac, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| e.to_string())?;
+            if tokens.is_empty() {
+                ins.execute(params![blind_id, cid, mid, [].as_slice(), created_at])
+                    .map_err(|e| e.to_string())?;
+            } else {
+                for tok in tokens {
+                    let h = compute_token_hmac(&sk, &blind_id, &tok);
+                    ins.execute(params![blind_id, cid, mid, h.as_slice(), created_at])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        tx.execute_batch(&format!("PRAGMA user_version = {BLIND_STORAGE_SCHEMA_VERSION};"))
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+            .map_err(|e| format!("Post-migration VACUUM failed: {e}"))?;
+        harden_wal_perms(&self.data_dir, &self.config.db_filename);
+        Ok(true)
+    }
+
+    fn backfill_missing_search_tokens(&self) -> Result<usize, String> {
+        let (key, sk) = match self.require_keys_owned() {
+            Ok(pair) => pair,
+            Err(_) => return Ok(0),
+        };
         let missing_rows: Vec<(String, String, String, String, Vec<u8>)> = {
-            let mut stmt = self
-                .conn
+            let reader = self.readers.checkout()?;
+            let has_missing: Option<i64> = reader
+                .query_row(
+                    "SELECT 1 FROM cached_messages m
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM cached_message_tokens t
+                       WHERE t.account_key = m.account_key
+                         AND t.channel_id = m.channel_id
+                         AND t.message_id = m.message_id
+                     )
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if has_missing.is_none() {
+                return Ok(0);
+            }
+            let mut stmt = reader
                 .prepare(
                     "SELECT m.account_key, m.channel_id, m.message_id, m.created_at, m.ciphertext
                      FROM cached_messages m
@@ -852,7 +1448,12 @@ impl StoreInner {
             rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
         };
 
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let aad_prefix = self.config.aad_prefix("msg");
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let mut indexed = 0usize;
         for (ak, cid, mid, created_at, ct) in missing_rows {
             let aad = build_aad(&aad_prefix, &[&ak, &cid, &mid]);
@@ -866,7 +1467,6 @@ impl StoreInner {
                         )
                         .map_err(|e| e.to_string())?;
                     if tokens.is_empty() {
-                        // Record an empty sentinel marker so zero-token messages are not re-scanned on every unlock.
                         ins.execute(params![ak, cid, mid, [].as_slice(), created_at])
                             .map_err(|e| e.to_string())?;
                     } else {
@@ -886,20 +1486,35 @@ impl StoreInner {
 
     fn save_meta(&self) -> Result<(), String> {
         let meta_path = self.data_dir.join(META_FILENAME);
-        let raw = serde_json::to_string_pretty(&self.meta)
-            .map_err(|e| format!("Failed serializing keystore meta: {e}"))?;
+        let raw = {
+            let k = self
+                .keys
+                .read()
+                .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            serde_json::to_string_pretty(&k.meta)
+                .map_err(|e| format!("Failed serializing keystore meta: {e}"))?
+        };
         write_file_atomic_0600(&meta_path, raw.as_bytes())
     }
 
-    fn require_key(&self) -> Result<&[u8; 32], String> {
-        self.master_key
-            .as_deref()
+    fn require_key_owned(&self) -> Result<Zeroizing<[u8; 32]>, String> {
+        let k = self
+            .keys
+            .read()
+            .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+        k.master_key
+            .as_ref()
+            .map(|mk| Zeroizing::new(**mk))
             .ok_or_else(|| "Keystore is locked".to_string())
     }
 
-    fn require_keys(&self) -> Result<(&[u8; 32], &[u8; 32]), String> {
-        match (self.master_key.as_deref(), self.search_key.as_deref()) {
-            (Some(mk), Some(sk)) => Ok((mk, sk)),
+    fn require_keys_owned(&self) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), String> {
+        let k = self
+            .keys
+            .read()
+            .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+        match (k.master_key.as_ref(), k.search_key.as_ref()) {
+            (Some(mk), Some(sk)) => Ok((Zeroizing::new(**mk), Zeroizing::new(**sk))),
             _ => Err("Keystore is locked".to_string()),
         }
     }
@@ -909,24 +1524,39 @@ impl StoreInner {
     }
 
     pub fn account_count(&self) -> usize {
-        self.conn
+        let Ok(reader) = self.readers.checkout() else {
+            return 0;
+        };
+        reader
             .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0) as usize
     }
 
     pub fn status(&self) -> KeystoreStatusDto {
+        let (unlocked, mode, keyring_available, auto_unlock_error) = self
+            .keys
+            .read()
+            .map(|k| {
+                (
+                    k.master_key.is_some(),
+                    k.meta.mode.clone(),
+                    k.keyring_available,
+                    k.auto_unlock_error.clone(),
+                )
+            })
+            .unwrap_or((false, UnlockMode::OsKeyring, false, Some("Lock poisoned".into())));
         KeystoreStatusDto {
             initialized: self.is_initialized(),
-            unlocked: self.master_key.is_some(),
-            mode: self.meta.mode.clone(),
-            keyring_available: self.keyring_available,
-            auto_unlock_error: self.auto_unlock_error.clone(),
+            unlocked,
+            mode,
+            keyring_available,
+            auto_unlock_error,
             account_count: self.account_count(),
         }
     }
 
     #[allow(dead_code)]
-    pub fn setup_passphrase(&mut self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
+    pub fn setup_passphrase(&self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
         if self.is_initialized() {
             return Err(
                 "Keystore is already initialized; use passphrase switch while unlocked".into(),
@@ -948,32 +1578,40 @@ impl StoreInner {
         mk.copy_from_slice(&raw_mk);
         let wrap_aad = self.config.aad_key_wrap();
         let wrapped = seal(&kek, &wrap_aad, mk.as_ref())?;
-        self.meta = KeystoreMeta {
-            version: 1,
-            mode: UnlockMode::MasterPassphrase,
-            kdf_salt_b64: Some(B64.encode(&salt)),
-            kdf_memory_kib: LOCAL_ARGON2_MEM_KIB,
-            kdf_time_cost: LOCAL_ARGON2_TIME,
-            kdf_parallelism: LOCAL_ARGON2_PAR,
-            wrapped_master_key_b64: Some(B64.encode(&wrapped)),
-        };
+        {
+            let mut k = self
+                .keys
+                .write()
+                .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            k.meta = KeystoreMeta {
+                version: 1,
+                mode: UnlockMode::MasterPassphrase,
+                kdf_salt_b64: Some(B64.encode(&salt)),
+                kdf_memory_kib: LOCAL_ARGON2_MEM_KIB,
+                kdf_time_cost: LOCAL_ARGON2_TIME,
+                kdf_parallelism: LOCAL_ARGON2_PAR,
+                wrapped_master_key_b64: Some(B64.encode(&wrapped)),
+            };
+        }
         self.save_meta()?;
         self.set_unlocked_keys(mk)?;
         Ok(self.status())
     }
 
     #[allow(dead_code)]
-    pub fn unlock_passphrase(&mut self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
-        if self.meta.mode != UnlockMode::MasterPassphrase {
-            return Err("Keystore is not in master_passphrase mode".into());
-        }
-        let salt_b64 = self
-            .meta
-            .kdf_salt_b64
-            .as_deref()
-            .ok_or("Missing keystore salt")?;
-        let wrapped_b64 = self
-            .meta
+    pub fn unlock_passphrase(&self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
+        let meta = {
+            let k = self
+                .keys
+                .read()
+                .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            if k.meta.mode != UnlockMode::MasterPassphrase {
+                return Err("Keystore is not in master_passphrase mode".into());
+            }
+            k.meta.clone()
+        };
+        let salt_b64 = meta.kdf_salt_b64.as_deref().ok_or("Missing keystore salt")?;
+        let wrapped_b64 = meta
             .wrapped_master_key_b64
             .as_deref()
             .ok_or("Missing wrapped master key")?;
@@ -984,9 +1622,9 @@ impl StoreInner {
         let kek = derive_local_kek(
             passphrase,
             &salt,
-            self.meta.kdf_memory_kib,
-            self.meta.kdf_time_cost,
-            self.meta.kdf_parallelism,
+            meta.kdf_memory_kib,
+            meta.kdf_time_cost,
+            meta.kdf_parallelism,
         )?;
         let wrap_aad = self.config.aad_key_wrap();
         let plain = open_sealed(&kek, &wrap_aad, &wrapped)
@@ -1001,11 +1639,11 @@ impl StoreInner {
     }
 
     #[allow(dead_code)]
-    pub fn switch_to_passphrase(&mut self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
+    pub fn switch_to_passphrase(&self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
         if passphrase.chars().count() < 8 {
             return Err("Master passphrase must be at least 8 characters".into());
         }
-        let mk_copy = Zeroizing::new(*self.require_key()?);
+        let mk_copy = self.require_key_owned()?;
         let salt = random_bytes_vec(16)?;
         let kek = derive_local_kek(
             passphrase,
@@ -1016,15 +1654,21 @@ impl StoreInner {
         )?;
         let wrap_aad = self.config.aad_key_wrap();
         let wrapped = seal(&kek, &wrap_aad, mk_copy.as_ref())?;
-        self.meta = KeystoreMeta {
-            version: 1,
-            mode: UnlockMode::MasterPassphrase,
-            kdf_salt_b64: Some(B64.encode(&salt)),
-            kdf_memory_kib: LOCAL_ARGON2_MEM_KIB,
-            kdf_time_cost: LOCAL_ARGON2_TIME,
-            kdf_parallelism: LOCAL_ARGON2_PAR,
-            wrapped_master_key_b64: Some(B64.encode(&wrapped)),
-        };
+        {
+            let mut k = self
+                .keys
+                .write()
+                .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            k.meta = KeystoreMeta {
+                version: 1,
+                mode: UnlockMode::MasterPassphrase,
+                kdf_salt_b64: Some(B64.encode(&salt)),
+                kdf_memory_kib: LOCAL_ARGON2_MEM_KIB,
+                kdf_time_cost: LOCAL_ARGON2_TIME,
+                kdf_parallelism: LOCAL_ARGON2_PAR,
+                wrapped_master_key_b64: Some(B64.encode(&wrapped)),
+            };
+        }
         self.save_meta()?;
         if self.use_os_keyring {
             keyring_delete(&self.config.keyring_service);
@@ -1033,20 +1677,36 @@ impl StoreInner {
         Ok(self.status())
     }
 
-    pub fn switch_to_os_keyring(&mut self) -> Result<KeystoreStatusDto, String> {
-        if !self.use_os_keyring || !self.keyring_available {
+    pub fn switch_to_os_keyring(&self) -> Result<KeystoreStatusDto, String> {
+        let keyring_ok = self
+            .keys
+            .read()
+            .map(|k| k.keyring_available)
+            .unwrap_or(false);
+        if !self.use_os_keyring || !keyring_ok {
             return Err("OS keyring is unavailable on this system".into());
         }
-        let mk_copy = Zeroizing::new(*self.require_key()?);
+        let mk_copy = self.require_key_owned()?;
         keyring_write(&self.config.keyring_service, &mk_copy)?;
-        self.meta = KeystoreMeta::default();
+        {
+            let mut k = self
+                .keys
+                .write()
+                .map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            k.meta = KeystoreMeta::default();
+        }
         self.save_meta()?;
         Ok(self.status())
     }
 
-    pub fn lock(&mut self) -> KeystoreStatusDto {
-        self.master_key = None;
-        self.search_key = None;
+    pub fn lock(&self) -> KeystoreStatusDto {
+        if let Ok(mut k) = self.keys.write() {
+            k.master_key = None;
+            k.search_key = None;
+        }
+        if self.deletes_since_vacuum.load(Ordering::Relaxed) > 0 {
+            let _ = self.run_vacuum_and_checkpoint();
+        }
         self.status()
     }
 
@@ -1058,33 +1718,198 @@ impl StoreInner {
         enabled: bool,
         payload_json: &str,
     ) -> Result<(), String> {
-        let key = self.require_key()?;
-        let aad = build_aad(&self.config.aad_prefix("account"), &[account_key]);
-        let ct = seal(key, &aad, payload_json.as_bytes())?;
-        self.conn
-            .execute(
-                "INSERT INTO accounts (account_key, server_url, username, enabled, updated_at, ciphertext)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(account_key) DO UPDATE SET
-                   server_url=excluded.server_url,
-                   username=excluded.username,
-                   enabled=excluded.enabled,
-                   updated_at=excluded.updated_at,
-                   ciphertext=excluded.ciphertext",
-                params![account_key, server_url, username, enabled as i64, unix_now(), ct],
+        self.upsert_account_with_options(
+            account_key,
+            server_url,
+            username,
+            enabled,
+            payload_json,
+            false,
+        )
+    }
+
+    pub fn upsert_account_with_options(
+        &self,
+        account_key: &str,
+        server_url: &str,
+        username: &str,
+        enabled: bool,
+        payload_json: &str,
+        preserve_granular: bool,
+    ) -> Result<(), String> {
+        let (key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let (slim_json, dm_opt, cek_opt, tk_opt) = split_account_granular_fields(payload_json)?;
+        let env = SealedAccountEnvelope {
+            v: 2,
+            account_key: account_key.to_string(),
+            server_url: server_url.to_string(),
+            username: username.to_string(),
+            payload_json: slim_json,
+        };
+        let env_bytes = Zeroizing::new(serde_json::to_vec(&env).map_err(|e| e.to_string())?);
+        let aad = build_aad(&self.config.aad_prefix("account-v2"), &[&blind_id]);
+        let ct = seal(&key, &aad, &env_bytes)?;
+
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO accounts (account_key, server_url, username, enabled, updated_at, ciphertext)
+             VALUES (?1, '', '', ?2, ?3, ?4)
+             ON CONFLICT(account_key) DO UPDATE SET
+               server_url = '',
+               username = '',
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at,
+               ciphertext = excluded.ciphertext",
+            params![blind_id, enabled as i64, unix_now(), ct],
+        )
+        .map_err(|e| format!("Failed saving account: {e}"))?;
+
+        if !preserve_granular {
+            if let Some(dms) = dm_opt {
+                tx.execute(
+                    "DELETE FROM account_dm_ratchets WHERE blind_account_id = ?1",
+                    params![blind_id],
+                )
+                .map_err(|e| e.to_string())?;
+                for (dm_id, s) in dms {
+                    self.write_granular_dm_ratchet_tx(&tx, &key, &blind_id, &dm_id, &s)?;
+                }
+            }
+            if let Some(ceks) = cek_opt {
+                tx.execute(
+                    "DELETE FROM account_channel_ceks WHERE blind_account_id = ?1",
+                    params![blind_id],
+                )
+                .map_err(|e| e.to_string())?;
+                for (cid, ep, b64) in ceks {
+                    self.write_granular_cek_tx(&tx, &key, &blind_id, &cid, ep, &b64)?;
+                }
+            }
+            if let Some(tks) = tk_opt {
+                tx.execute(
+                    "DELETE FROM account_treekem_states WHERE blind_account_id = ?1",
+                    params![blind_id],
+                )
+                .map_err(|e| e.to_string())?;
+                for (cid, s) in tks {
+                    self.write_granular_treekem_tx(&tx, &key, &blind_id, &cid, &s)?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn upsert_dm_ratchet(
+        &self,
+        account_key: &str,
+        dm_id: &str,
+        state_json: &str,
+    ) -> Result<(), String> {
+        let (key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        self.write_granular_dm_ratchet_tx(&tx, &key, &blind_id, dm_id, state_json)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_dm_ratchet(&self, account_key: &str, dm_id: &str) -> Result<(), String> {
+        let (_key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let deleted = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            conn.execute(
+                "DELETE FROM account_dm_ratchets WHERE blind_account_id = ?1 AND dm_id = ?2",
+                params![blind_id, dm_id],
             )
-            .map_err(|e| format!("Failed saving account: {e}"))?;
+            .map_err(|e| e.to_string())?
+        };
+        self.note_deletes_and_maybe_vacuum(deleted as u64);
+        Ok(())
+    }
+
+    pub fn upsert_channel_cek(
+        &self,
+        account_key: &str,
+        channel_id: &str,
+        epoch: i64,
+        cek_b64: &str,
+    ) -> Result<(), String> {
+        let (key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        self.write_granular_cek_tx(&tx, &key, &blind_id, channel_id, epoch, cek_b64)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn upsert_treekem_state(
+        &self,
+        account_key: &str,
+        channel_id: &str,
+        state_json: &str,
+    ) -> Result<(), String> {
+        let (key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        self.write_granular_treekem_tx(&tx, &key, &blind_id, channel_id, state_json)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_treekem_state(&self, account_key: &str, channel_id: &str) -> Result<(), String> {
+        let (_key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let cid_norm = channel_id.to_ascii_lowercase();
+        let deleted = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            conn.execute(
+                "DELETE FROM account_treekem_states WHERE blind_account_id = ?1 AND channel_id = ?2",
+                params![blind_id, cid_norm],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        self.note_deletes_and_maybe_vacuum(deleted as u64);
         Ok(())
     }
 
     pub fn list_accounts(&self) -> Result<Vec<AccountSummaryDto>, String> {
-        let key = self.require_key()?;
-        let aad_prefix = self.config.aad_prefix("account");
-        let mut stmt = self
-            .conn
-            .prepare("SELECT account_key, server_url, username, enabled, updated_at, ciphertext FROM accounts ORDER BY server_url, username")
+        let (key, sk) = self.require_keys_owned()?;
+        let acct_v2_aad = self.config.aad_prefix("account-v2");
+        let acct_v1_aad = self.config.aad_prefix("account");
+        let dm_aad = self.config.aad_prefix("dm-ratchet");
+        let cek_aad = self.config.aad_prefix("cek");
+        let tk_aad = self.config.aad_prefix("treekem");
+
+        let reader = self.readers.checkout()?;
+        let mut stmt = reader
+            .prepare("SELECT account_key, server_url, username, enabled, updated_at, ciphertext FROM accounts")
             .map_err(|e| e.to_string())?;
-        let rows = stmt
+        let rows: Vec<(String, String, String, bool, i64, Vec<u8>)> = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1095,14 +1920,97 @@ impl StoreInner {
                     row.get::<_, Vec<u8>>(5)?,
                 ))
             })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for item in rows {
-            let (account_key, server_url, username, enabled, updated_at, ct) =
-                item.map_err(|e| e.to_string())?;
-            let aad = build_aad(&aad_prefix, &[&account_key]);
-            let pt = open_sealed(key, &aad, &ct)?;
-            let payload_json = String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (stored_ak, legacy_server_url, legacy_username, enabled, updated_at, ct) in rows {
+            let (blind_id, account_key, server_url, username, slim_payload_json) =
+                if is_blind_account_id(&stored_ak) {
+                    let aad = build_aad(&acct_v2_aad, &[&stored_ak]);
+                    let pt = open_sealed(&key, &aad, &ct)?;
+                    let env: SealedAccountEnvelope = serde_json::from_slice(&pt)
+                        .map_err(|e| format!("Invalid sealed account envelope: {e}"))?;
+                    if blind_account_id(&sk, &env.account_key) != stored_ak {
+                        return Err("Account blind ID integrity mismatch".into());
+                    }
+                    (
+                        stored_ak,
+                        env.account_key,
+                        env.server_url,
+                        env.username,
+                        env.payload_json,
+                    )
+                } else {
+                    let aad = build_aad(&acct_v1_aad, &[&stored_ak]);
+                    let pt = open_sealed(&key, &aad, &ct)?;
+                    let payload_json = String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?;
+                    let b = blind_account_id(&sk, &stored_ak);
+                    (b, stored_ak, legacy_server_url, legacy_username, payload_json)
+                };
+
+            let mut dm_map = HashMap::new();
+            {
+                let mut s = reader
+                    .prepare_cached("SELECT dm_id, ciphertext FROM account_dm_ratchets WHERE blind_account_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let iter = s
+                    .query_map(params![blind_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for row in iter {
+                    let (dm_id, r_ct) = row.map_err(|e| e.to_string())?;
+                    let r_aad = build_aad(&dm_aad, &[&blind_id, &dm_id]);
+                    if let Ok(pt) = open_sealed(&key, &r_aad, &r_ct) {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&pt) {
+                            dm_map.insert(dm_id, val);
+                        }
+                    }
+                }
+            }
+
+            let mut cek_map = HashMap::new();
+            {
+                let mut s = reader
+                    .prepare_cached("SELECT channel_id, epoch, ciphertext FROM account_channel_ceks WHERE blind_account_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let iter = s
+                    .query_map(params![blind_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in iter {
+                    let (cid, ep, c_ct) = row.map_err(|e| e.to_string())?;
+                    let ep_str = ep.to_string();
+                    let c_aad = build_aad(&cek_aad, &[&blind_id, &cid, &ep_str]);
+                    if let Ok(pt) = open_sealed(&key, &c_aad, &c_ct) {
+                        if let Ok(cek_str) = String::from_utf8(pt.to_vec()) {
+                            cek_map.insert(format!("{cid}:{ep}"), serde_json::Value::String(cek_str));
+                        }
+                    }
+                }
+            }
+
+            let mut tk_map = HashMap::new();
+            {
+                let mut s = reader
+                    .prepare_cached("SELECT channel_id, ciphertext FROM account_treekem_states WHERE blind_account_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let iter = s
+                    .query_map(params![blind_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for row in iter {
+                    let (cid, t_ct) = row.map_err(|e| e.to_string())?;
+                    let t_aad = build_aad(&tk_aad, &[&blind_id, &cid]);
+                    if let Ok(pt) = open_sealed(&key, &t_aad, &t_ct) {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&pt) {
+                            tk_map.insert(cid, val);
+                        }
+                    }
+                }
+            }
+
+            let payload_json = merge_granular_into_payload(&slim_payload_json, dm_map, cek_map, tk_map)?;
             out.push(AccountSummaryDto {
                 account_key,
                 server_url,
@@ -1112,33 +2020,70 @@ impl StoreInner {
                 payload_json,
             });
         }
+        out.sort_by(|a, b| a.server_url.cmp(&b.server_url).then_with(|| a.username.cmp(&b.username)));
         Ok(out)
     }
 
     pub fn delete_account(&self, account_key: &str) -> Result<(), String> {
-        let _ = self.require_key()?;
-        self.conn
-            .execute("DELETE FROM accounts WHERE account_key = ?1", params![account_key])
-            .map_err(|e| e.to_string())?;
-        self.conn
-            .execute(
-                "DELETE FROM cached_message_tokens WHERE account_key = ?1",
-                params![account_key],
-            )
-            .map_err(|e| e.to_string())?;
-        self.conn
-            .execute(
+        let (_key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let deleted = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let mut count = 0usize;
+            for sql in [
+                "DELETE FROM accounts WHERE account_key = ?1",
+                "DELETE FROM account_dm_ratchets WHERE blind_account_id = ?1",
+                "DELETE FROM account_channel_ceks WHERE blind_account_id = ?1",
+                "DELETE FROM account_treekem_states WHERE blind_account_id = ?1",
                 "DELETE FROM cached_messages WHERE account_key = ?1",
-                params![account_key],
-            )
-            .map_err(|e| e.to_string())?;
+            ] {
+                count += tx.execute(sql, params![blind_id]).map_err(|e| e.to_string())?;
+            }
+            // Also clean up any legacy unblinded row if present.
+            count += tx
+                .execute("DELETE FROM accounts WHERE account_key = ?1", params![account_key])
+                .map_err(|e| e.to_string())?;
+            count += tx
+                .execute(
+                    "DELETE FROM cached_messages WHERE account_key = ?1",
+                    params![account_key],
+                )
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            count
+        };
+        self.note_deletes_and_maybe_vacuum(deleted as u64);
         Ok(())
     }
 
     pub fn get_pin(&self, pin_key: &str) -> Result<Option<String>, String> {
-        let key = self.require_key()?;
-        let row: Option<Vec<u8>> = self
-            .conn
+        let (key, sk) = self.require_keys_owned()?;
+        let blind_pid = blind_pin_id(&sk, pin_key);
+        let reader = self.readers.checkout()?;
+        let row: Option<Vec<u8>> = reader
+            .query_row(
+                "SELECT ciphertext FROM tofu_pins WHERE pin_key = ?1",
+                params![blind_pid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(ct) = row {
+            let aad = build_aad(&self.config.aad_prefix("pin-v2"), &[&blind_pid]);
+            let pt = open_sealed(&key, &aad, &ct)?;
+            let env: SealedPinEnvelope =
+                serde_json::from_slice(&pt).map_err(|e| format!("Invalid sealed pin: {e}"))?;
+            if blind_pin_id(&sk, &env.pin_key) != blind_pid {
+                return Err("Pin blind ID integrity mismatch".into());
+            }
+            return Ok(Some(env.fingerprint));
+        }
+        // Legacy fallback.
+        let legacy: Option<Vec<u8>> = reader
             .query_row(
                 "SELECT ciphertext FROM tofu_pins WHERE pin_key = ?1",
                 params![pin_key],
@@ -1146,10 +2091,10 @@ impl StoreInner {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        match row {
+        match legacy {
             Some(ct) => {
                 let aad = build_aad(&self.config.aad_prefix("pin"), &[pin_key]);
-                let pt = open_sealed(key, &aad, &ct)?;
+                let pt = open_sealed(&key, &aad, &ct)?;
                 Ok(Some(String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?))
             }
             None => Ok(None),
@@ -1157,32 +2102,55 @@ impl StoreInner {
     }
 
     pub fn set_pin(&self, pin_key: &str, fingerprint: &str) -> Result<(), String> {
-        let key = self.require_key()?;
-        let aad = build_aad(&self.config.aad_prefix("pin"), &[pin_key]);
-        let ct = seal(key, &aad, fingerprint.as_bytes())?;
-        self.conn
-            .execute(
-                "INSERT INTO tofu_pins (pin_key, ciphertext) VALUES (?1, ?2)
-                 ON CONFLICT(pin_key) DO UPDATE SET ciphertext=excluded.ciphertext",
-                params![pin_key, ct],
-            )
-            .map_err(|e| e.to_string())?;
+        let (key, sk) = self.require_keys_owned()?;
+        let blind_pid = blind_pin_id(&sk, pin_key);
+        let env = SealedPinEnvelope {
+            v: 2,
+            pin_key: pin_key.to_string(),
+            fingerprint: fingerprint.to_string(),
+        };
+        let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+        let aad = build_aad(&self.config.aad_prefix("pin-v2"), &[&blind_pid]);
+        let ct = seal(&key, &aad, &env_bytes)?;
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO tofu_pins (pin_key, ciphertext) VALUES (?1, ?2)
+             ON CONFLICT(pin_key) DO UPDATE SET ciphertext = excluded.ciphertext",
+            params![blind_pid, ct],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn delete_pin(&self, pin_key: &str) -> Result<(), String> {
-        let _ = self.require_key()?;
-        self.conn
-            .execute("DELETE FROM tofu_pins WHERE pin_key = ?1", params![pin_key])
-            .map_err(|e| e.to_string())?;
+        let (_key, sk) = self.require_keys_owned()?;
+        let blind_pid = blind_pin_id(&sk, pin_key);
+        let deleted = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            let a = conn
+                .execute("DELETE FROM tofu_pins WHERE pin_key = ?1", params![blind_pid])
+                .map_err(|e| e.to_string())?;
+            let b = conn
+                .execute("DELETE FROM tofu_pins WHERE pin_key = ?1", params![pin_key])
+                .map_err(|e| e.to_string())?;
+            a + b
+        };
+        self.note_deletes_and_maybe_vacuum(deleted as u64);
         Ok(())
     }
 
     pub fn list_pins(&self) -> Result<HashMap<String, String>, String> {
-        let key = self.require_key()?;
-        let aad_prefix = self.config.aad_prefix("pin");
-        let mut stmt = self
-            .conn
+        let (key, sk) = self.require_keys_owned()?;
+        let v2_prefix = self.config.aad_prefix("pin-v2");
+        let v1_prefix = self.config.aad_prefix("pin");
+        let reader = self.readers.checkout()?;
+        let mut stmt = reader
             .prepare("SELECT pin_key, ciphertext FROM tofu_pins")
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1190,33 +2158,50 @@ impl StoreInner {
             .map_err(|e| e.to_string())?;
         let mut map = HashMap::new();
         for item in rows {
-            let (pk, ct) = item.map_err(|e| e.to_string())?;
-            let aad = build_aad(&aad_prefix, &[&pk]);
-            let pt = open_sealed(key, &aad, &ct)?;
-            map.insert(pk, String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?);
+            let (stored_pk, ct) = item.map_err(|e| e.to_string())?;
+            if is_blind_pin_id(&stored_pk) {
+                let aad = build_aad(&v2_prefix, &[&stored_pk]);
+                let pt = open_sealed(&key, &aad, &ct)?;
+                let env: SealedPinEnvelope =
+                    serde_json::from_slice(&pt).map_err(|e| format!("Invalid sealed pin: {e}"))?;
+                if blind_pin_id(&sk, &env.pin_key) != stored_pk {
+                    return Err("Pin blind ID integrity mismatch".into());
+                }
+                map.insert(env.pin_key, env.fingerprint);
+            } else {
+                let aad = build_aad(&v1_prefix, &[&stored_pk]);
+                let pt = open_sealed(&key, &aad, &ct)?;
+                map.insert(
+                    stored_pk,
+                    String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?,
+                );
+            }
         }
         Ok(map)
     }
 
     pub fn upsert_meta_contact(&self, id: &str, payload_json: &str) -> Result<(), String> {
-        let key = self.require_key()?;
+        let key = self.require_key_owned()?;
         let aad = build_aad(&self.config.aad_prefix("meta"), &[id]);
-        let ct = seal(key, &aad, payload_json.as_bytes())?;
-        self.conn
-            .execute(
-                "INSERT INTO meta_contacts (id, ciphertext) VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext",
-                params![id, ct],
-            )
-            .map_err(|e| e.to_string())?;
+        let ct = seal(&key, &aad, payload_json.as_bytes())?;
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO meta_contacts (id, ciphertext) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET ciphertext = excluded.ciphertext",
+            params![id, ct],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn list_meta_contacts(&self) -> Result<Vec<MetaContactDto>, String> {
-        let key = self.require_key()?;
+        let key = self.require_key_owned()?;
         let aad_prefix = self.config.aad_prefix("meta");
-        let mut stmt = self
-            .conn
+        let reader = self.readers.checkout()?;
+        let mut stmt = reader
             .prepare("SELECT id, ciphertext FROM meta_contacts")
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1226,7 +2211,7 @@ impl StoreInner {
         for item in rows {
             let (id, ct) = item.map_err(|e| e.to_string())?;
             let aad = build_aad(&aad_prefix, &[&id]);
-            let pt = open_sealed(key, &aad, &ct)?;
+            let pt = open_sealed(&key, &aad, &ct)?;
             out.push(MetaContactDto {
                 id,
                 payload_json: String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?,
@@ -1236,33 +2221,41 @@ impl StoreInner {
     }
 
     pub fn delete_meta_contact(&self, id: &str) -> Result<(), String> {
-        let _ = self.require_key()?;
-        self.conn
-            .execute("DELETE FROM meta_contacts WHERE id = ?1", params![id])
-            .map_err(|e| e.to_string())?;
+        let _ = self.require_key_owned()?;
+        let deleted = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            conn.execute("DELETE FROM meta_contacts WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?
+        };
+        self.note_deletes_and_maybe_vacuum(deleted as u64);
         Ok(())
     }
 
     pub fn get_preference(&self, pref_key: &str) -> Result<Option<String>, String> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value_json FROM preferences WHERE pref_key = ?1",
-                params![pref_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
+        let raw: Option<String> = {
+            let reader = self.readers.checkout()?;
+            reader
+                .query_row(
+                    "SELECT value_json FROM preferences WHERE pref_key = ?1",
+                    params![pref_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+        };
         match raw {
             None => Ok(None),
             Some(stored) => {
                 if let Some(b64) = stored.strip_prefix(PREF_ENC_PREFIX) {
-                    let key = self.require_key()?;
+                    let key = self.require_key_owned()?;
                     let blob = B64
                         .decode(b64)
                         .map_err(|e| format!("Corrupt encrypted preference: {e}"))?;
                     let aad = build_aad(&self.config.aad_prefix("pref"), &[pref_key]);
-                    let pt = open_sealed(key, &aad, &blob)?;
+                    let pt = open_sealed(&key, &aad, &blob)?;
                     let decoded = String::from_utf8(pt.to_vec())
                         .map_err(|e| format!("Invalid UTF-8 preference: {e}"))?;
                     Ok(Some(decoded))
@@ -1275,17 +2268,20 @@ impl StoreInner {
     }
 
     pub fn set_preference(&self, pref_key: &str, value_json: &str) -> Result<(), String> {
-        let key = self.require_key()?;
+        let key = self.require_key_owned()?;
         let aad = build_aad(&self.config.aad_prefix("pref"), &[pref_key]);
-        let ct = seal(key, &aad, value_json.as_bytes())?;
+        let ct = seal(&key, &aad, value_json.as_bytes())?;
         let encoded = format!("{PREF_ENC_PREFIX}{}", B64.encode(&ct));
-        self.conn
-            .execute(
-                "INSERT INTO preferences (pref_key, value_json) VALUES (?1, ?2)
-                 ON CONFLICT(pref_key) DO UPDATE SET value_json=excluded.value_json",
-                params![pref_key, encoded],
-            )
-            .map_err(|e| e.to_string())?;
+        let conn = self
+            .writer
+            .lock()
+            .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO preferences (pref_key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(pref_key) DO UPDATE SET value_json = excluded.value_json",
+            params![pref_key, encoded],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1294,95 +2290,114 @@ impl StoreInner {
         msgs: &[CachedMessageDto],
         max_per_conv: Option<i64>,
     ) -> Result<(), String> {
-        let (key, sk) = self.require_keys()?;
+        let (key, sk) = self.require_keys_owned()?;
         let cap = max_per_conv
             .unwrap_or(DEFAULT_MAX_MESSAGES_PER_CONV)
             .clamp(50, 2000);
         let aad_prefix = self.config.aad_prefix("msg");
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut touched: Vec<(String, String)> = Vec::new();
-        for m in msgs {
-            let aad = build_aad(&aad_prefix, &[&m.account_key, &m.channel_id, &m.message_id]);
-            let raw = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-            let ct = seal(key, &aad, &raw)?;
-            tx.execute(
-                "INSERT INTO cached_messages (account_key, channel_id, message_id, created_at, ciphertext)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(account_key, channel_id, message_id) DO UPDATE SET
-                   created_at=excluded.created_at,
-                   ciphertext=excluded.ciphertext",
-                params![m.account_key, m.channel_id, m.message_id, m.created_at, ct],
-            )
-            .map_err(|e| e.to_string())?;
-
-            // Rebuild blind-token index entries for this message atomically.
-            tx.execute(
-                "DELETE FROM cached_message_tokens
-                 WHERE account_key = ?1 AND channel_id = ?2 AND message_id = ?3",
-                params![m.account_key, m.channel_id, m.message_id],
-            )
-            .map_err(|e| e.to_string())?;
-            let tokens = tokenize_for_index(&m.search_text, &m.author_name);
-            let mut ins = tx
+        let deleted_count = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let mut touched: Vec<(String, String)> = Vec::new();
+            let mut msg_ins = tx
+                .prepare_cached(
+                    "INSERT INTO cached_messages (account_key, channel_id, message_id, created_at, ciphertext)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(account_key, channel_id, message_id) DO UPDATE SET
+                       created_at = excluded.created_at,
+                       ciphertext = excluded.ciphertext",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut tok_del = tx
+                .prepare_cached(
+                    "DELETE FROM cached_message_tokens
+                     WHERE account_key = ?1 AND channel_id = ?2 AND message_id = ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut tok_ins = tx
                 .prepare_cached(
                     "INSERT OR IGNORE INTO cached_message_tokens (account_key, channel_id, message_id, token_hmac, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 )
                 .map_err(|e| e.to_string())?;
-            if tokens.is_empty() {
-                ins.execute(params![
-                    m.account_key,
-                    m.channel_id,
-                    m.message_id,
-                    [].as_slice(),
-                    m.created_at
-                ])
-                .map_err(|e| e.to_string())?;
-            } else {
-                for tok in tokens {
-                    let h = compute_token_hmac(sk, &m.account_key, &tok);
-                    ins.execute(params![
-                        m.account_key,
-                        m.channel_id,
-                        m.message_id,
-                        h.as_slice(),
-                        m.created_at
-                    ])
+
+            for m in msgs {
+                let blind_id = blind_account_id(&sk, &m.account_key);
+                let aad = build_aad(&aad_prefix, &[&blind_id, &m.channel_id, &m.message_id]);
+                let raw = Zeroizing::new(serde_json::to_vec(m).map_err(|e| e.to_string())?);
+                let ct = seal(&key, &aad, &raw)?;
+                msg_ins
+                    .execute(params![blind_id, m.channel_id, m.message_id, m.created_at, ct])
                     .map_err(|e| e.to_string())?;
+
+                // Rebuild blind-token index entries for this message atomically.
+                tok_del
+                    .execute(params![blind_id, m.channel_id, m.message_id])
+                    .map_err(|e| e.to_string())?;
+                let tokens = tokenize_for_index(&m.search_text, &m.author_name);
+                if tokens.is_empty() {
+                    tok_ins
+                        .execute(params![
+                            blind_id,
+                            m.channel_id,
+                            m.message_id,
+                            [].as_slice(),
+                            m.created_at
+                        ])
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    for tok in tokens {
+                        let h = compute_token_hmac(&sk, &blind_id, &tok);
+                        tok_ins
+                            .execute(params![
+                                blind_id,
+                                m.channel_id,
+                                m.message_id,
+                                h.as_slice(),
+                                m.created_at
+                            ])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+
+                let pair = (blind_id, m.channel_id.clone());
+                if !touched.contains(&pair) {
+                    touched.push(pair);
                 }
             }
+            drop(msg_ins);
+            drop(tok_del);
+            drop(tok_ins);
 
-            let pair = (m.account_key.clone(), m.channel_id.clone());
-            if !touched.contains(&pair) {
-                touched.push(pair);
+            // ON DELETE CASCADE automatically removes matching rows in cached_message_tokens.
+            let mut pruned = 0usize;
+            {
+                let mut prune_stmt = tx
+                    .prepare_cached(
+                        "DELETE FROM cached_messages
+                         WHERE account_key = ?1 AND channel_id = ?2
+                           AND message_id NOT IN (
+                             SELECT message_id FROM cached_messages
+                             WHERE account_key = ?1 AND channel_id = ?2
+                             ORDER BY created_at DESC, message_id DESC
+                             LIMIT ?3
+                           )",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for (bid, cid) in touched {
+                    pruned += prune_stmt
+                        .execute(params![bid, cid, cap])
+                        .map_err(|e| e.to_string())?;
+                }
             }
-        }
-        for (ak, cid) in touched {
-            tx.execute(
-                "DELETE FROM cached_messages
-                 WHERE account_key = ?1 AND channel_id = ?2
-                   AND message_id NOT IN (
-                     SELECT message_id FROM cached_messages
-                     WHERE account_key = ?1 AND channel_id = ?2
-                     ORDER BY created_at DESC, message_id DESC
-                     LIMIT ?3
-                   )",
-                params![ak, cid, cap],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.execute(
-                "DELETE FROM cached_message_tokens
-                 WHERE account_key = ?1 AND channel_id = ?2
-                   AND message_id NOT IN (
-                     SELECT message_id FROM cached_messages
-                     WHERE account_key = ?1 AND channel_id = ?2
-                   )",
-                params![ak, cid],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        harden_wal_perms(&self.data_dir, &self.config.db_filename);
+            tx.commit().map_err(|e| e.to_string())?;
+            harden_wal_perms(&self.data_dir, &self.config.db_filename);
+            pruned
+        };
+        self.note_deletes_and_maybe_vacuum(deleted_count as u64);
         Ok(())
     }
 
@@ -1392,12 +2407,13 @@ impl StoreInner {
         channel_id: &str,
         limit: i64,
     ) -> Result<Vec<CachedMessageDto>, String> {
-        let key = self.require_key()?;
+        let (key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
         let cap = limit.clamp(1, DEFAULT_MAX_MESSAGES_PER_CONV);
         let aad_prefix = self.config.aad_prefix("msg");
-        let mut stmt = self
-            .conn
-            .prepare(
+        let reader = self.readers.checkout()?;
+        let mut stmt = reader
+            .prepare_cached(
                 "SELECT message_id, ciphertext FROM cached_messages
                  WHERE account_key = ?1 AND channel_id = ?2
                  ORDER BY created_at DESC, message_id DESC
@@ -1405,15 +2421,15 @@ impl StoreInner {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![account_key, channel_id, cap], |r| {
+            .query_map(params![blind_id, channel_id, cap], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
             })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for item in rows {
             let (mid, ct) = item.map_err(|e| e.to_string())?;
-            let aad = build_aad(&aad_prefix, &[account_key, channel_id, &mid]);
-            let pt = open_sealed(key, &aad, &ct)?;
+            let aad = build_aad(&aad_prefix, &[&blind_id, channel_id, &mid]);
+            let pt = open_sealed(&key, &aad, &ct)?;
             let dto: CachedMessageDto = serde_json::from_slice(&pt).map_err(|e| e.to_string())?;
             out.push(dto);
         }
@@ -1427,14 +2443,21 @@ impl StoreInner {
         channel_id: &str,
         message_id: &str,
     ) -> Result<(), String> {
-        let _ = self.require_key()?;
+        let (_key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
         // ON DELETE CASCADE automatically cleans up matching rows in cached_message_tokens.
-        self.conn
-            .execute(
+        let deleted = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            conn.execute(
                 "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id = ?2 AND message_id = ?3",
-                params![account_key, channel_id, message_id],
+                params![blind_id, channel_id, message_id],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        };
+        self.note_deletes_and_maybe_vacuum(deleted as u64);
         Ok(())
     }
 
@@ -1446,8 +2469,9 @@ impl StoreInner {
         account_key: &str,
         active_channel_ids: &[String],
     ) -> Result<usize, String> {
-        let _ = self.require_key()?;
-        let active: std::collections::HashSet<String> = active_channel_ids
+        let (_key, sk) = self.require_keys_owned()?;
+        let blind_id = blind_account_id(&sk, account_key);
+        let active: HashSet<String> = active_channel_ids
             .iter()
             .map(|c| c.trim().to_ascii_lowercase())
             .filter(|c| !c.is_empty())
@@ -1456,12 +2480,12 @@ impl StoreInner {
             return Ok(0);
         }
         let cached_cids: Vec<String> = {
-            let mut stmt = self
-                .conn
+            let reader = self.readers.checkout()?;
+            let mut stmt = reader
                 .prepare("SELECT DISTINCT channel_id FROM cached_messages WHERE account_key = ?1")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![account_key], |r| r.get::<_, String>(0))
+                .query_map(params![blind_id], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
         };
@@ -1472,24 +2496,33 @@ impl StoreInner {
         if departed.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut deleted = 0usize;
-        for cid in &departed {
-            deleted += tx
-                .execute(
-                    "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id = ?2",
-                    params![account_key, cid],
-                )
-                .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
+        let deleted = {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(|_| "SQLite writer lock poisoned".to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let mut count = 0usize;
+            for cid in &departed {
+                count += tx
+                    .execute(
+                        "DELETE FROM cached_messages WHERE account_key = ?1 AND channel_id = ?2",
+                        params![blind_id, cid],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            count
+        };
+        self.note_deletes_and_maybe_vacuum(deleted as u64);
         Ok(deleted)
     }
 
     fn lookup_indexed_candidates(
         &self,
+        reader: &Connection,
         sk: &[u8; 32],
-        account_key: &str,
+        blind_id: &str,
         channel_id: Option<&str>,
         query_tokens: &[String],
         max_candidates: usize,
@@ -1500,10 +2533,9 @@ impl StoreInner {
         let mut sets: Vec<Vec<(String, String, String, String)>> = Vec::with_capacity(query_tokens.len());
         let cap = (max_candidates.saturating_mul(4)).clamp(100, 4000) as i64;
         for tok in query_tokens {
-            let h = compute_token_hmac(sk, account_key, tok);
+            let h = compute_token_hmac(sk, blind_id, tok);
             let rows: Vec<(String, String, String, String)> = if let Some(cid) = channel_id {
-                let mut stmt = self
-                    .conn
+                let mut stmt = reader
                     .prepare_cached(
                         "SELECT DISTINCT account_key, channel_id, message_id, created_at
                          FROM cached_message_tokens
@@ -1513,7 +2545,7 @@ impl StoreInner {
                     )
                     .map_err(|e| e.to_string())?;
                 let collected = stmt
-                    .query_map(params![h.as_slice(), account_key, cid, cap], |r| {
+                    .query_map(params![h.as_slice(), blind_id, cid, cap], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1526,8 +2558,7 @@ impl StoreInner {
                     .map_err(|e| e.to_string())?;
                 collected
             } else {
-                let mut stmt = self
-                    .conn
+                let mut stmt = reader
                     .prepare_cached(
                         "SELECT DISTINCT account_key, channel_id, message_id, created_at
                          FROM cached_message_tokens
@@ -1537,7 +2568,7 @@ impl StoreInner {
                     )
                     .map_err(|e| e.to_string())?;
                 let collected = stmt
-                    .query_map(params![h.as_slice(), account_key, cap], |r| {
+                    .query_map(params![h.as_slice(), blind_id, cap], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1592,7 +2623,7 @@ impl StoreInner {
         limit: usize,
         max_scan: Option<usize>,
     ) -> Result<Vec<SearchHitDto>, String> {
-        let (key, sk) = self.require_keys()?;
+        let (key, sk) = self.require_keys_owned()?;
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return Ok(Vec::new());
@@ -1601,6 +2632,8 @@ impl StoreInner {
         let idx_scan_cap = max_scan.unwrap_or(DEFAULT_SEARCH_MAX_SCAN_INDEXED).clamp(1, 5000);
         let fb_scan_cap = max_scan.unwrap_or(DEFAULT_SEARCH_MAX_SCAN_FALLBACK).clamp(1, 5000);
         let aad_prefix = self.config.aad_prefix("msg");
+        let blind_filter = account_key.map(|ak| blind_account_id(&sk, ak));
+        let reader = self.readers.checkout()?;
 
         let mut query_tokens: Vec<String> = Vec::new();
         for w in extract_word_runs(&needle) {
@@ -1641,11 +2674,10 @@ impl StoreInner {
                     }
                 })
                 .collect();
-            let accounts: Vec<String> = match account_key {
-                Some(ak) => vec![ak.to_string()],
+            let accounts: Vec<String> = match blind_filter.as_deref() {
+                Some(bid) => vec![bid.to_string()],
                 None => {
-                    let mut stmt = self
-                        .conn
+                    let mut stmt = reader
                         .prepare("SELECT DISTINCT account_key FROM cached_messages")
                         .map_err(|e| e.to_string())?;
                     let rows = stmt
@@ -1655,30 +2687,35 @@ impl StoreInner {
                 }
             };
             let mut candidates: Vec<(String, String, String, String)> = Vec::new();
-            for ak in accounts {
-                let mut part =
-                    self.lookup_indexed_candidates(sk, &ak, channel_id, &index_tokens, idx_scan_cap)?;
+            for bid in accounts {
+                let mut part = self.lookup_indexed_candidates(
+                    &reader,
+                    &sk,
+                    &bid,
+                    channel_id,
+                    &index_tokens,
+                    idx_scan_cap,
+                )?;
                 candidates.append(&mut part);
             }
             candidates.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
 
-            for (ak, cid, mid, _) in candidates.into_iter().take(idx_scan_cap) {
+            for (bid, cid, mid, _) in candidates.into_iter().take(idx_scan_cap) {
                 if hits.len() >= max_hits {
                     break;
                 }
-                let ct_opt: Option<Vec<u8>> = self
-                    .conn
+                let ct_opt: Option<Vec<u8>> = reader
                     .query_row(
                         "SELECT ciphertext FROM cached_messages
                          WHERE account_key = ?1 AND channel_id = ?2 AND message_id = ?3",
-                        params![ak, cid, mid],
+                        params![bid, cid, mid],
                         |r| r.get(0),
                     )
                     .optional()
                     .map_err(|e| e.to_string())?;
                 if let Some(ct) = ct_opt {
-                    let aad = build_aad(&aad_prefix, &[&ak, &cid, &mid]);
-                    if let Ok(pt) = open_sealed(key, &aad, &ct) {
+                    let aad = build_aad(&aad_prefix, &[&bid, &cid, &mid]);
+                    if let Ok(pt) = open_sealed(&key, &aad, &ct) {
                         if let Ok(m) = serde_json::from_slice::<CachedMessageDto>(&pt) {
                             if matches_query(&m, &needle, &query_tokens) {
                                 let k = (m.account_key.clone(), m.channel_id.clone(), m.message_id.clone());
@@ -1702,14 +2739,14 @@ impl StoreInner {
 
         // 2. Bounded fallback scan for mid-word substrings, non-word queries, or fewer than `limit` hits
         if hits.len() < max_hits {
-            let mut process_row = |ak: String, cid: String, mid: String, ct: Vec<u8>| -> bool {
-                let k = (ak.clone(), cid.clone(), mid.clone());
-                if seen_ids.contains(&k) {
-                    return true;
-                }
-                let aad = build_aad(&aad_prefix, &[&ak, &cid, &mid]);
-                if let Ok(pt) = open_sealed(key, &aad, &ct) {
+            let mut process_row = |bid: String, cid: String, mid: String, ct: Vec<u8>| -> bool {
+                let aad = build_aad(&aad_prefix, &[&bid, &cid, &mid]);
+                if let Ok(pt) = open_sealed(&key, &aad, &ct) {
                     if let Ok(m) = serde_json::from_slice::<CachedMessageDto>(&pt) {
+                        let k = (m.account_key.clone(), m.channel_id.clone(), m.message_id.clone());
+                        if seen_ids.contains(&k) {
+                            return true;
+                        }
                         if matches_query(&m, &needle, &query_tokens) {
                             seen_ids.insert(k);
                             let snippet: String = m.search_text.chars().take(120).collect();
@@ -1731,11 +2768,10 @@ impl StoreInner {
             };
 
             let scan_limit = fb_scan_cap as i64;
-            match (account_key, channel_id) {
-                (Some(ak), Some(cid)) => {
-                    let mut stmt = self
-                        .conn
-                        .prepare(
+            match (blind_filter.as_deref(), channel_id) {
+                (Some(bid), Some(cid)) => {
+                    let mut stmt = reader
+                        .prepare_cached(
                             "SELECT account_key, channel_id, message_id, ciphertext
                              FROM cached_messages
                              WHERE account_key = ?1 AND channel_id = ?2
@@ -1743,7 +2779,7 @@ impl StoreInner {
                         )
                         .map_err(|e| e.to_string())?;
                     let rows = stmt
-                        .query_map(params![ak, cid, scan_limit], |r| {
+                        .query_map(params![bid, cid, scan_limit], |r| {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                         })
                         .map_err(|e| e.to_string())?;
@@ -1754,10 +2790,9 @@ impl StoreInner {
                         }
                     }
                 }
-                (Some(ak), None) => {
-                    let mut stmt = self
-                        .conn
-                        .prepare(
+                (Some(bid), None) => {
+                    let mut stmt = reader
+                        .prepare_cached(
                             "SELECT account_key, channel_id, message_id, ciphertext
                              FROM cached_messages
                              WHERE account_key = ?1
@@ -1765,7 +2800,7 @@ impl StoreInner {
                         )
                         .map_err(|e| e.to_string())?;
                     let rows = stmt
-                        .query_map(params![ak, scan_limit], |r| {
+                        .query_map(params![bid, scan_limit], |r| {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                         })
                         .map_err(|e| e.to_string())?;
@@ -1777,9 +2812,8 @@ impl StoreInner {
                     }
                 }
                 (None, Some(cid)) => {
-                    let mut stmt = self
-                        .conn
-                        .prepare(
+                    let mut stmt = reader
+                        .prepare_cached(
                             "SELECT account_key, channel_id, message_id, ciphertext
                              FROM cached_messages
                              WHERE channel_id = ?1
@@ -1799,9 +2833,8 @@ impl StoreInner {
                     }
                 }
                 (None, None) => {
-                    let mut stmt = self
-                        .conn
-                        .prepare(
+                    let mut stmt = reader
+                        .prepare_cached(
                             "SELECT account_key, channel_id, message_id, ciphertext
                              FROM cached_messages
                              ORDER BY created_at DESC LIMIT ?1",
@@ -1835,8 +2868,8 @@ pub fn init_store_for_app_with_config(
         .path()
         .app_data_dir()
         .map_err(|e| format!("Failed resolving app_data_dir: {e}"))?;
-    let inner = StoreInner::open_with_config(dir, true, config)?;
-    *state.0.lock().map_err(|_| "Store lock poisoned")? = Some(inner);
+    let inner = Arc::new(StoreInner::open_with_config(dir, true, config)?);
+    *state.0.write().map_err(|_| "Store lock poisoned")? = Some(inner);
     Ok(())
 }
 
@@ -1844,22 +2877,39 @@ pub fn init_store_for_app(app: &AppHandle, state: &StoreState) -> Result<(), Str
     init_store_for_app_with_config(app, state, StoreConfig::pager())
 }
 
-fn with_store_arc<T, F>(store_arc: &Arc<Mutex<Option<StoreInner>>>, f: F) -> Result<T, String>
+fn clone_store_arc(store_arc: &Arc<RwLock<Option<Arc<StoreInner>>>>) -> Result<Arc<StoreInner>, String> {
+    let guard = store_arc.read().map_err(|_| "Store lock poisoned")?;
+    guard
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "Store not initialized".to_string())
+}
+
+fn with_store_arc<T, F>(store_arc: &Arc<RwLock<Option<Arc<StoreInner>>>>, f: F) -> Result<T, String>
 where
-    F: FnOnce(&mut StoreInner) -> Result<T, String>,
+    F: FnOnce(&StoreInner) -> Result<T, String>,
 {
-    let mut guard = store_arc.lock().map_err(|_| "Store lock poisoned")?;
-    let inner = guard
-        .as_mut()
-        .ok_or_else(|| "Store not initialized".to_string())?;
-    f(inner)
+    let inner = clone_store_arc(store_arc)?;
+    f(&inner)
 }
 
 fn with_store<T, F>(state: &State<'_, StoreState>, f: F) -> Result<T, String>
 where
-    F: FnOnce(&mut StoreInner) -> Result<T, String>,
+    F: FnOnce(&StoreInner) -> Result<T, String>,
 {
     with_store_arc(&state.0, f)
+}
+
+/// Best-effort encrypted preference read/write helpers for other core modules (e.g. updater).
+pub(crate) fn try_get_preference_if_unlocked(state: &StoreState, pref_key: &str) -> Option<String> {
+    let inner = clone_store_arc(&state.0).ok()?;
+    inner.get_preference(pref_key).ok().flatten()
+}
+
+pub(crate) fn try_set_preference_if_unlocked(state: &StoreState, pref_key: &str, value_json: &str) {
+    if let Ok(inner) = clone_store_arc(&state.0) {
+        let _ = inner.set_preference(pref_key, value_json);
+    }
 }
 
 #[tauri::command]
@@ -1923,7 +2973,10 @@ pub async fn store_setup_passphrase(
                 "Keystore is already initialized; use passphrase switch while unlocked".into(),
             );
         }
-        s.meta = meta;
+        {
+            let mut k = s.keys.write().map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            k.meta = meta;
+        }
         s.save_meta()?;
         s.set_unlocked_keys(mk)?;
         Ok(s.status())
@@ -1939,10 +2992,11 @@ pub async fn store_unlock_passphrase(
     crate::require_main_window(&window)?;
     let pass = Zeroizing::new(passphrase);
     let (meta_snapshot, wrap_aad) = with_store(&state, |s| {
-        if s.meta.mode != UnlockMode::MasterPassphrase {
+        let k = s.keys.read().map_err(|_| "Keystore keys lock poisoned".to_string())?;
+        if k.meta.mode != UnlockMode::MasterPassphrase {
             return Err("Keystore is not in master_passphrase mode".into());
         }
-        Ok((s.meta.clone(), s.config.aad_key_wrap()))
+        Ok((k.meta.clone(), s.config.aad_key_wrap()))
     })?;
 
     // Derive Argon2id KEK & unwrap outside the store mutex.
@@ -1996,7 +3050,7 @@ pub async fn store_switch_to_passphrase(
         return Err("Master passphrase must be at least 8 characters".into());
     }
     let (mk_copy, wrap_aad) = with_store(&state, |s| {
-        Ok((Zeroizing::new(*s.require_key()?), s.config.aad_key_wrap()))
+        Ok((s.require_key_owned()?, s.config.aad_key_wrap()))
     })?;
 
     let (meta, mk_back) =
@@ -2027,7 +3081,10 @@ pub async fn store_switch_to_passphrase(
         .map_err(|e| format!("Keystore rewrap task failed: {e}"))??;
 
     with_store(&state, |s| {
-        s.meta = meta;
+        {
+            let mut k = s.keys.write().map_err(|_| "Keystore keys lock poisoned".to_string())?;
+            k.meta = meta;
+        }
         s.save_meta()?;
         if s.use_os_keyring {
             keyring_delete(&s.config.keyring_service);
@@ -2077,19 +3134,127 @@ pub async fn store_upsert_account(
     username: String,
     enabled: bool,
     payload_json: String,
+    preserve_granular: Option<bool>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    let reg = handles.inner().clone();
+    let preserve = preserve_granular.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        // Resolve any CFKHv1 opaque key handles back to real keys inside Zeroizing buffer before sealing.
+        let unsealed = reg.unseal_account_payload_json(&payload_json)?;
+        with_store_arc(&store_arc, |s| {
+            s.upsert_account_with_options(
+                &account_key,
+                &server_url,
+                &username,
+                enabled,
+                &unsealed,
+                preserve,
+            )
+        })
+    })
+    .await
+    .map_err(|e| format!("Store upsert account task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn store_upsert_dm_ratchet(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    handles: State<'_, KeyHandleRegistry>,
+    account_key: String,
+    dm_id: String,
+    state_json: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
     let store_arc = Arc::clone(&state.0);
     let reg = handles.inner().clone();
     tokio::task::spawn_blocking(move || {
-        // Resolve any CFKHv1 opaque key handles back to real keys inside Zeroizing buffer before sealing.
-        let unsealed = reg.unseal_account_payload_json(&payload_json)?;
+        let unsealed = reg.unseal_dm_ratchet_state_json(&state_json)?;
         with_store_arc(&store_arc, |s| {
-            s.upsert_account(&account_key, &server_url, &username, enabled, &unsealed)
+            s.upsert_dm_ratchet(&account_key, &dm_id, &unsealed)
         })
     })
     .await
-    .map_err(|e| format!("Store upsert account task failed: {e}"))?
+    .map_err(|e| format!("Store upsert DM ratchet task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn store_delete_dm_ratchet(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    account_key: String,
+    dm_id: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.delete_dm_ratchet(&account_key, &dm_id))
+    })
+    .await
+    .map_err(|e| format!("Store delete DM ratchet task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn store_upsert_channel_cek(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    handles: State<'_, KeyHandleRegistry>,
+    account_key: String,
+    channel_id: String,
+    epoch: i64,
+    cek_b64: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let unsealed = reg.unseal_cek_b64(&cek_b64)?;
+        with_store_arc(&store_arc, |s| {
+            s.upsert_channel_cek(&account_key, &channel_id, epoch, &unsealed)
+        })
+    })
+    .await
+    .map_err(|e| format!("Store upsert channel CEK task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn store_upsert_treekem_state(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    handles: State<'_, KeyHandleRegistry>,
+    account_key: String,
+    channel_id: String,
+    state_json: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    let reg = handles.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let unsealed = reg.unseal_treekem_state_json(&state_json)?;
+        with_store_arc(&store_arc, |s| {
+            s.upsert_treekem_state(&account_key, &channel_id, &unsealed)
+        })
+    })
+    .await
+    .map_err(|e| format!("Store upsert TreeKEM task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn store_delete_treekem_state(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    account_key: String,
+    channel_id: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || {
+        with_store_arc(&store_arc, |s| s.delete_treekem_state(&account_key, &channel_id))
+    })
+    .await
+    .map_err(|e| format!("Store delete TreeKEM task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2417,7 +3582,7 @@ mod tests {
     #[test]
     fn passphrase_lifecycle_locks_and_fails_closed() {
         let dir = temp_dir("passphrase");
-        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        let s = StoreInner::open(dir.clone(), false).unwrap();
         assert!(!s.status().initialized);
         assert!(!s.status().unlocked);
         assert!(s.list_accounts().is_err());
@@ -2440,11 +3605,11 @@ mod tests {
 
         let locked = s.lock();
         assert!(!locked.unlocked);
-        assert!(s.search_key.is_none());
+        assert!(s.keys.read().unwrap().search_key.is_none());
         assert!(s.list_accounts().is_err());
 
         drop(s);
-        let mut s2 = StoreInner::open(dir.clone(), false).unwrap();
+        let s2 = StoreInner::open(dir.clone(), false).unwrap();
         assert!(s2.unlock_passphrase("wrong password").is_err());
         assert!(!s2.status().unlocked);
 
@@ -2476,7 +3641,7 @@ mod tests {
     #[test]
     fn message_cache_enforces_rolling_500_cap_and_prunes_tokens() {
         let dir = temp_dir("msgs");
-        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        let s = StoreInner::open(dir.clone(), false).unwrap();
         s.setup_passphrase("very-strong-test-pass").unwrap();
 
         let mut batch = Vec::new();
@@ -2512,7 +3677,9 @@ mod tests {
 
         // Evicted message's blind tokens were pruned too.
         let evicted_tok_count: i64 = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM cached_message_tokens WHERE message_id = 'm-0005'",
                 [],
@@ -2526,7 +3693,9 @@ mod tests {
             .unwrap();
         assert!(s.search_messages("marshmallow", 10).unwrap().is_empty());
         let del_tok_count: i64 = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM cached_message_tokens WHERE message_id = 'm-0515'",
                 [],
@@ -2544,7 +3713,7 @@ mod tests {
         let dir = temp_dir("blind_idx");
         let cfg = StoreConfig::desktop();
         let db_name = cfg.db_filename.clone();
-        let mut s = StoreInner::open_with_config(dir.clone(), false, cfg).unwrap();
+        let s = StoreInner::open_with_config(dir.clone(), false, cfg).unwrap();
         s.setup_passphrase("correct horse battery staple").unwrap();
 
         let ak1 = "https://one.example|alice";
@@ -2605,7 +3774,11 @@ mod tests {
         assert_eq!(mid_hits[0].message_id, "m-0104");
 
         // Backfill test: wipe tokens table, re-unlock, confirm tokens are restored.
-        s.conn.execute("DELETE FROM cached_message_tokens", []).unwrap();
+        s.writer
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM cached_message_tokens", [])
+            .unwrap();
         s.lock();
         s.unlock_passphrase("correct horse battery staple").unwrap();
         let after_backfill = s
@@ -2615,12 +3788,16 @@ mod tests {
         assert_eq!(after_backfill[0].message_id, "m-0042");
 
         // Delete account removes its tokens.
+        let sk_copy = *s.keys.read().unwrap().search_key.as_deref().unwrap();
+        let ak2_blind = blind_account_id(&sk_copy, ak2);
         s.delete_account(ak2).unwrap();
         let ak2_toks: i64 = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM cached_message_tokens WHERE account_key = ?1",
-                params![ak2],
+                params![ak2_blind],
                 |r| r.get(0),
             )
             .unwrap();
@@ -2650,7 +3827,7 @@ mod tests {
     fn enforces_private_unix_permissions_on_dir_db_meta_and_wal() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("perms");
-        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        let s = StoreInner::open(dir.clone(), false).unwrap();
         s.setup_passphrase("correct horse battery staple").unwrap();
         s.upsert_account(
             "https://fam.example|alice",
@@ -2841,7 +4018,7 @@ mod tests {
     #[test]
     fn preferences_encrypted_at_rest_zero_plaintext() {
         let dir = temp_dir("prefs_enc");
-        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        let s = StoreInner::open(dir.clone(), false).unwrap();
         assert!(s.set_preference("pager_prefs_v1", "{}").is_err());
 
         s.setup_passphrase("correct horse battery staple").unwrap();
@@ -2855,7 +4032,9 @@ mod tests {
         s.set_preference("pager_prefs_v1", &pref_json).unwrap();
 
         let stored_raw: String = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row(
                 "SELECT value_json FROM preferences WHERE pref_key = 'pager_prefs_v1'",
                 [],
@@ -2888,7 +4067,7 @@ mod tests {
             }
         }
 
-        let mut s2 = StoreInner::open(dir.clone(), false).unwrap();
+        let s2 = StoreInner::open(dir.clone(), false).unwrap();
         s2.unlock_passphrase("correct horse battery staple").unwrap();
         assert_eq!(
             s2.get_preference("pager_prefs_v1").unwrap().as_deref(),
@@ -2898,7 +4077,9 @@ mod tests {
         // Legacy plaintext preference rows continue to read cleanly while unlocked or locked,
         // and auto-migrate to enc:v1: on next write.
         let legacy_val = r#"{"theme":"amber"}"#;
-        s2.conn
+        s2.writer
+            .lock()
+            .unwrap()
             .execute(
                 "INSERT INTO preferences (pref_key, value_json) VALUES ('legacy_pref', ?1)",
                 params![legacy_val],
@@ -2912,7 +4093,9 @@ mod tests {
         s2.unlock_passphrase("correct horse battery staple").unwrap();
         s2.set_preference("legacy_pref", legacy_val).unwrap();
         let migrated: String = s2
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row(
                 "SELECT value_json FROM preferences WHERE pref_key = 'legacy_pref'",
                 [],
@@ -2932,7 +4115,7 @@ mod tests {
     #[test]
     fn setup_passphrase_rejects_already_initialized_store() {
         let dir = temp_dir("setup_guard");
-        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        let s = StoreInner::open(dir.clone(), false).unwrap();
         s.setup_passphrase("first-strong-pass").unwrap();
         s.set_pin("server:https://a.example", "fp-original")
             .unwrap();
@@ -2958,7 +4141,7 @@ mod tests {
     #[test]
     fn delete_pin_removes_persisted_pin() {
         let dir = temp_dir("del_pin");
-        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        let s = StoreInner::open(dir.clone(), false).unwrap();
         s.setup_passphrase("correct horse battery staple").unwrap();
         s.set_pin("server:https://one.example", "fp-1").unwrap();
         s.set_pin("server:https://two.example", "fp-2").unwrap();
@@ -3006,11 +4189,13 @@ mod tests {
             )
             .unwrap();
         }
-        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        let s = StoreInner::open(dir.clone(), false).unwrap();
         s.setup_passphrase("correct horse battery staple").unwrap();
         // Confirm schema migrated to include ON DELETE CASCADE.
         let sql: String = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='cached_message_tokens'",
                 [],
@@ -3038,23 +4223,275 @@ mod tests {
 
         // Deleting a message cascades to cached_message_tokens.
         let before_drop: i64 = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row("SELECT COUNT(*) FROM cached_message_tokens WHERE channel_id = 'ch-drop'", [], |r| r.get(0))
             .unwrap();
         assert!(before_drop > 0);
         assert_eq!(s.prune_departed_channels("acc1", &[]).unwrap(), 0); // safety guard
         assert_eq!(s.prune_departed_channels("acc1", &["ch-keep".to_string()]).unwrap(), 1);
         let after_drop: i64 = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row("SELECT COUNT(*) FROM cached_message_tokens WHERE channel_id = 'ch-drop'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(after_drop, 0);
         let kept: i64 = s
-            .conn
+            .writer
+            .lock()
+            .unwrap()
             .query_row("SELECT COUNT(*) FROM cached_messages WHERE channel_id = 'ch-keep'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept, 1);
 
+        drop(s);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_metadata_migrates_to_blinded_zero_plaintext_on_disk() {
+        let dir = temp_dir("blind_migrate");
+        let cfg = StoreConfig::desktop();
+        let db_name = cfg.db_filename.clone();
+        let db_path = dir.join(&db_name);
+
+        // Initialize store & passphrase first, then inject legacy v0 plaintext rows with user_version=0.
+        let s = StoreInner::open_with_config(dir.clone(), false, cfg.clone()).unwrap();
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        let (mk, sk) = s.require_keys_owned().unwrap();
+        let ak = "https://secret-hearth.example|alice_secret";
+        let pin_k = "server:https://secret-hearth.example";
+        let acct_payload = r#"{"user_id":"u1","cek_keyring":{"ch-1:1":"Y2VrMQ=="},"dm_ratchet_states":{"dm-1":{"step":3}}}"#;
+        let acct_ct = seal(&mk, &build_aad(&cfg.aad_prefix("account"), &[ak]), acct_payload.as_bytes()).unwrap();
+        let pin_ct = seal(&mk, &build_aad(&cfg.aad_prefix("pin"), &[pin_k]), b"fp-secret-123").unwrap();
+        let msg = make_msg(ak, "ch-1", "m-legacy", "2026-12-28T01:00:00Z", "legacy blinded secret", "Alice");
+        let msg_ct = seal(
+            &mk,
+            &build_aad(&cfg.aad_prefix("msg"), &[ak, "ch-1", "m-legacy"]),
+            &serde_json::to_vec(&msg).unwrap(),
+        )
+        .unwrap();
+        {
+            let conn = s.writer.lock().unwrap();
+            conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+            conn.execute(
+                "INSERT INTO accounts (account_key, server_url, username, enabled, updated_at, ciphertext)
+                 VALUES (?1, ?2, ?3, 1, 100, ?4)",
+                params![ak, "https://secret-hearth.example", "alice_secret", acct_ct],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tofu_pins (pin_key, ciphertext) VALUES (?1, ?2)",
+                params![pin_k, pin_ct],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cached_messages (account_key, channel_id, message_id, created_at, ciphertext)
+                 VALUES (?1, 'ch-1', 'm-legacy', '2026-12-28T01:00:00Z', ?2)",
+                params![ak, msg_ct],
+            )
+            .unwrap();
+        }
+        drop(s);
+
+        // Re-open & unlock triggers transactional migration + VACUUM.
+        let s2 = StoreInner::open_with_config(dir.clone(), false, cfg).unwrap();
+        s2.unlock_passphrase("correct horse battery staple").unwrap();
+        let ver: i64 = s2
+            .writer
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, BLIND_STORAGE_SCHEMA_VERSION);
+
+        let accts = s2.list_accounts().unwrap();
+        assert_eq!(accts.len(), 1);
+        assert_eq!(accts[0].account_key, ak);
+        assert_eq!(accts[0].server_url, "https://secret-hearth.example");
+        assert_eq!(accts[0].username, "alice_secret");
+        let parsed: serde_json::Value = serde_json::from_str(&accts[0].payload_json).unwrap();
+        assert_eq!(parsed["cek_keyring"]["ch-1:1"], "Y2VrMQ==");
+        assert_eq!(parsed["dm_ratchet_states"]["dm-1"]["step"], 3);
+
+        assert_eq!(s2.get_pin(pin_k).unwrap().as_deref(), Some("fp-secret-123"));
+        assert_eq!(s2.list_pins().unwrap().get(pin_k).map(String::as_str), Some("fp-secret-123"));
+        assert_eq!(s2.list_messages(ak, "ch-1", 10).unwrap().len(), 1);
+        assert_eq!(s2.search_messages_scoped("blinded", Some(ak), None, 10, None).unwrap().len(), 1);
+        assert_eq!(
+            blind_account_id(&sk, ak).starts_with(BLIND_ACCOUNT_PREFIX),
+            true
+        );
+
+        s2.lock();
+        drop(s2);
+
+        // Physical zero-plaintext check across DB and WAL files.
+        for needle in [b"secret-hearth.example".as_slice(), b"alice_secret".as_slice()] {
+            for fname in [db_name.as_str(), &format!("{db_name}-wal")] {
+                let p = dir.join(fname);
+                if p.exists() {
+                    let raw_bytes = fs::read(&p).unwrap();
+                    assert!(
+                        !raw_bytes.windows(needle.len()).any(|w| w == needle),
+                        "Plaintext metadata '{}' leaked in {fname} ({} bytes)",
+                        String::from_utf8_lossy(needle),
+                        db_path.metadata().map(|m| m.len()).unwrap_or(0)
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn granular_tables_update_without_rewriting_account_blob_and_cascade_on_delete() {
+        let dir = temp_dir("granular");
+        let s = StoreInner::open(dir.clone(), false).unwrap();
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        let ak = "https://fam.example|bob";
+        s.upsert_account(
+            ak,
+            "https://fam.example",
+            "bob",
+            true,
+            r#"{"user_id":"u-bob","cek_keyring":{},"dm_ratchet_states":{},"treekem_states":{}}"#,
+        )
+        .unwrap();
+
+        let (ct_before, ts_before): (Vec<u8>, i64) = s
+            .writer
+            .lock()
+            .unwrap()
+            .query_row("SELECT ciphertext, updated_at FROM accounts LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+
+        // Mutate granular rows only.
+        s.upsert_dm_ratchet(ak, "dm-42", r#"{"root_key":"rk1","step":9}"#).unwrap();
+        s.upsert_channel_cek(ak, "CH-7", 3, "Y2VrMw==").unwrap();
+        s.upsert_treekem_state(ak, "CH-7", r#"{"epoch":3,"leaf":0}"#).unwrap();
+
+        // Base account row must remain untouched.
+        let (ct_after, ts_after): (Vec<u8>, i64) = s
+            .writer
+            .lock()
+            .unwrap()
+            .query_row("SELECT ciphertext, updated_at FROM accounts LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(ct_before, ct_after);
+        assert_eq!(ts_before, ts_after);
+
+        // preserve_granular=true updates base metadata without dropping granular rows.
+        s.upsert_account_with_options(
+            ak,
+            "https://fam.example",
+            "bob",
+            true,
+            r#"{"user_id":"u-bob","display_name":"Bob Jr"}"#,
+            true,
+        )
+        .unwrap();
+
+        let accts = s.list_accounts().unwrap();
+        assert_eq!(accts.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&accts[0].payload_json).unwrap();
+        assert_eq!(v["display_name"], "Bob Jr");
+        assert_eq!(v["dm_ratchet_states"]["dm-42"]["step"], 9);
+        assert_eq!(v["cek_keyring"]["ch-7:3"], "Y2VrMw==");
+        assert_eq!(v["treekem_states"]["ch-7"]["epoch"], 3);
+
+        // delete_account removes all granular rows too.
+        s.delete_account(ak).unwrap();
+        let conn = s.writer.lock().unwrap();
+        for tbl in ["account_dm_ratchets", "account_channel_ceks", "account_treekem_states"] {
+            let cnt: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, 0, "expected {tbl} empty after delete_account");
+        }
+        drop(conn);
+        drop(s);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wal_reader_pool_handles_concurrent_reads_and_writes() {
+        let dir = temp_dir("wal_concurrent");
+        let s = Arc::new(StoreInner::open(dir.clone(), false).unwrap());
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        let ak = "https://fam.example|carol";
+        let seed: Vec<CachedMessageDto> = (0..25)
+            .map(|i| make_msg(ak, "ch-1", &format!("seed-{i}"), &format!("2026-12-28T00:00:{i:02}Z"), "campfire signal", "Carol"))
+            .collect();
+        s.upsert_messages(&seed, Some(500)).unwrap();
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let st = Arc::clone(&s);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..20 {
+                    let list = st.list_messages(ak, "ch-1", 50).unwrap();
+                    assert!(!list.is_empty());
+                    let hits = st.search_messages_scoped("signal", Some(ak), None, 10, None).unwrap();
+                    assert!(!hits.is_empty());
+                    if iter % 5 == 0 {
+                        let m = make_msg(
+                            ak,
+                            "ch-1",
+                            &format!("t{t}-{iter}"),
+                            &format!("2026-12-28T01:{t:02}:{iter:02}Z"),
+                            "campfire signal concurrent",
+                            "Carol",
+                        );
+                        st.upsert_messages(&[m], Some(500)).unwrap();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        drop(s);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_messages_cascade_rolling_cap_leaves_zero_orphan_tokens() {
+        let dir = temp_dir("cascade_cap");
+        let s = StoreInner::open(dir.clone(), false).unwrap();
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        let ak = "https://fam.example|dave";
+        let msgs: Vec<CachedMessageDto> = (0..60)
+            .map(|i| make_msg(ak, "ch-cap", &format!("c-{i:03}"), &format!("2026-12-28T02:{:02}:{:02}Z", i / 60, i % 60), &format!("tokenword{i}"), "Dave"))
+            .collect();
+        s.upsert_messages(&msgs, Some(50)).unwrap();
+
+        let conn = s.writer.lock().unwrap();
+        let msg_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cached_messages WHERE channel_id = 'ch-cap'", [], |r| r.get(0))
+            .unwrap();
+        let orphan_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cached_message_tokens t
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM cached_messages m
+                   WHERE m.account_key = t.account_key
+                     AND m.channel_id = t.channel_id
+                     AND m.message_id = t.message_id
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(msg_cnt, 50);
+        assert_eq!(orphan_cnt, 0);
+        drop(conn);
         drop(s);
         let _ = fs::remove_dir_all(dir);
     }
