@@ -476,52 +476,247 @@ pub fn has_usable_cpal_host() -> bool {
     has_in || has_out
 }
 
-pub fn list_audio_devices() -> NativeAudioDeviceListDto {
-    let host = cpal::default_host();
-    let default_in_name = host
-        .default_input_device()
-        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
-    let default_out_name = host
-        .default_output_device()
-        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
+fn has_alsa_card_ref(pcm_id: &str) -> bool {
+    let lower = pcm_id.trim().to_ascii_lowercase();
+    if lower.contains("card=") {
+        return true;
+    }
+    let rest = if let Some(r) = lower.strip_prefix("plughw:") {
+        r
+    } else if let Some(r) = lower.strip_prefix("hw:") {
+        r
+    } else {
+        return false;
+    };
+    let mut parts = rest.split(',');
+    matches!(parts.next(), Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
 
-    let mut inputs = Vec::new();
-    if let Ok(devs) = host.input_devices() {
-        for dev in devs {
-            let name = dev
-                .description()
-                .ok()
-                .map(|d| d.name().to_string())
-                .unwrap_or_else(|| dev.to_string());
-            if name.is_empty() {
-                continue;
+fn alsa_device_prefix_rank(pcm_id: &str) -> u8 {
+    let prefix = pcm_id
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match prefix.as_str() {
+        "sysdefault" => 0,
+        "front" => 1,
+        "plughw" => 2,
+        "hdmi" => 3,
+        "iec958" => 4,
+        "hw" => 10,
+        _ => 6,
+    }
+}
+
+pub(crate) fn is_non_endpoint_cpal_device(pcm_id: &str, label: &str, is_linux_alsa: bool) -> bool {
+    let id = pcm_id.trim();
+    let lbl = label.trim();
+    if lbl.is_empty() {
+        return true;
+    }
+    let id_lower = id.to_ascii_lowercase();
+    let lbl_lower = lbl.to_ascii_lowercase();
+
+    const GENERIC_ALIASES: &[&str] = &[
+        "default",
+        "communications",
+        "default audio device",
+        "system default",
+    ];
+    if GENERIC_ALIASES.contains(&id_lower.as_str()) || GENERIC_ALIASES.contains(&lbl_lower.as_str()) {
+        return true;
+    }
+
+    if id_lower.ends_with(".monitor")
+        || id_lower == "auto_null"
+        || lbl_lower.starts_with("monitor of ")
+        || lbl_lower == "dummy output"
+        || lbl_lower == "dummy input"
+    {
+        return true;
+    }
+
+    const PLUGIN_LABEL_SUBSTRINGS: &[&str] = &[
+        "discard all samples",
+        "rate converter plugin",
+        "plugin using speex",
+        "plugin for channel upmix",
+        "plugin for channel downmix",
+        "pipewire sound server",
+        "currently pipewire media server",
+        "pulseaudio sound server",
+        "jack audio connection kit",
+        "open sound system",
+    ];
+    if PLUGIN_LABEL_SUBSTRINGS.iter().any(|s| lbl_lower.contains(s))
+        || lbl_lower.starts_with("default alsa ")
+    {
+        return true;
+    }
+
+    if is_linux_alsa {
+        if !has_alsa_card_ref(id) {
+            return true;
+        }
+        let prefix = id_lower.split(':').next().unwrap_or("");
+        const REJECTED_ALSA_PREFIXES: &[&str] = &[
+            "null",
+            "default",
+            "pipewire",
+            "pulse",
+            "jack",
+            "oss",
+            "lavrate",
+            "samplerate",
+            "speexrate",
+            "speex",
+            "upmix",
+            "vdownmix",
+            "dmix",
+            "dsnoop",
+            "dshare",
+            "usbstream",
+            "surround21",
+            "surround40",
+            "surround41",
+            "surround50",
+            "surround51",
+            "surround71",
+            "a52",
+            "dca",
+            "ladspa",
+        ];
+        if REJECTED_ALSA_PREFIXES.contains(&prefix) {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub(crate) fn filter_and_dedupe_cpal_devices(
+    raw: Vec<(String, String, bool)>,
+    is_linux_alsa: bool,
+) -> Vec<NativeAudioDeviceDto> {
+    let mut out: Vec<NativeAudioDeviceDto> = Vec::new();
+    let mut index_by_label: HashMap<String, usize> = HashMap::new();
+    let mut rank_by_idx: Vec<u8> = Vec::new();
+
+    for (raw_id, raw_label, is_default) in raw {
+        let id = raw_id.trim().to_string();
+        let label = raw_label.trim().to_string();
+        if is_non_endpoint_cpal_device(&id, &label, is_linux_alsa) {
+            continue;
+        }
+        let norm_label = label.to_ascii_lowercase();
+        let rank = if is_linux_alsa {
+            alsa_device_prefix_rank(&id)
+        } else {
+            0
+        };
+        if let Some(&idx) = index_by_label.get(&norm_label) {
+            let prev_default = out[idx].is_default;
+            if is_linux_alsa && rank < rank_by_idx[idx] {
+                out[idx] = NativeAudioDeviceDto {
+                    id,
+                    label,
+                    is_default: prev_default || is_default,
+                };
+                rank_by_idx[idx] = rank;
+            } else if is_default {
+                out[idx].is_default = true;
             }
-            let is_default = default_in_name.as_deref() == Some(name.as_str());
-            inputs.push(NativeAudioDeviceDto {
-                id: name.clone(),
-                label: name,
+        } else {
+            let idx = out.len();
+            index_by_label.insert(norm_label, idx);
+            rank_by_idx.push(rank);
+            out.push(NativeAudioDeviceDto {
+                id,
+                label,
                 is_default,
             });
         }
     }
 
-    let mut outputs = Vec::new();
-    if let Ok(devs) = host.output_devices() {
-        for dev in devs {
-            let name = dev
-                .description()
-                .ok()
-                .map(|d| d.name().to_string())
-                .unwrap_or_else(|| dev.to_string());
-            if name.is_empty() {
-                continue;
+    out
+}
+
+pub fn list_audio_devices() -> NativeAudioDeviceListDto {
+    #[cfg(target_os = "linux")]
+    let (mut inputs, mut outputs) = (
+        crate::audio::list_linux_input_sources()
+            .into_iter()
+            .map(|d| NativeAudioDeviceDto {
+                id: d.id,
+                label: d.label,
+                is_default: d.is_default,
+            })
+            .collect::<Vec<_>>(),
+        crate::audio::list_linux_output_sinks()
+            .into_iter()
+            .map(|d| NativeAudioDeviceDto {
+                id: d.id,
+                label: d.label,
+                is_default: d.is_default,
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    #[cfg(not(target_os = "linux"))]
+    let (mut inputs, mut outputs) = (Vec::<NativeAudioDeviceDto>::new(), Vec::<NativeAudioDeviceDto>::new());
+
+    if inputs.is_empty() || outputs.is_empty() {
+        let host = cpal::default_host();
+        let is_linux_alsa = cfg!(target_os = "linux");
+
+        if inputs.is_empty() {
+            let default_in_name = host
+                .default_input_device()
+                .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
+            let mut raw_inputs = Vec::new();
+            if let Ok(devs) = host.input_devices() {
+                for dev in devs {
+                    let name = dev
+                        .description()
+                        .ok()
+                        .map(|d| d.name().to_string())
+                        .unwrap_or_else(|| dev.to_string());
+                    let id = if is_linux_alsa {
+                        dev.id().ok().map(|i| i.id().to_string()).unwrap_or_else(|| name.clone())
+                    } else {
+                        name.clone()
+                    };
+                    let is_default = default_in_name.as_deref() == Some(name.as_str());
+                    raw_inputs.push((id, name, is_default));
+                }
             }
-            let is_default = default_out_name.as_deref() == Some(name.as_str());
-            outputs.push(NativeAudioDeviceDto {
-                id: name.clone(),
-                label: name,
-                is_default,
-            });
+            inputs = filter_and_dedupe_cpal_devices(raw_inputs, is_linux_alsa);
+        }
+
+        if outputs.is_empty() {
+            let default_out_name = host
+                .default_output_device()
+                .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
+            let mut raw_outputs = Vec::new();
+            if let Ok(devs) = host.output_devices() {
+                for dev in devs {
+                    let name = dev
+                        .description()
+                        .ok()
+                        .map(|d| d.name().to_string())
+                        .unwrap_or_else(|| dev.to_string());
+                    let id = if is_linux_alsa {
+                        dev.id().ok().map(|i| i.id().to_string()).unwrap_or_else(|| name.clone())
+                    } else {
+                        name.clone()
+                    };
+                    let is_default = default_out_name.as_deref() == Some(name.as_str());
+                    raw_outputs.push((id, name, is_default));
+                }
+            }
+            outputs = filter_and_dedupe_cpal_devices(raw_outputs, is_linux_alsa);
         }
     }
 
@@ -545,7 +740,8 @@ fn find_cpal_input_device(
                     .ok()
                     .map(|d| d.name().to_string())
                     .unwrap_or_else(|| dev.to_string());
-                if name == target {
+                let pcm_id = dev.id().ok().map(|i| i.id().to_string());
+                if name == target || pcm_id.as_deref() == Some(target) {
                     return Some((dev, None));
                 }
                 if partial.is_none() && name.to_ascii_lowercase().contains(&lower) {
@@ -585,7 +781,8 @@ fn find_cpal_output_device(
                     .ok()
                     .map(|d| d.name().to_string())
                     .unwrap_or_else(|| dev.to_string());
-                if name == target {
+                let pcm_id = dev.id().ok().map(|i| i.id().to_string());
+                if name == target || pcm_id.as_deref() == Some(target) {
                     return Some((dev, None));
                 }
                 if partial.is_none() && name.to_ascii_lowercase().contains(&lower) {
@@ -614,6 +811,20 @@ fn open_input_stream(
     frame_tx: mpsc::Sender<Vec<f32>>,
     on_event: Channel<NativeAudioEventDto>,
 ) -> Result<(Stream, Option<String>), String> {
+    #[cfg(target_os = "linux")]
+    let linux_source_id = requested.and_then(crate::audio::resolve_linux_input_source_id);
+    #[cfg(target_os = "linux")]
+    let (device, warn) = if linux_source_id.is_some() {
+        (
+            host.default_input_device()
+                .ok_or_else(|| "No audio input device available".to_string())?,
+            None,
+        )
+    } else {
+        find_cpal_input_device(host, requested)
+            .ok_or_else(|| "No audio input device available".to_string())?
+    };
+    #[cfg(not(target_os = "linux"))]
     let (device, warn) = find_cpal_input_device(host, requested)
         .ok_or_else(|| "No audio input device available".to_string())?;
     let supported = device
@@ -713,6 +924,14 @@ fn open_input_stream(
     stream
         .play()
         .map_err(|e| format!("Failed to start input audio stream: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if let Some(source_id) = linux_source_id {
+        std::thread::spawn(move || {
+            let _ = crate::audio::move_owned_source_outputs(&source_id);
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = crate::audio::move_owned_source_outputs(&source_id);
+        });
+    }
     Ok((stream, warn))
 }
 
@@ -723,6 +942,20 @@ fn open_output_stream(
     out_rate_atomic: Arc<AtomicU32>,
     on_event: Channel<NativeAudioEventDto>,
 ) -> Result<(Stream, Option<String>), String> {
+    #[cfg(target_os = "linux")]
+    let linux_sink_id = requested.and_then(crate::audio::resolve_linux_output_sink_id);
+    #[cfg(target_os = "linux")]
+    let (device, warn) = if linux_sink_id.is_some() {
+        (
+            host.default_output_device()
+                .ok_or_else(|| "No audio output device available".to_string())?,
+            None,
+        )
+    } else {
+        find_cpal_output_device(host, requested)
+            .ok_or_else(|| "No audio output device available".to_string())?
+    };
+    #[cfg(not(target_os = "linux"))]
     let (device, warn) = find_cpal_output_device(host, requested)
         .ok_or_else(|| "No audio output device available".to_string())?;
     let supported = device
@@ -812,6 +1045,14 @@ fn open_output_stream(
     stream
         .play()
         .map_err(|e| format!("Failed to start output audio stream: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if let Some(sink_id) = linux_sink_id {
+        std::thread::spawn(move || {
+            let _ = crate::audio::move_owned_sink_inputs(&sink_id);
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = crate::audio::move_owned_sink_inputs(&sink_id);
+        });
+    }
     Ok((stream, warn))
 }
 
@@ -2398,5 +2639,98 @@ mod tests {
         assert_eq!(w % 2, 0);
         assert_eq!(h % 2, 0);
         assert!(w <= 640 && h <= 360 && w >= 2 && h >= 2);
+    }
+
+    #[test]
+    fn filters_alsa_plugins_servers_and_dedupes_hw_plughw() {
+        let raw = vec![
+            (
+                "null".into(),
+                "Discard all samples (playback) or generate zero samples (capture)".into(),
+                false,
+            ),
+            (
+                "lavrate".into(),
+                "Rate Converter Plugin Using Libav/FFmpeg Library".into(),
+                false,
+            ),
+            (
+                "samplerate".into(),
+                "Rate Converter Plugin Using Samplerate Library".into(),
+                false,
+            ),
+            (
+                "speexrate".into(),
+                "Rate Converter Plugin Using Speex Resampler".into(),
+                false,
+            ),
+            ("jack".into(), "JACK Audio Connection Kit".into(), false),
+            ("oss".into(), "Open Sound System".into(), false),
+            ("pipewire".into(), "PipeWire Sound Server".into(), false),
+            ("pulse".into(), "PulseAudio Sound Server".into(), false),
+            (
+                "speex".into(),
+                "Plugin using Speex DSP (resample, agc, denoise, echo, dereverb)".into(),
+                false,
+            ),
+            ("upmix".into(), "Plugin for channel upmix (4,6,8)".into(), false),
+            (
+                "vdownmix".into(),
+                "Plugin for channel downmix (stereo) with a simple spacialization".into(),
+                false,
+            ),
+            (
+                "default".into(),
+                "Default ALSA Output (currently PipeWire Media Server)".into(),
+                true,
+            ),
+            (
+                "surround51:CARD=PCH,DEV=0".into(),
+                "HDA Intel PCH, ALC1220 Analog".into(),
+                false,
+            ),
+            (
+                "dmix:CARD=PCH,DEV=0".into(),
+                "HDA Intel PCH, ALC1220 Analog".into(),
+                false,
+            ),
+            (
+                "hw:CARD=0,DEV=0".into(),
+                "USB Condenser Mic".into(),
+                false,
+            ),
+            (
+                "plughw:CARD=0,DEV=0".into(),
+                "USB Condenser Mic".into(),
+                false,
+            ),
+            (
+                "plughw:CARD=1,DEV=0".into(),
+                "HDA Intel PCH, ALC1220 Analog".into(),
+                false,
+            ),
+        ];
+
+        let filtered = filter_and_dedupe_cpal_devices(raw, true);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id, "plughw:CARD=0,DEV=0");
+        assert_eq!(filtered[0].label, "USB Condenser Mic");
+        assert_eq!(filtered[1].id, "plughw:CARD=1,DEV=0");
+        assert_eq!(filtered[1].label, "HDA Intel PCH, ALC1220 Analog");
+    }
+
+    #[test]
+    fn filters_non_linux_default_and_monitor_aliases() {
+        let raw = vec![
+            ("default".into(), "Default".into(), true),
+            ("communications".into(), "Communications".into(), false),
+            ("auto_null".into(), "Dummy Output".into(), false),
+            ("sink.monitor".into(), "Monitor of Speakers".into(), false),
+            ("Blue Yeti".into(), "Blue Yeti".into(), true),
+        ];
+        let filtered = filter_and_dedupe_cpal_devices(raw, false);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "Blue Yeti");
+        assert!(filtered[0].is_default);
     }
 }

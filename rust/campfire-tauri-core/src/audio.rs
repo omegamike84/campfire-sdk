@@ -208,6 +208,55 @@ fn is_safe_sink_name(name: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn is_dummy_sink(name: &str, label: &str) -> bool {
+    name.eq_ignore_ascii_case("auto_null")
+        || label.trim().eq_ignore_ascii_case("Dummy Output")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_non_microphone_source(
+    name: &str,
+    label: &str,
+    monitor_of_sink: Option<&str>,
+    device_class: Option<&str>,
+) -> bool {
+    let name_lower = name.trim().to_ascii_lowercase();
+    let label_trimmed = label.trim();
+    let label_lower = label_trimmed.to_ascii_lowercase();
+    if name_lower.ends_with(".monitor") || name_lower == "auto_null" {
+        return true;
+    }
+    if let Some(m) = monitor_of_sink {
+        let mt = m.trim();
+        if !mt.is_empty() && !mt.eq_ignore_ascii_case("n/a") {
+            return true;
+        }
+    }
+    if let Some(c) = device_class {
+        if c.trim().eq_ignore_ascii_case("monitor") {
+            return true;
+        }
+    }
+    if label_lower.starts_with("monitor of ")
+        || label_trimmed.eq_ignore_ascii_case("Dummy Input")
+        || label_trimmed.eq_ignore_ascii_case("Dummy Output")
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_app_capture_helper_binary(bin: Option<&str>) -> bool {
+    let Some(raw) = bin else {
+        return false;
+    };
+    let trimmed = raw.trim().trim_matches('"');
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_ascii_lowercase();
+    matches!(base.as_str(), "pw-record" | "parec" | "pw-cat")
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn parse_pactl_json_sinks(raw: &str, default_sink: Option<&str>) -> Result<Vec<AudioOutputDeviceDto>, String> {
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("Invalid pactl JSON: {e}"))?;
@@ -242,6 +291,9 @@ fn parse_pactl_json_sinks(raw: &str, default_sink: Option<&str>) -> Result<Vec<A
             .unwrap_or(name)
             .trim()
             .to_string();
+        if is_dummy_sink(name, &label) {
+            continue;
+        }
         out.push(AudioOutputDeviceDto {
             id: name.to_string(),
             label,
@@ -262,10 +314,11 @@ fn parse_pactl_text_sinks(raw: &str, default_sink: Option<&str>) -> Vec<AudioOut
                  desc_opt: &mut Option<String>| {
         if let Some(name) = name_opt.take() {
             let desc = desc_opt.take().filter(|s| !s.is_empty());
-            if is_safe_sink_name(&name) {
+            let label = desc.unwrap_or_else(|| name.clone());
+            if is_safe_sink_name(&name) && !is_dummy_sink(&name, &label) {
                 out.push(AudioOutputDeviceDto {
                     is_default: default_sink.map(|d| d == name).unwrap_or(false),
-                    label: desc.unwrap_or_else(|| name.clone()),
+                    label,
                     id: name,
                 });
             }
@@ -335,6 +388,9 @@ fn parse_pw_dump_sinks(raw: &str) -> Result<Vec<AudioOutputDeviceDto>, String> {
             .unwrap_or(name)
             .trim()
             .to_string();
+        if is_dummy_sink(name, &label) {
+            continue;
+        }
         out.push(AudioOutputDeviceDto {
             id: name.to_string(),
             label,
@@ -342,6 +398,261 @@ fn parse_pw_dump_sinks(raw: &str) -> Result<Vec<AudioOutputDeviceDto>, String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_json_sources(
+    raw: &str,
+    default_source: Option<&str>,
+) -> Result<Vec<AudioOutputDeviceDto>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid pactl JSON: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "Expected JSON array from pactl list sources".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !is_safe_sink_name(name) {
+            continue;
+        }
+        let props = item.get("properties");
+        let label = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                props
+                    .and_then(|p| p.get("device.description"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                props
+                    .and_then(|p| p.get("node.description"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(name)
+            .trim()
+            .to_string();
+        let monitor_of_sink_owned = match item.get("monitor_of_sink") {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        let device_class = props
+            .and_then(|p| p.get("device.class"))
+            .and_then(|v| v.as_str());
+        if is_non_microphone_source(name, &label, monitor_of_sink_owned.as_deref(), device_class) {
+            continue;
+        }
+        out.push(AudioOutputDeviceDto {
+            id: name.to_string(),
+            label,
+            is_default: default_source.map(|d| d == name).unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_text_sources(raw: &str, default_source: Option<&str>) -> Vec<AudioOutputDeviceDto> {
+    let mut out = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_desc: Option<String> = None;
+    let mut cur_monitor: Option<String> = None;
+    let mut cur_class: Option<String> = None;
+
+    let flush = |out: &mut Vec<AudioOutputDeviceDto>,
+                 name_opt: &mut Option<String>,
+                 desc_opt: &mut Option<String>,
+                 mon_opt: &mut Option<String>,
+                 class_opt: &mut Option<String>| {
+        let mon = mon_opt.take();
+        let cls = class_opt.take();
+        if let Some(name) = name_opt.take() {
+            let desc = desc_opt.take().filter(|s| !s.is_empty());
+            let label = desc.unwrap_or_else(|| name.clone());
+            if is_safe_sink_name(&name)
+                && !is_non_microphone_source(&name, &label, mon.as_deref(), cls.as_deref())
+            {
+                out.push(AudioOutputDeviceDto {
+                    is_default: default_source.map(|d| d == name).unwrap_or(false),
+                    label,
+                    id: name,
+                });
+            }
+        } else {
+            desc_opt.take();
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Source #") {
+            flush(&mut out, &mut cur_name, &mut cur_desc, &mut cur_monitor, &mut cur_class);
+        } else if let Some(rest) = trimmed.strip_prefix("Name:") {
+            if cur_name.is_none() {
+                let name = rest.trim();
+                if !name.is_empty() {
+                    cur_name = Some(name.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Description:") {
+            if cur_desc.is_none() {
+                let desc = rest.trim();
+                if !desc.is_empty() {
+                    cur_desc = Some(desc.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Monitor of Sink:") {
+            if cur_monitor.is_none() {
+                let mon = rest.trim();
+                if !mon.is_empty() {
+                    cur_monitor = Some(mon.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("device.class =") {
+            if cur_class.is_none() {
+                let cls = rest.trim().trim_matches('"');
+                if !cls.is_empty() {
+                    cur_class = Some(cls.to_string());
+                }
+            }
+        }
+    }
+    flush(&mut out, &mut cur_name, &mut cur_desc, &mut cur_monitor, &mut cur_class);
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pw_dump_sources(raw: &str) -> Result<Vec<AudioOutputDeviceDto>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid pw-dump JSON: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "Expected JSON array from pw-dump".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        if item.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(props) = item.get("info").and_then(|i| i.get("props")) else {
+            continue;
+        };
+        let media_class = props.get("media.class").and_then(|v| v.as_str());
+        if !matches!(media_class, Some("Audio/Source" | "Audio/Source/Virtual")) {
+            continue;
+        }
+        let Some(name) = props.get("node.name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !is_safe_sink_name(name) {
+            continue;
+        }
+        let label = props
+            .get("node.description")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                props
+                    .get("node.nick")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(name)
+            .trim()
+            .to_string();
+        let device_class = props.get("device.class").and_then(|v| v.as_str());
+        if is_non_microphone_source(name, &label, None, device_class) {
+            continue;
+        }
+        out.push(AudioOutputDeviceDto {
+            id: name.to_string(),
+            label,
+            is_default: false,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_source_outputs_for_pids(raw: &str, pids: &HashSet<u32>) -> Vec<u32> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(index) = item.get("index").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
+        let props = item.get("properties");
+        let bin = props
+            .and_then(|p| p.get("application.process.binary"))
+            .and_then(|v| v.as_str());
+        if is_app_capture_helper_binary(bin) {
+            continue;
+        }
+        let pid_val = props.and_then(|p| p.get("application.process.id"));
+        let pid = match pid_val {
+            Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+            Some(serde_json::Value::String(s)) => s.trim().parse::<u32>().ok(),
+            _ => None,
+        };
+        if let Some(p) = pid {
+            if pids.contains(&p) {
+                out.push(index);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_pactl_text_source_outputs_for_pids(raw: &str, pids: &HashSet<u32>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur_idx: Option<u32> = None;
+    let mut cur_pid: Option<u32> = None;
+    let mut cur_bin: Option<String> = None;
+
+    let flush = |out: &mut Vec<u32>,
+                 idx_opt: &mut Option<u32>,
+                 pid_opt: &mut Option<u32>,
+                 bin_opt: &mut Option<String>| {
+        let bin = bin_opt.take();
+        if let (Some(idx), Some(pid)) = (idx_opt.take(), pid_opt.take()) {
+            if pids.contains(&pid) && !is_app_capture_helper_binary(bin.as_deref()) {
+                out.push(idx);
+            }
+        } else {
+            idx_opt.take();
+            pid_opt.take();
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Source Output #") {
+            flush(&mut out, &mut cur_idx, &mut cur_pid, &mut cur_bin);
+            cur_idx = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = trimmed.strip_prefix("application.process.id =") {
+            let cleaned = rest.trim().trim_matches('"');
+            cur_pid = cleaned.parse::<u32>().ok();
+        } else if let Some(rest) = trimmed.strip_prefix("application.process.binary =") {
+            let cleaned = rest.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                cur_bin = Some(cleaned.to_string());
+            }
+        }
+    }
+    flush(&mut out, &mut cur_idx, &mut cur_pid, &mut cur_bin);
+    out
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -445,7 +756,7 @@ fn get_default_sink_name() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn list_linux_output_sinks() -> Vec<AudioOutputDeviceDto> {
+pub(crate) fn list_linux_output_sinks() -> Vec<AudioOutputDeviceDto> {
     let default_sink = get_default_sink_name();
     if let Some(json) = run_cmd_stdout("pactl", &["-f", "json", "list", "sinks"]) {
         if let Ok(sinks) = parse_pactl_json_sinks(&json, default_sink.as_deref()) {
@@ -468,6 +779,128 @@ fn list_linux_output_sinks() -> Vec<AudioOutputDeviceDto> {
         }
     }
     Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn get_default_source_name() -> Option<String> {
+    let raw = run_cmd_stdout("pactl", &["get-default-source"])?;
+    let name = raw.trim();
+    if is_safe_sink_name(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn list_linux_input_sources() -> Vec<AudioOutputDeviceDto> {
+    let default_source = get_default_source_name();
+    if let Some(json) = run_cmd_stdout("pactl", &["-f", "json", "list", "sources"]) {
+        if let Ok(sources) = parse_pactl_json_sources(&json, default_source.as_deref()) {
+            if !sources.is_empty() {
+                return dedupe_and_disambiguate(sources);
+            }
+        }
+    }
+    if let Some(text) = run_cmd_stdout("pactl", &["list", "sources"]) {
+        let sources = parse_pactl_text_sources(&text, default_source.as_deref());
+        if !sources.is_empty() {
+            return dedupe_and_disambiguate(sources);
+        }
+    }
+    if let Some(pw) = run_cmd_stdout("pw-dump", &[]) {
+        if let Ok(sources) = parse_pw_dump_sources(&pw) {
+            if !sources.is_empty() {
+                return dedupe_and_disambiguate(sources);
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_linux_input_source_id(requested: &str) -> Option<String> {
+    let req = requested.trim();
+    if req.is_empty() || req.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let sources = list_linux_input_sources();
+    sources
+        .into_iter()
+        .find(|s| s.id == req || s.label == req)
+        .map(|s| s.id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_linux_output_sink_id(requested: &str) -> Option<String> {
+    let req = requested.trim();
+    if req.is_empty() || req.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let sinks = list_linux_output_sinks();
+    sinks
+        .into_iter()
+        .find(|s| s.id == req || s.label == req)
+        .map(|s| s.id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn move_owned_source_outputs(target_source: &str) -> usize {
+    if !is_safe_sink_name(target_source) {
+        return 0;
+    }
+    let pids = collect_process_tree_pids(std::process::id());
+    let outputs = if let Some(json) =
+        run_cmd_stdout("pactl", &["-f", "json", "list", "source-outputs"])
+    {
+        parse_pactl_source_outputs_for_pids(&json, &pids)
+    } else if let Some(text) = run_cmd_stdout("pactl", &["list", "source-outputs"]) {
+        parse_pactl_text_source_outputs_for_pids(&text, &pids)
+    } else {
+        return 0;
+    };
+    let mut moved = 0usize;
+    for idx in outputs {
+        let idx_str = idx.to_string();
+        if let Ok(status) = std::process::Command::new("pactl")
+            .args(["move-source-output", &idx_str, target_source])
+            .status()
+        {
+            if status.success() {
+                moved += 1;
+            }
+        }
+    }
+    moved
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn move_owned_sink_inputs(target_sink: &str) -> usize {
+    if !is_safe_sink_name(target_sink) {
+        return 0;
+    }
+    let pids = collect_process_tree_pids(std::process::id());
+    let inputs =
+        if let Some(json) = run_cmd_stdout("pactl", &["-f", "json", "list", "sink-inputs"]) {
+            parse_pactl_sink_inputs_for_pids(&json, &pids)
+        } else if let Some(text) = run_cmd_stdout("pactl", &["list", "sink-inputs"]) {
+            parse_pactl_text_sink_inputs_for_pids(&text, &pids)
+        } else {
+            return 0;
+        };
+    let mut moved = 0usize;
+    for idx in inputs {
+        let idx_str = idx.to_string();
+        if let Ok(status) = std::process::Command::new("pactl")
+            .args(["move-sink-input", &idx_str, target_sink])
+            .status()
+        {
+            if status.success() {
+                moved += 1;
+            }
+        }
+    }
+    moved
 }
 
 #[cfg(target_os = "linux")]
@@ -744,5 +1177,192 @@ Sink Input #22
         let state = AudioOutputRouterState::default();
         state.stop();
         state.stop();
+    }
+
+    #[test]
+    fn filters_dummy_sinks_in_json_text_and_pw_dump() {
+        let json_raw = r#"[
+          { "name": "auto_null", "description": "Dummy Output" },
+          { "name": "alsa_output.real", "description": "Dummy Output" },
+          { "name": "alsa_output.speakers", "description": "Real Speakers" }
+        ]"#;
+        let json_sinks = parse_pactl_json_sinks(json_raw, None).unwrap();
+        assert_eq!(json_sinks.len(), 1);
+        assert_eq!(json_sinks[0].id, "alsa_output.speakers");
+
+        let text_raw = "\
+Sink #1
+\tName: auto_null
+\tDescription: Dummy Output
+Sink #2
+\tName: alsa_output.headphones
+\tDescription: Headphones
+";
+        let text_sinks = parse_pactl_text_sinks(text_raw, None);
+        assert_eq!(text_sinks.len(), 1);
+        assert_eq!(text_sinks[0].id, "alsa_output.headphones");
+
+        let pw_raw = r#"[
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": { "media.class": "Audio/Sink", "node.name": "auto_null", "node.description": "Dummy Output" } }
+          },
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": { "media.class": "Audio/Sink", "node.name": "alsa_output.desk", "node.description": "Desk Speakers" } }
+          }
+        ]"#;
+        let pw_sinks = parse_pw_dump_sinks(pw_raw).unwrap();
+        assert_eq!(pw_sinks.len(), 1);
+        assert_eq!(pw_sinks[0].id, "alsa_output.desk");
+    }
+
+    #[test]
+    fn parses_pactl_json_sources_and_excludes_monitors_and_dummy() {
+        let raw = r#"[
+          {
+            "name": "alsa_input.usb-Mic-00.mono-fallback",
+            "description": "USB Condenser Mic",
+            "monitor_of_sink": null,
+            "properties": { "device.class": "sound" }
+          },
+          {
+            "name": "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+            "description": "Monitor of Built-in Audio Analog Stereo",
+            "monitor_of_sink": "alsa_output.pci-0000_00_1f.3.analog-stereo",
+            "properties": { "device.class": "monitor" }
+          },
+          {
+            "name": "loopback_source",
+            "description": "Loopback Feed",
+            "monitor_of_sink": 42,
+            "properties": { "device.class": "sound" }
+          },
+          {
+            "name": "noisetorch_mic",
+            "description": "NoiseTorch Virtual Microphone",
+            "monitor_of_sink": "n/a",
+            "properties": { "device.class": "sound" }
+          },
+          {
+            "name": "auto_null",
+            "description": "Dummy Output",
+            "properties": {}
+          }
+        ]"#;
+        let sources =
+            parse_pactl_json_sources(raw, Some("alsa_input.usb-Mic-00.mono-fallback")).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].id, "alsa_input.usb-Mic-00.mono-fallback");
+        assert!(sources[0].is_default);
+        assert_eq!(sources[1].id, "noisetorch_mic");
+        assert!(!sources[1].is_default);
+    }
+
+    #[test]
+    fn parses_pactl_text_sources_fallback() {
+        let raw = "\
+Source #10
+\tName: alsa_output.desk.monitor
+\tDescription: Monitor of Desk Speakers
+\tMonitor of Sink: alsa_output.desk
+\tProperties:
+\t\tdevice.class = \"monitor\"
+Source #11
+\tName: alsa_input.usb-Headset.mono-fallback
+\tDescription: USB Headset Mic
+\tMonitor of Sink: n/a
+\tProperties:
+\t\tdevice.class = \"sound\"
+Source #12
+\tName: dummy_in
+\tDescription: Dummy Input
+\tProperties:
+\t\tdevice.class = \"sound\"
+";
+        let sources = parse_pactl_text_sources(raw, Some("alsa_input.usb-Headset.mono-fallback"));
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, "alsa_input.usb-Headset.mono-fallback");
+        assert_eq!(sources[0].label, "USB Headset Mic");
+        assert!(sources[0].is_default);
+    }
+
+    #[test]
+    fn parses_pw_dump_sources_and_keeps_virtual_mics() {
+        let raw = r#"[
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Source",
+                "node.name": "alsa_input.mic",
+                "node.description": "Studio Mic"
+              }
+            }
+          },
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Source/Virtual",
+                "node.name": "easyeffects_source",
+                "node.description": "EasyEffects Source"
+              }
+            }
+          },
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Source",
+                "node.name": "bad_mon",
+                "node.description": "Monitor of Speakers",
+                "device.class": "monitor"
+              }
+            }
+          },
+          {
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "props": {
+                "media.class": "Audio/Sink",
+                "node.name": "alsa_output.desk",
+                "node.description": "Desk Speakers"
+              }
+            }
+          }
+        ]"#;
+        let sources = parse_pw_dump_sources(raw).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].id, "alsa_input.mic");
+        assert_eq!(sources[1].id, "easyeffects_source");
+    }
+
+    #[test]
+    fn filters_source_outputs_and_skips_app_capture_helpers() {
+        let mut pids = HashSet::new();
+        pids.insert(1001);
+        pids.insert(1002);
+
+        let json_raw = r#"[
+          { "index": 31, "properties": { "application.process.id": "1001", "application.process.binary": "campfire-desktop" } },
+          { "index": 32, "properties": { "application.process.id": 1002, "application.process.binary": "/usr/bin/pw-record" } },
+          { "index": 33, "properties": { "application.process.id": 1002, "application.process.binary": "parec" } },
+          { "index": 34, "properties": { "application.process.id": 1002, "application.process.binary": "pw-cat" } },
+          { "index": 35, "properties": { "application.process.id": 9999, "application.process.binary": "campfire-desktop" } }
+        ]"#;
+        assert_eq!(parse_pactl_source_outputs_for_pids(json_raw, &pids), vec![31]);
+
+        let text_raw = "\
+Source Output #41
+\tProperties:
+\t\tapplication.process.id = \"1002\"
+\t\tapplication.process.binary = \"pw-record\"
+Source Output #42
+\tProperties:
+\t\tapplication.process.id = \"1001\"
+\t\tapplication.process.binary = \"campfire-desktop\"
+";
+        assert_eq!(parse_pactl_text_source_outputs_for_pids(text_raw, &pids), vec![42]);
     }
 }
