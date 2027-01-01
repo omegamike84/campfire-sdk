@@ -275,8 +275,25 @@ impl AudioRoomMixer {
     /// Mix per-participant mono float frames into `output` with smooth gain ramping
     /// and soft-clipping. Returns silence when `deafened` is true.
     pub fn mix_frames(&mut self, inputs: &[(&str, &[f32])], output: &mut [f32]) {
+        self.mix_frames_interleaved(1, inputs, output);
+    }
+
+    /// Mix per-participant interleaved multi-channel float frames (mono or stereo)
+    /// into `output` with frame-aligned smooth gain ramping and soft-clipping.
+    /// Returns silence when `deafened` is true.
+    pub fn mix_frames_interleaved(
+        &mut self,
+        channels: usize,
+        inputs: &[(&str, &[f32])],
+        output: &mut [f32],
+    ) {
         output.fill(0.0);
+        let ch = channels.max(1);
         if self.deafened || output.is_empty() {
+            return;
+        }
+        let out_frames = output.len() / ch;
+        if out_frames == 0 {
             return;
         }
         for (id, samples) in inputs {
@@ -285,20 +302,23 @@ impl AudioRoomMixer {
                 .entry((*id).to_string())
                 .or_default();
             let target = if entry.muted { 0.0 } else { entry.target_gain };
-            let n = output.len().min(samples.len());
-            if n == 0 {
+            let frames = out_frames.min(samples.len() / ch);
+            if frames == 0 {
                 continue;
             }
             let start_gain = entry.current_gain;
-            let step = (target - start_gain) / n as f32;
-            for i in 0..n {
-                let s = if samples[i].is_finite() {
-                    samples[i]
-                } else {
-                    0.0
-                };
-                let g = start_gain + step * (i as f32 + 1.0);
-                output[i] += s * g;
+            let step = (target - start_gain) / frames as f32;
+            for f in 0..frames {
+                let g = start_gain + step * (f as f32 + 1.0);
+                let base = f * ch;
+                for c in 0..ch {
+                    let s = if samples[base + c].is_finite() {
+                        samples[base + c]
+                    } else {
+                        0.0
+                    };
+                    output[base + c] += s * g;
+                }
             }
             entry.current_gain = target;
         }
@@ -529,6 +549,8 @@ pub struct NativeAudioConnectParams {
     pub livekit_url: String,
     pub token: String,
     pub mek_b64: String,
+    #[serde(default)]
+    pub audio_profile: Option<crate::audio_dsp::AudioProfile>,
 }
 
 #[cfg(not(feature = "native-audio-transport"))]
@@ -599,6 +621,12 @@ pub fn media_native_audio_set_participant_gain(
         .lock()
         .map_err(|_| "Native audio mixer lock poisoned".to_string())?;
     mixer.set_participant_gain(trimmed, gain, muted);
+    #[cfg(feature = "native-audio-transport")]
+    if let Ok(guard) = state.session_slot.0.try_lock() {
+        if let Some(sess) = guard.as_ref() {
+            sess.set_participant_gain(trimmed, gain, muted);
+        }
+    }
     Ok(())
 }
 
@@ -744,6 +772,12 @@ pub fn media_native_audio_set_deafened(
         .lock()
         .map_err(|_| "Native audio mixer lock poisoned".to_string())?;
     mixer.set_deafened(deafened);
+    #[cfg(feature = "native-audio-transport")]
+    if let Ok(guard) = state.session_slot.0.try_lock() {
+        if let Some(sess) = guard.as_ref() {
+            sess.set_deafened(deafened);
+        }
+    }
     Ok(())
 }
 
@@ -1158,6 +1192,30 @@ mod tests {
         mixer.set_deafened(true);
         mixer.mix_frames(&[("alice", &alice)], &mut out);
         assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn mixer_interleaved_stereo_ramps_per_frame_and_preserves_channels() {
+        let mut mixer = AudioRoomMixer::default();
+        mixer.set_participant_gain("alice", 1.0, false);
+        // Frame 0: L=1.0, R=0.0; Frame 1: L=1.0, R=0.0; ...
+        let alice_stereo = [0.5f32, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5, 0.0];
+        let mut out = [0.0f32; 8];
+        mixer.mix_frames_interleaved(2, &[("alice", &alice_stereo)], &mut out);
+        // Right channel stays strictly silent; left channel carries scaled signal.
+        for f in 0..4 {
+            assert_eq!(out[f * 2], 0.5);
+            assert_eq!(out[f * 2 + 1], 0.0);
+        }
+        // Frame-aligned ramp to 0.0 guarantees identical gain on L and R within each frame.
+        mixer.set_participant_gain("alice", 0.0, false);
+        let lr_equal = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        mixer.mix_frames_interleaved(2, &[("alice", &lr_equal)], &mut out);
+        for f in 0..4 {
+            assert_eq!(out[f * 2], out[f * 2 + 1]);
+        }
+        assert_eq!(out[6], 0.0);
+        assert_eq!(out[7], 0.0);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! Apache-2.0 — see `../../LICENSE`.
 
 pub mod audio;
+pub mod audio_dsp;
 pub mod autostart;
 pub mod fs_stream;
 pub mod hotkeys;

@@ -14,13 +14,17 @@
 //!   `AudioDspProcessor` fallback when APM is disabled.
 //! - Direct lock-free `NativeAudioPttGate` gating for `< 15 ms` PTT ungate latency.
 
+use crate::audio_dsp::{
+    spsc_ring, AudioProfile, DynamicDelayTracker, SpscConsumer, SpscProducer, WindowedSincResampler,
+};
 use crate::media::{decode_mek_b64, validate_livekit_token, validate_livekit_url};
 use crate::native_audio::{
-    AudioDspProcessor, AudioRoomMixer, NativeAudioPttGate, MAX_PTT_RELEASE_DELAY_MS,
+    AudioDspProcessor, AudioRoomMixer, NativeAudioPttGate, MAX_PARTICIPANT_GAIN,
+    MAX_PTT_RELEASE_DELAY_MS,
 };
 use crate::net::validate_safe_origin_pub;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{BufferSize, SampleFormat, Stream, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
 use futures_util::StreamExt;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -53,15 +57,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 pub const CANONICAL_SAMPLE_RATE: u32 = 48_000;
 pub const CANONICAL_CHANNELS: u32 = 1;
 pub const CANONICAL_FRAME_SAMPLES: usize = 480; // 10 ms @ 48 kHz mono
-const MAX_PARTICIPANT_BUFFER_SAMPLES: usize = CANONICAL_FRAME_SAMPLES * 12; // 120 ms cap
-const MAX_OUTPUT_BUFFER_MS: u32 = 100;
+const MAX_PEER_STEREO_SAMPLES: usize = CANONICAL_FRAME_SAMPLES * 2 * 12; // 120 ms stereo cap
+const MAX_MIX_CHUNK_FRAMES: usize = 1024;
+const INPUT_RING_CAPACITY_FRAMES: usize = CANONICAL_FRAME_SAMPLES * 8; // 80 ms capture headroom
+const AEC_REV_RING_CAPACITY: usize = CANONICAL_FRAME_SAMPLES * 16; // 160 ms reverse headroom
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SPEAKING_RMS_THRESHOLD: f32 = 0.015;
 const SPEAKING_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(80);
@@ -108,6 +114,8 @@ pub struct NativeAudioConnectParams {
     pub relay_only: Option<bool>,
     #[serde(default)]
     pub relay_ice_servers: Option<Vec<NativeIceServerDto>>,
+    #[serde(default)]
+    pub audio_profile: Option<AudioProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -807,10 +815,631 @@ fn find_cpal_output_device(
     host.default_output_device().map(|d| (d, None))
 }
 
+/// Choose a low-latency `BufferSize::Fixed` config clamped to the device's supported range,
+/// falling back to `BufferSize::Default` when the host does not advertise a range.
+pub fn select_low_latency_stream_config(
+    supported: &SupportedStreamConfig,
+    target_ms: u32,
+) -> (StreamConfig, bool) {
+    let mut cfg: StreamConfig = supported.config();
+    let desired = ((cfg.sample_rate as u64) * (target_ms.max(1) as u64) / 1000).max(1) as u32;
+    match supported.buffer_size() {
+        SupportedBufferSize::Range { min, max } => {
+            let fixed = desired.clamp(*min, *max);
+            cfg.buffer_size = BufferSize::Fixed(fixed);
+            (cfg, true)
+        }
+        SupportedBufferSize::Unknown => {
+            cfg.buffer_size = BufferSize::Default;
+            (cfg, false)
+        }
+    }
+}
+
+pub enum MixerCommand {
+    AddPeer {
+        key: String,
+        participant_id: String,
+        consumer: SpscConsumer,
+        gain: f32,
+        muted: bool,
+    },
+    RemovePeer {
+        key: String,
+    },
+    RemoveParticipant {
+        participant_id: String,
+    },
+    SetGain {
+        participant_id: String,
+        gain: f32,
+        muted: bool,
+    },
+    SetDeafened {
+        deafened: bool,
+    },
+    Clear,
+}
+
+pub struct MixerCommandQueue {
+    pending: AtomicBool,
+    cmds: Mutex<Vec<MixerCommand>>,
+}
+
+impl Default for MixerCommandQueue {
+    fn default() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            cmds: Mutex::new(Vec::with_capacity(16)),
+        }
+    }
+}
+
+impl MixerCommandQueue {
+    pub fn push(&self, cmd: MixerCommand) {
+        if let Ok(mut guard) = self.cmds.lock() {
+            guard.push(cmd);
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn try_drain_into(&self, dst: &mut Vec<MixerCommand>) {
+        if !self.pending.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.cmds.try_lock() {
+            dst.append(&mut *guard);
+            self.pending.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct PullPeer {
+    key: String,
+    participant_id: String,
+    consumer: SpscConsumer,
+    target_gain: f32,
+    current_gain: f32,
+    muted: bool,
+}
+
+pub struct PullMixerState {
+    cmd_queue: Arc<MixerCommandQueue>,
+    cmd_scratch: Vec<MixerCommand>,
+    peers: Vec<PullPeer>,
+    deafened: bool,
+    dst_rate: u32,
+    dst_channels: usize,
+    out_resampler: WindowedSincResampler,
+    mix_48k: Vec<f32>,
+    peer_scratch: Vec<f32>,
+    pending_out_stereo: Vec<f32>,
+    pending_out_read: usize,
+    pending_out_len: usize,
+    render_stereo_scratch: Vec<f32>,
+    aec_rev_mono_scratch: Vec<f32>,
+    aec_rev_tx: SpscProducer,
+    ring_fill_ms_x10: Arc<AtomicU32>,
+}
+
+impl PullMixerState {
+    pub fn new(
+        cmd_queue: Arc<MixerCommandQueue>,
+        aec_rev_tx: SpscProducer,
+        ring_fill_ms_x10: Arc<AtomicU32>,
+        dst_rate: u32,
+        dst_channels: usize,
+    ) -> Self {
+        let rate = dst_rate.max(1);
+        let max_resample_ratio = (rate as f64 / CANONICAL_SAMPLE_RATE as f64).ceil() as usize + 2;
+        let pending_cap = MAX_MIX_CHUNK_FRAMES * max_resample_ratio.max(4) * 2;
+        Self {
+            cmd_queue,
+            cmd_scratch: Vec::with_capacity(64),
+            peers: Vec::with_capacity(MAX_PARTICIPANTS_TRACKED),
+            deafened: false,
+            dst_rate: rate,
+            dst_channels: dst_channels.max(1),
+            out_resampler: WindowedSincResampler::new(CANONICAL_SAMPLE_RATE, rate, 2),
+            mix_48k: vec![0.0; MAX_MIX_CHUNK_FRAMES * 2],
+            peer_scratch: vec![0.0; MAX_MIX_CHUNK_FRAMES * 2],
+            pending_out_stereo: vec![0.0; pending_cap],
+            pending_out_read: 0,
+            pending_out_len: 0,
+            render_stereo_scratch: vec![0.0; MAX_MIX_CHUNK_FRAMES * 4 * 2],
+            aec_rev_mono_scratch: vec![0.0; MAX_MIX_CHUNK_FRAMES],
+            aec_rev_tx,
+            ring_fill_ms_x10,
+        }
+    }
+
+    pub fn set_output_format(&mut self, dst_rate: u32, dst_channels: usize) {
+        let rate = dst_rate.max(1);
+        let max_resample_ratio = (rate as f64 / CANONICAL_SAMPLE_RATE as f64).ceil() as usize + 2;
+        let needed_cap = MAX_MIX_CHUNK_FRAMES * max_resample_ratio.max(4) * 2;
+        if self.pending_out_stereo.len() < needed_cap {
+            self.pending_out_stereo.resize(needed_cap, 0.0);
+        }
+        self.dst_rate = rate;
+        self.dst_channels = dst_channels.max(1);
+        self.out_resampler.set_rates(CANONICAL_SAMPLE_RATE, rate);
+        self.pending_out_read = 0;
+        self.pending_out_len = 0;
+    }
+
+    fn apply_pending_commands(&mut self) {
+        self.cmd_queue.try_drain_into(&mut self.cmd_scratch);
+        if self.cmd_scratch.is_empty() {
+            return;
+        }
+        for cmd in self.cmd_scratch.drain(..) {
+            match cmd {
+                MixerCommand::AddPeer {
+                    key,
+                    participant_id,
+                    consumer,
+                    gain,
+                    muted,
+                } => {
+                    let clamped = if gain.is_finite() {
+                        gain.clamp(0.0, MAX_PARTICIPANT_GAIN)
+                    } else {
+                        1.0
+                    };
+                    if let Some(pos) = self.peers.iter().position(|p| p.key == key) {
+                        self.peers[pos].consumer = consumer;
+                        self.peers[pos].target_gain = clamped;
+                        self.peers[pos].muted = muted;
+                    } else if self.peers.len() < MAX_PARTICIPANTS_TRACKED {
+                        self.peers.push(PullPeer {
+                            key,
+                            participant_id,
+                            consumer,
+                            target_gain: clamped,
+                            current_gain: clamped,
+                            muted,
+                        });
+                    }
+                }
+                MixerCommand::RemovePeer { key } => {
+                    if let Some(pos) = self.peers.iter().position(|p| p.key == key) {
+                        self.peers.swap_remove(pos);
+                    }
+                }
+                MixerCommand::RemoveParticipant { participant_id } => {
+                    self.peers.retain(|p| p.participant_id != participant_id);
+                }
+                MixerCommand::SetGain {
+                    participant_id,
+                    gain,
+                    muted,
+                } => {
+                    let clamped = if gain.is_finite() {
+                        gain.clamp(0.0, MAX_PARTICIPANT_GAIN)
+                    } else {
+                        1.0
+                    };
+                    for peer in &mut self.peers {
+                        if peer.participant_id == participant_id {
+                            peer.target_gain = clamped;
+                            peer.muted = muted;
+                        }
+                    }
+                }
+                MixerCommand::SetDeafened { deafened } => {
+                    self.deafened = deafened;
+                }
+                MixerCommand::Clear => {
+                    self.peers.clear();
+                    self.pending_out_read = 0;
+                    self.pending_out_len = 0;
+                }
+            }
+        }
+    }
+
+    /// Mix, push AEC3 reverse mono reference, and resample stereo output without locking or allocating.
+    pub fn render_interleaved_stereo(&mut self, dst_stereo: &mut [f32]) {
+        self.apply_pending_commands();
+        let target_samples = dst_stereo.len() & !1;
+        let mut out_pos = 0usize;
+
+        while out_pos < target_samples {
+            // Drain buffered resampled stereo samples first.
+            let avail = self.pending_out_len.saturating_sub(self.pending_out_read);
+            if avail > 0 {
+                let copy_n = avail.min(target_samples - out_pos);
+                dst_stereo[out_pos..out_pos + copy_n].copy_from_slice(
+                    &self.pending_out_stereo[self.pending_out_read..self.pending_out_read + copy_n],
+                );
+                self.pending_out_read += copy_n;
+                out_pos += copy_n;
+                if self.pending_out_read >= self.pending_out_len {
+                    self.pending_out_read = 0;
+                    self.pending_out_len = 0;
+                }
+                continue;
+            }
+
+            let rem_dst_frames = (target_samples - out_pos) / 2;
+            let est_48k_frames = ((rem_dst_frames as u64 * CANONICAL_SAMPLE_RATE as u64)
+                / (self.dst_rate as u64))
+                .saturating_add(16) as usize;
+            let mix_frames = est_48k_frames.clamp(16, MAX_MIX_CHUNK_FRAMES);
+            let mix_samples = mix_frames * 2;
+            let mix_slice = &mut self.mix_48k[..mix_samples];
+            mix_slice.fill(0.0);
+
+            let mut max_fill_samples = 0usize;
+            for peer in &mut self.peers {
+                let queued = peer.consumer.len();
+                if queued > MAX_PEER_STEREO_SAMPLES {
+                    peer.consumer.skip(queued - MAX_PEER_STEREO_SAMPLES);
+                }
+                max_fill_samples = max_fill_samples.max(peer.consumer.len());
+
+                let peer_buf = &mut self.peer_scratch[..mix_samples];
+                let got = peer.consumer.pop_slice(peer_buf);
+                if got < mix_samples {
+                    peer_buf[got..mix_samples].fill(0.0);
+                }
+
+                if self.deafened {
+                    peer.current_gain = 0.0;
+                    continue;
+                }
+
+                let target_gain = if peer.muted { 0.0 } else { peer.target_gain };
+                let start_gain = peer.current_gain;
+                let step = (target_gain - start_gain) / (mix_frames as f32);
+                for f in 0..mix_frames {
+                    let g = start_gain + step * (f as f32 + 1.0);
+                    let base = f * 2;
+                    let sl = sanitize_f32(peer_buf[base]);
+                    let sr = sanitize_f32(peer_buf[base + 1]);
+                    mix_slice[base] += sl * g;
+                    mix_slice[base + 1] += sr * g;
+                }
+                peer.current_gain = target_gain;
+            }
+
+            // 48 kHz stereo = 96 interleaved floats per ms.
+            let fill_ms_x10 = ((max_fill_samples as f32 / 96.0) * 10.0)
+                .round()
+                .clamp(0.0, 2_000.0) as u32;
+            self.ring_fill_ms_x10.store(fill_ms_x10, Ordering::Release);
+
+            // Soft-clip only peaks exceeding unity and derive mono AEC3 reverse reference.
+            for f in 0..mix_frames {
+                let base = f * 2;
+                let mut l = mix_slice[base];
+                let mut r = mix_slice[base + 1];
+                if l > 1.0 || l < -1.0 {
+                    l = l.tanh();
+                }
+                if r > 1.0 || r < -1.0 {
+                    r = r.tanh();
+                }
+                mix_slice[base] = l;
+                mix_slice[base + 1] = r;
+                self.aec_rev_mono_scratch[f] = sanitize_f32(0.5 * (l + r));
+            }
+
+            let _ = self
+                .aec_rev_tx
+                .push_slice(&self.aec_rev_mono_scratch[..mix_frames]);
+
+            let written = self
+                .out_resampler
+                .process_into(mix_slice, &mut self.pending_out_stereo);
+            if written == 0 {
+                dst_stereo[out_pos..target_samples].fill(0.0);
+                break;
+            }
+            self.pending_out_read = 0;
+            self.pending_out_len = written;
+        }
+    }
+
+    fn render_to_f32(&mut self, data: &mut [f32]) {
+        let ch = self.dst_channels.max(1);
+        let total_frames = data.len() / ch;
+        let max_chunk = self.render_stereo_scratch.len() / 2;
+        let mut frame_off = 0usize;
+        while frame_off < total_frames {
+            let chunk_frames = (total_frames - frame_off).min(max_chunk);
+            // Borrow scratch mutably without aliasing self by splitting fields manually.
+            let mut tmp = std::mem::take(&mut self.render_stereo_scratch);
+            self.render_interleaved_stereo(&mut tmp[..chunk_frames * 2]);
+            for f in 0..chunk_frames {
+                let l = tmp[f * 2];
+                let r = tmp[f * 2 + 1];
+                let out_base = (frame_off + f) * ch;
+                if ch == 1 {
+                    data[out_base] = sanitize_f32(0.5 * (l + r));
+                } else {
+                    data[out_base] = l;
+                    data[out_base + 1] = r;
+                    for extra in 2..ch {
+                        data[out_base + extra] = 0.0;
+                    }
+                }
+            }
+            self.render_stereo_scratch = tmp;
+            frame_off += chunk_frames;
+        }
+    }
+
+    fn render_to_i16(&mut self, data: &mut [i16]) {
+        let ch = self.dst_channels.max(1);
+        let total_frames = data.len() / ch;
+        let max_chunk = self.render_stereo_scratch.len() / 2;
+        let mut frame_off = 0usize;
+        while frame_off < total_frames {
+            let chunk_frames = (total_frames - frame_off).min(max_chunk);
+            let mut tmp = std::mem::take(&mut self.render_stereo_scratch);
+            self.render_interleaved_stereo(&mut tmp[..chunk_frames * 2]);
+            for f in 0..chunk_frames {
+                let l = tmp[f * 2];
+                let r = tmp[f * 2 + 1];
+                let out_base = (frame_off + f) * ch;
+                if ch == 1 {
+                    data[out_base] = f32_to_i16(0.5 * (l + r));
+                } else {
+                    data[out_base] = f32_to_i16(l);
+                    data[out_base + 1] = f32_to_i16(r);
+                    for extra in 2..ch {
+                        data[out_base + extra] = 0;
+                    }
+                }
+            }
+            self.render_stereo_scratch = tmp;
+            frame_off += chunk_frames;
+        }
+    }
+
+    fn render_to_u16(&mut self, data: &mut [u16]) {
+        let ch = self.dst_channels.max(1);
+        let total_frames = data.len() / ch;
+        let max_chunk = self.render_stereo_scratch.len() / 2;
+        let mut frame_off = 0usize;
+        while frame_off < total_frames {
+            let chunk_frames = (total_frames - frame_off).min(max_chunk);
+            let mut tmp = std::mem::take(&mut self.render_stereo_scratch);
+            self.render_interleaved_stereo(&mut tmp[..chunk_frames * 2]);
+            for f in 0..chunk_frames {
+                let l = tmp[f * 2];
+                let r = tmp[f * 2 + 1];
+                let out_base = (frame_off + f) * ch;
+                if ch == 1 {
+                    data[out_base] = f32_to_u16(0.5 * (l + r));
+                } else {
+                    data[out_base] = f32_to_u16(l);
+                    data[out_base + 1] = f32_to_u16(r);
+                    for extra in 2..ch {
+                        data[out_base + extra] = u16::MAX / 2;
+                    }
+                }
+            }
+            self.render_stereo_scratch = tmp;
+            frame_off += chunk_frames;
+        }
+    }
+}
+
+struct PullMixerHolder {
+    state: Option<Box<PullMixerState>>,
+    handoff: Arc<Mutex<Option<Box<PullMixerState>>>>,
+}
+
+impl Drop for PullMixerHolder {
+    fn drop(&mut self) {
+        if let Some(st) = self.state.take() {
+            if let Ok(mut guard) = self.handoff.lock() {
+                *guard = Some(st);
+            }
+        }
+    }
+}
+
+struct InputCaptureCore {
+    src_channels: usize,
+    dst_channels: usize,
+    frame_samples: usize,
+    chan_buf: Vec<f32>,
+    resampled_buf: Vec<f32>,
+    resampler: WindowedSincResampler,
+    producer: SpscProducer,
+    notify: Arc<Notify>,
+    input_hw_latency_us: Arc<AtomicU32>,
+}
+
+impl InputCaptureCore {
+    fn new(
+        src_rate: u32,
+        src_channels: usize,
+        dst_channels: usize,
+        producer: SpscProducer,
+        notify: Arc<Notify>,
+        input_hw_latency_us: Arc<AtomicU32>,
+    ) -> Self {
+        let ch = dst_channels.clamp(1, 2);
+        Self {
+            src_channels: src_channels.max(1),
+            dst_channels: ch,
+            frame_samples: CANONICAL_FRAME_SAMPLES * ch,
+            chan_buf: vec![0.0; 8192 * ch],
+            resampled_buf: vec![0.0; 8192 * ch * 2],
+            resampler: WindowedSincResampler::new(src_rate, CANONICAL_SAMPLE_RATE, ch),
+            producer,
+            notify,
+            input_hw_latency_us,
+        }
+    }
+
+    #[inline]
+    fn record_timestamp(&self, info: &cpal::InputCallbackInfo) {
+        let ts = info.timestamp();
+        let us = ts
+            .callback
+            .saturating_duration_since(ts.capture)
+            .as_micros()
+            .min(u32::MAX as u128) as u32;
+        if us > 0 {
+            self.input_hw_latency_us.store(us, Ordering::Release);
+        }
+    }
+
+    fn process_converted_frames(&mut self, in_frames: usize) {
+        if in_frames == 0 {
+            return;
+        }
+        let in_samples = in_frames * self.dst_channels;
+        let written = self
+            .resampler
+            .process_into(&self.chan_buf[..in_samples], &mut self.resampled_buf);
+        if written > 0 {
+            let _ = self.producer.push_slice(&self.resampled_buf[..written]);
+            if self.producer.len() >= self.frame_samples {
+                self.notify.notify_one();
+            }
+        }
+    }
+
+    fn push_f32(&mut self, data: &[f32], info: &cpal::InputCallbackInfo) {
+        self.record_timestamp(info);
+        let src_ch = self.src_channels;
+        let dst_ch = self.dst_channels;
+        let total_frames = data.len() / src_ch;
+        let max_frames = self.chan_buf.len() / dst_ch;
+        let mut off = 0usize;
+        while off < total_frames {
+            let n = (total_frames - off).min(max_frames);
+            if dst_ch == 1 {
+                let inv = 1.0 / (src_ch as f32);
+                for f in 0..n {
+                    let base = (off + f) * src_ch;
+                    let mut sum = 0.0f32;
+                    for c in 0..src_ch {
+                        sum += sanitize_f32(data[base + c]);
+                    }
+                    self.chan_buf[f] = sanitize_f32(sum * inv);
+                }
+            } else {
+                for f in 0..n {
+                    let base = (off + f) * src_ch;
+                    let l = sanitize_f32(data[base]);
+                    let r = if src_ch >= 2 {
+                        sanitize_f32(data[base + 1])
+                    } else {
+                        l
+                    };
+                    self.chan_buf[f * 2] = l;
+                    self.chan_buf[f * 2 + 1] = r;
+                }
+            }
+            self.process_converted_frames(n);
+            off += n;
+        }
+    }
+
+    fn push_i16(&mut self, data: &[i16], info: &cpal::InputCallbackInfo) {
+        self.record_timestamp(info);
+        let src_ch = self.src_channels;
+        let dst_ch = self.dst_channels;
+        let total_frames = data.len() / src_ch;
+        let max_frames = self.chan_buf.len() / dst_ch;
+        let mut off = 0usize;
+        while off < total_frames {
+            let n = (total_frames - off).min(max_frames);
+            if dst_ch == 1 {
+                let inv = 1.0 / (src_ch as f32);
+                for f in 0..n {
+                    let base = (off + f) * src_ch;
+                    let mut sum = 0.0f32;
+                    for c in 0..src_ch {
+                        sum += i16_to_f32(data[base + c]);
+                    }
+                    self.chan_buf[f] = sanitize_f32(sum * inv);
+                }
+            } else {
+                for f in 0..n {
+                    let base = (off + f) * src_ch;
+                    let l = i16_to_f32(data[base]);
+                    let r = if src_ch >= 2 {
+                        i16_to_f32(data[base + 1])
+                    } else {
+                        l
+                    };
+                    self.chan_buf[f * 2] = l;
+                    self.chan_buf[f * 2 + 1] = r;
+                }
+            }
+            self.process_converted_frames(n);
+            off += n;
+        }
+    }
+
+    fn push_u16(&mut self, data: &[u16], info: &cpal::InputCallbackInfo) {
+        self.record_timestamp(info);
+        let src_ch = self.src_channels;
+        let dst_ch = self.dst_channels;
+        let total_frames = data.len() / src_ch;
+        let max_frames = self.chan_buf.len() / dst_ch;
+        let mut off = 0usize;
+        while off < total_frames {
+            let n = (total_frames - off).min(max_frames);
+            if dst_ch == 1 {
+                let inv = 1.0 / (src_ch as f32);
+                for f in 0..n {
+                    let base = (off + f) * src_ch;
+                    let mut sum = 0.0f32;
+                    for c in 0..src_ch {
+                        sum += u16_to_f32(data[base + c]);
+                    }
+                    self.chan_buf[f] = sanitize_f32(sum * inv);
+                }
+            } else {
+                for f in 0..n {
+                    let base = (off + f) * src_ch;
+                    let l = u16_to_f32(data[base]);
+                    let r = if src_ch >= 2 {
+                        u16_to_f32(data[base + 1])
+                    } else {
+                        l
+                    };
+                    self.chan_buf[f * 2] = l;
+                    self.chan_buf[f * 2 + 1] = r;
+                }
+            }
+            self.process_converted_frames(n);
+            off += n;
+        }
+    }
+}
+
+struct InputProducerHolder {
+    core: Option<Box<InputCaptureCore>>,
+    handoff: Arc<Mutex<Option<SpscProducer>>>,
+}
+
+impl Drop for InputProducerHolder {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.take() {
+            if let Ok(mut guard) = self.handoff.lock() {
+                *guard = Some(core.producer);
+            }
+        }
+    }
+}
+
 fn open_input_stream(
     host: &cpal::Host,
     requested: Option<&str>,
-    frame_tx: mpsc::Sender<Vec<f32>>,
+    profile: AudioProfile,
+    producer_handoff: Arc<Mutex<Option<SpscProducer>>>,
+    in_notify: Arc<Notify>,
+    input_hw_latency_us: Arc<AtomicU32>,
     on_event: Channel<NativeAudioEventDto>,
 ) -> Result<(Stream, Option<String>), String> {
     #[cfg(target_os = "linux")]
@@ -833,95 +1462,78 @@ fn open_input_stream(
         .default_input_config()
         .map_err(|e| format!("Failed to read default input config: {e}"))?;
     let sample_format = supported.sample_format();
-    let cfg: StreamConfig = supported.into();
-    let src_rate = cfg.sample_rate;
-    let src_channels = cfg.channels as usize;
+    let (low_cfg, used_fixed) =
+        select_low_latency_stream_config(&supported, profile.target_hw_buffer_ms());
+    let default_cfg = supported.config();
+    let src_rate = default_cfg.sample_rate;
+    let src_channels = default_cfg.channels as usize;
+    let dst_channels = profile.channels() as usize;
 
-    let mut mono_buf = Vec::<f32>::with_capacity(512);
-    let mut resampled_buf = Vec::<f32>::with_capacity(CANONICAL_FRAME_SAMPLES * 2);
-    let mut pending = VecDeque::<f32>::with_capacity(CANONICAL_FRAME_SAMPLES * 4);
-    let mut resampler = LinearResampler::new(src_rate, CANONICAL_SAMPLE_RATE);
-
-    let mut push_mono = move |mono: &[f32]| {
-        resampled_buf.clear();
-        resampler.process(mono, &mut resampled_buf);
-        pending.extend(resampled_buf.iter().copied());
-        // Bound pending accumulation so slow consumers drop stale audio instead of lagging.
-        let max_pending = CANONICAL_FRAME_SAMPLES * 6;
-        if pending.len() > max_pending {
-            let excess = pending.len() - max_pending;
-            pending.drain(..excess);
+    let build_with_cfg = |cfg: StreamConfig| -> Result<Stream, String> {
+        let producer = producer_handoff
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| "Input producer unavailable".to_string())?;
+        let core = Box::new(InputCaptureCore::new(
+            src_rate,
+            src_channels,
+            dst_channels,
+            producer,
+            Arc::clone(&in_notify),
+            Arc::clone(&input_hw_latency_us),
+        ));
+        let mut holder = InputProducerHolder {
+            core: Some(core),
+            handoff: Arc::clone(&producer_handoff),
+        };
+        let err_event = on_event.clone();
+        let err_fn = move |err: cpal::Error| {
+            let _ = err_event.send(NativeAudioEventDto::Warning {
+                message: format!("Audio input stream error: {err}"),
+            });
+        };
+        match sample_format {
+            SampleFormat::F32 => device.build_input_stream(
+                cfg,
+                move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                    if let Some(c) = holder.core.as_mut() {
+                        c.push_f32(data, info);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                cfg,
+                move |data: &[i16], info: &cpal::InputCallbackInfo| {
+                    if let Some(c) = holder.core.as_mut() {
+                        c.push_i16(data, info);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_input_stream(
+                cfg,
+                move |data: &[u16], info: &cpal::InputCallbackInfo| {
+                    if let Some(c) = holder.core.as_mut() {
+                        c.push_u16(data, info);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => return Err(format!("Unsupported input sample format: {other:?}")),
         }
-        while pending.len() >= CANONICAL_FRAME_SAMPLES {
-            let mut frame = Vec::with_capacity(CANONICAL_FRAME_SAMPLES);
-            for _ in 0..CANONICAL_FRAME_SAMPLES {
-                if let Some(s) = pending.pop_front() {
-                    frame.push(s);
-                }
-            }
-            let _ = frame_tx.try_send(frame);
-        }
+        .map_err(|e| format!("Failed to build input audio stream: {e}"))
     };
 
-    let err_event = on_event;
-    let err_fn = move |err: cpal::Error| {
-        let _ = err_event.send(NativeAudioEventDto::Warning {
-            message: format!("Audio input stream error: {err}"),
-        });
+    let stream = match build_with_cfg(low_cfg) {
+        Ok(s) => s,
+        Err(_) if used_fixed => build_with_cfg(default_cfg)?,
+        Err(e) => return Err(e),
     };
-
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            cfg,
-            move |data: &[f32], _| {
-                mono_buf.clear();
-                downmix_interleaved_to_mono(data, src_channels, &mut mono_buf);
-                push_mono(&mono_buf);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            cfg,
-            move |data: &[i16], _| {
-                mono_buf.clear();
-                let ch = src_channels.max(1);
-                let inv = 1.0 / (ch as f32);
-                for frame in data.chunks_exact(ch) {
-                    let mut sum = 0.0f32;
-                    for &s in frame {
-                        sum += i16_to_f32(s);
-                    }
-                    mono_buf.push(sanitize_f32(sum * inv));
-                }
-                push_mono(&mono_buf);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_input_stream(
-            cfg,
-            move |data: &[u16], _| {
-                mono_buf.clear();
-                let ch = src_channels.max(1);
-                let inv = 1.0 / (ch as f32);
-                for frame in data.chunks_exact(ch) {
-                    let mut sum = 0.0f32;
-                    for &s in frame {
-                        sum += u16_to_f32(s);
-                    }
-                    mono_buf.push(sanitize_f32(sum * inv));
-                }
-                push_mono(&mono_buf);
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(format!("Unsupported input sample format: {other:?}"));
-        }
-    }
-    .map_err(|e| format!("Failed to build input audio stream: {e}"))?;
 
     stream
         .play()
@@ -940,8 +1552,9 @@ fn open_input_stream(
 fn open_output_stream(
     host: &cpal::Host,
     requested: Option<&str>,
-    out_queue: Arc<Mutex<VecDeque<f32>>>,
-    out_rate_atomic: Arc<AtomicU32>,
+    profile: AudioProfile,
+    mixer_handoff: Arc<Mutex<Option<Box<PullMixerState>>>>,
+    output_hw_latency_us: Arc<AtomicU32>,
     on_event: Channel<NativeAudioEventDto>,
 ) -> Result<(Stream, Option<String>), String> {
     #[cfg(target_os = "linux")]
@@ -964,85 +1577,92 @@ fn open_output_stream(
         .default_output_config()
         .map_err(|e| format!("Failed to read default output config: {e}"))?;
     let sample_format = supported.sample_format();
-    let cfg: StreamConfig = supported.into();
-    let dst_rate = cfg.sample_rate;
-    let dst_channels = cfg.channels as usize;
-    out_rate_atomic.store(dst_rate.max(1), Ordering::Release);
+    let (low_cfg, used_fixed) =
+        select_low_latency_stream_config(&supported, profile.target_hw_buffer_ms());
+    let default_cfg = supported.config();
+    let dst_rate = default_cfg.sample_rate;
+    let dst_channels = default_cfg.channels as usize;
 
-    if let Ok(mut q) = out_queue.lock() {
-        q.clear();
-    }
+    let build_with_cfg = |cfg: StreamConfig| -> Result<Stream, String> {
+        let mut st = mixer_handoff
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| "Output mixer state unavailable".to_string())?;
+        st.set_output_format(dst_rate, dst_channels);
+        let mut holder = PullMixerHolder {
+            state: Some(st),
+            handoff: Arc::clone(&mixer_handoff),
+        };
+        let lat_atomic = Arc::clone(&output_hw_latency_us);
+        let err_event = on_event.clone();
+        let err_fn = move |err: cpal::Error| {
+            let _ = err_event.send(NativeAudioEventDto::Warning {
+                message: format!("Audio output stream error: {err}"),
+            });
+        };
+        let record_out_lat = move |info: &cpal::OutputCallbackInfo| {
+            let ts = info.timestamp();
+            let us = ts
+                .playback
+                .saturating_duration_since(ts.callback)
+                .as_micros()
+                .min(u32::MAX as u128) as u32;
+            if us > 0 {
+                lat_atomic.store(us, Ordering::Release);
+            }
+        };
 
-    let err_event = on_event;
-    let err_fn = move |err: cpal::Error| {
-        let _ = err_event.send(NativeAudioEventDto::Warning {
-            message: format!("Audio output stream error: {err}"),
-        });
-    };
-
-    let stream = match sample_format {
-        SampleFormat::F32 => {
-            let q = Arc::clone(&out_queue);
-            device.build_output_stream(
+        match sample_format {
+            SampleFormat::F32 => device.build_output_stream(
                 cfg,
-                move |data: &mut [f32], _| {
-                    if let Ok(mut guard) = q.try_lock() {
-                        write_mono_to_interleaved_f32(&mut guard, data, dst_channels);
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    record_out_lat(info);
+                    if let Some(m) = holder.state.as_mut() {
+                        m.render_to_f32(data);
                     } else {
                         data.fill(0.0);
                     }
                 },
                 err_fn,
                 None,
-            )
-        }
-        SampleFormat::I16 => {
-            let q = Arc::clone(&out_queue);
-            device.build_output_stream(
+            ),
+            SampleFormat::I16 => device.build_output_stream(
                 cfg,
-                move |data: &mut [i16], _| {
-                    let ch = dst_channels.max(1);
-                    if let Ok(mut guard) = q.try_lock() {
-                        for frame in data.chunks_mut(ch) {
-                            let s = f32_to_i16(guard.pop_front().unwrap_or(0.0));
-                            for slot in frame.iter_mut() {
-                                *slot = s;
-                            }
-                        }
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    record_out_lat(info);
+                    if let Some(m) = holder.state.as_mut() {
+                        m.render_to_i16(data);
                     } else {
                         data.fill(0);
                     }
                 },
                 err_fn,
                 None,
-            )
-        }
-        SampleFormat::U16 => {
-            let q = Arc::clone(&out_queue);
-            device.build_output_stream(
+            ),
+            SampleFormat::U16 => device.build_output_stream(
                 cfg,
-                move |data: &mut [u16], _| {
-                    let ch = dst_channels.max(1);
-                    if let Ok(mut guard) = q.try_lock() {
-                        for frame in data.chunks_mut(ch) {
-                            let s = f32_to_u16(guard.pop_front().unwrap_or(0.0));
-                            for slot in frame.iter_mut() {
-                                *slot = s;
-                            }
-                        }
+                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    record_out_lat(info);
+                    if let Some(m) = holder.state.as_mut() {
+                        m.render_to_u16(data);
                     } else {
                         data.fill(u16::MAX / 2);
                     }
                 },
                 err_fn,
                 None,
-            )
+            ),
+            other => return Err(format!("Unsupported output sample format: {other:?}")),
         }
-        other => {
-            return Err(format!("Unsupported output sample format: {other:?}"));
-        }
-    }
-    .map_err(|e| format!("Failed to build output audio stream: {e}"))?;
+        .map_err(|e| format!("Failed to build output audio stream: {e}"))
+    };
+
+    let stream = match build_with_cfg(low_cfg) {
+        Ok(s) => s,
+        Err(_) if used_fixed => build_with_cfg(default_cfg)?,
+        Err(e) => return Err(e),
+    };
 
     stream
         .play()
@@ -1076,31 +1696,45 @@ struct AudioIoThread {
 }
 
 impl AudioIoThread {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         input_device: Option<String>,
         output_device: Option<String>,
-        frame_tx: mpsc::Sender<Vec<f32>>,
-        out_queue: Arc<Mutex<VecDeque<f32>>>,
-        out_rate_atomic: Arc<AtomicU32>,
+        profile: AudioProfile,
+        in_tx: SpscProducer,
+        in_notify: Arc<Notify>,
+        pull_mixer: Box<PullMixerState>,
+        input_hw_latency_us: Arc<AtomicU32>,
+        output_hw_latency_us: Arc<AtomicU32>,
         on_event: Channel<NativeAudioEventDto>,
     ) -> (Self, Option<String>, Option<String>) {
         let (tx, rx) = std_mpsc::channel::<AudioIoCmd>();
         let (init_tx, init_rx) = std_mpsc::channel::<(Option<String>, Option<String>)>();
+        let producer_handoff = Arc::new(Mutex::new(Some(in_tx)));
+        let mixer_handoff = Arc::new(Mutex::new(Some(pull_mixer)));
 
         let join = std::thread::Builder::new()
             .name("campfire-audio-io".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let (mut in_stream, in_err) =
-                    match open_input_stream(&host, input_device.as_deref(), frame_tx.clone(), on_event.clone()) {
-                        Ok((s, warn)) => (Some(s), warn),
-                        Err(e) => (None, Some(e)),
-                    };
+                let (mut in_stream, in_err) = match open_input_stream(
+                    &host,
+                    input_device.as_deref(),
+                    profile,
+                    Arc::clone(&producer_handoff),
+                    Arc::clone(&in_notify),
+                    Arc::clone(&input_hw_latency_us),
+                    on_event.clone(),
+                ) {
+                    Ok((s, warn)) => (Some(s), warn),
+                    Err(e) => (None, Some(e)),
+                };
                 let (mut out_stream, out_err) = match open_output_stream(
                     &host,
                     output_device.as_deref(),
-                    Arc::clone(&out_queue),
-                    Arc::clone(&out_rate_atomic),
+                    profile,
+                    Arc::clone(&mixer_handoff),
+                    Arc::clone(&output_hw_latency_us),
                     on_event.clone(),
                 ) {
                     Ok((s, warn)) => (Some(s), warn),
@@ -1112,7 +1746,15 @@ impl AudioIoThread {
                     match cmd {
                         AudioIoCmd::SetInputDevice { device, reply } => {
                             drop(in_stream.take());
-                            match open_input_stream(&host, device.as_deref(), frame_tx.clone(), on_event.clone()) {
+                            match open_input_stream(
+                                &host,
+                                device.as_deref(),
+                                profile,
+                                Arc::clone(&producer_handoff),
+                                Arc::clone(&in_notify),
+                                Arc::clone(&input_hw_latency_us),
+                                on_event.clone(),
+                            ) {
                                 Ok((s, warn)) => {
                                     in_stream = Some(s);
                                     let _ = reply.send(Ok(warn));
@@ -1127,8 +1769,9 @@ impl AudioIoThread {
                             match open_output_stream(
                                 &host,
                                 device.as_deref(),
-                                Arc::clone(&out_queue),
-                                Arc::clone(&out_rate_atomic),
+                                profile,
+                                Arc::clone(&mixer_handoff),
+                                Arc::clone(&output_hw_latency_us),
                                 on_event.clone(),
                             ) {
                                 Ok((s, warn)) => {
@@ -1526,7 +2169,7 @@ pub struct ActiveNativeAudioSession {
     local_screen_audio: Arc<Mutex<Option<PublishedNativeScreenAudio>>>,
     visible_cameras: Arc<Mutex<Option<HashSet<String>>>>,
     apm: Arc<Mutex<ApmState>>,
-    remote_buffers: Arc<Mutex<HashMap<String, VecDeque<f32>>>>,
+    mixer_cmds: Arc<MixerCommandQueue>,
     audio_io: Mutex<Option<AudioIoThread>>,
     shutdown: Arc<AtomicBool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -1832,6 +2475,18 @@ impl ActiveNativeAudioSession {
         Ok(())
     }
 
+    pub fn set_participant_gain(&self, participant_id: &str, gain: f32, muted: bool) {
+        self.mixer_cmds.push(MixerCommand::SetGain {
+            participant_id: participant_id.to_string(),
+            gain,
+            muted,
+        });
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.mixer_cmds.push(MixerCommand::SetDeafened { deafened });
+    }
+
     pub fn set_input_device(&self, device: Option<String>) -> Result<Option<String>, String> {
         let guard = self
             .audio_io
@@ -1887,9 +2542,7 @@ impl ActiveNativeAudioSession {
                 thread.shutdown();
             }
         }
-        if let Ok(mut bufs) = self.remote_buffers.lock() {
-            bufs.clear();
-        }
+        self.mixer_cmds.push(MixerCommand::Clear);
     }
 
     pub async fn close(&self) {
@@ -1989,20 +2642,22 @@ fn build_participant_snapshot(
 }
 
 fn spawn_remote_audio_reader(
-    buffer_key: String,
+    mut peer_tx: SpscProducer,
     track: RemoteTrack,
-    remote_buffers: Arc<Mutex<HashMap<String, VecDeque<f32>>>>,
     shutdown: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let RemoteTrack::Audio(audio_track) = track else {
         return None;
     };
     let handle = tokio::spawn(async move {
+        // Decode as canonical 48 kHz interleaved stereo so stereo screen audio and
+        // high-fidelity music tracks preserve left/right separation.
         let mut stream = NativeAudioStream::new(
             audio_track.rtc_track(),
             CANONICAL_SAMPLE_RATE as i32,
-            CANONICAL_CHANNELS as i32,
+            2,
         );
+        let mut f32_scratch = Vec::<f32>::with_capacity(CANONICAL_FRAME_SAMPLES * 4);
         while !shutdown.load(Ordering::Acquire) {
             let Some(frame) = stream.next().await else {
                 break;
@@ -2010,23 +2665,21 @@ fn spawn_remote_audio_reader(
             if frame.data.is_empty() {
                 continue;
             }
-            if let Ok(mut map) = remote_buffers.lock() {
-                let buf = map
-                    .entry(buffer_key.clone())
-                    .or_insert_with(|| VecDeque::with_capacity(CANONICAL_FRAME_SAMPLES * 4));
+            f32_scratch.clear();
+            if frame.num_channels == 1 {
                 for &s in frame.data.iter() {
-                    buf.push_back(i16_to_f32(s));
+                    let v = i16_to_f32(s);
+                    f32_scratch.push(v);
+                    f32_scratch.push(v);
                 }
-                if buf.len() > MAX_PARTICIPANT_BUFFER_SAMPLES {
-                    let drop_n = buf.len() - MAX_PARTICIPANT_BUFFER_SAMPLES;
-                    buf.drain(..drop_n);
+            } else {
+                for &s in frame.data.iter() {
+                    f32_scratch.push(i16_to_f32(s));
                 }
             }
+            let _ = peer_tx.push_slice(&f32_scratch);
         }
         stream.close();
-        if let Ok(mut map) = remote_buffers.lock() {
-            map.remove(&buffer_key);
-        }
     });
     Some(handle)
 }
@@ -2107,10 +2760,21 @@ pub async fn connect_native_audio_session(
         m.set_deafened(false);
     }
 
-    let proc_cfg = AudioProcessingConfig {
-        echo_cancellation: params.echo_cancellation.unwrap_or(true),
-        noise_suppression: params.noise_suppression.unwrap_or(true),
-        auto_gain_control: params.auto_gain_control.unwrap_or(true),
+    let profile = params.audio_profile.unwrap_or_default();
+    let cap_channels = profile.channels() as usize;
+    let frame_samples = CANONICAL_FRAME_SAMPLES * cap_channels;
+    let proc_cfg = if profile.bypass_apm() {
+        AudioProcessingConfig {
+            echo_cancellation: false,
+            noise_suppression: false,
+            auto_gain_control: false,
+        }
+    } else {
+        AudioProcessingConfig {
+            echo_cancellation: params.echo_cancellation.unwrap_or(true),
+            noise_suppression: params.noise_suppression.unwrap_or(true),
+            auto_gain_control: params.auto_gain_control.unwrap_or(true),
+        }
     };
 
     // Configure LiveKit SFrame E2EE with explicit HKDF matching livekit-client@2.26.3.
@@ -2147,7 +2811,7 @@ pub async fn connect_native_audio_session(
 
     let room = Arc::new(room);
 
-    // Create native 48 kHz mono audio source; APM runs explicitly so AEC gets mixed far-end.
+    // Create native 48 kHz audio source using zero-buffer 10 ms direct fast path.
     let source = NativeAudioSource::new(
         AudioSourceOptions {
             echo_cancellation: false,
@@ -2155,8 +2819,8 @@ pub async fn connect_native_audio_session(
             auto_gain_control: false,
         },
         CANONICAL_SAMPLE_RATE,
-        CANONICAL_CHANNELS,
-        20,
+        profile.channels(),
+        0,
     );
     let local_audio_track =
         LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source.clone()));
@@ -2166,8 +2830,11 @@ pub async fn connect_native_audio_session(
 
     let publish_opts = TrackPublishOptions {
         source: TrackSource::Microphone,
-        dtx: true,
+        dtx: profile.dtx(),
         red: false, // RED is incompatible with SFrame E2EE!
+        audio_encoding: Some(AudioEncoding {
+            max_bitrate: profile.max_bitrate(),
+        }),
         ..Default::default()
     };
 
@@ -2204,18 +2871,31 @@ pub async fn connect_native_audio_session(
     let mut warnings = Vec::new();
     let shutdown = Arc::new(AtomicBool::new(false));
     let apm = Arc::new(Mutex::new(ApmState::new(proc_cfg)));
-    let remote_buffers: Arc<Mutex<HashMap<String, VecDeque<f32>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let out_queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let out_rate_atomic = Arc::new(AtomicU32::new(CANONICAL_SAMPLE_RATE));
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<f32>>(16);
+    let mixer_cmds = Arc::new(MixerCommandQueue::default());
+    let (in_tx, mut in_rx) = spsc_ring(INPUT_RING_CAPACITY_FRAMES * cap_channels);
+    let in_notify = Arc::new(Notify::new());
+    let (aec_rev_tx, mut aec_rev_rx) = spsc_ring(AEC_REV_RING_CAPACITY);
+    let input_hw_latency_us = Arc::new(AtomicU32::new(10_000));
+    let output_hw_latency_us = Arc::new(AtomicU32::new(10_000));
+    let ring_fill_ms_x10 = Arc::new(AtomicU32::new(200));
+
+    let pull_mixer = Box::new(PullMixerState::new(
+        Arc::clone(&mixer_cmds),
+        aec_rev_tx,
+        Arc::clone(&ring_fill_ms_x10),
+        CANONICAL_SAMPLE_RATE,
+        2,
+    ));
 
     let (io_thread, in_warn, out_warn) = AudioIoThread::spawn(
         params.input_device.clone(),
         params.output_device.clone(),
-        frame_tx,
-        Arc::clone(&out_queue),
-        Arc::clone(&out_rate_atomic),
+        profile,
+        in_tx,
+        Arc::clone(&in_notify),
+        pull_mixer,
+        Arc::clone(&input_hw_latency_us),
+        Arc::clone(&output_hw_latency_us),
         on_event.clone(),
     );
     let mut mic_enabled = start_mic;
@@ -2251,183 +2931,163 @@ pub async fn connect_native_audio_session(
         Arc::new(Mutex::new(None));
     let started_at = Instant::now();
 
-    // Spawn capture DSP + lock-free PTT gate task.
+    // Spawn lock-free SPSC capture DSP + dynamic AEC3 reverse/delay + PTT gate task.
     let cap_shutdown = Arc::clone(&shutdown);
     let cap_gate = Arc::clone(&ptt_gate);
     let cap_apm = Arc::clone(&apm);
     let cap_source = source.clone();
     let cap_event = on_event.clone();
+    let cap_notify = Arc::clone(&in_notify);
+    let cap_in_lat = Arc::clone(&input_hw_latency_us);
+    let cap_out_lat = Arc::clone(&output_hw_latency_us);
+    let cap_ring_fill = Arc::clone(&ring_fill_ms_x10);
+    let bypass_apm = profile.bypass_apm();
     let capture_task = tokio::spawn(async move {
         let mut fallback_dsp = AudioDspProcessor::default();
-        let mut i16_buf = vec![0i16; CANONICAL_FRAME_SAMPLES];
+        let mut delay_tracker = DynamicDelayTracker::default();
+        let mut frame_f32 = vec![0.0f32; frame_samples];
+        let mut i16_buf = vec![0i16; frame_samples];
+        let mut rev_f32 = vec![0.0f32; CANONICAL_FRAME_SAMPLES];
+        let mut rev_i16 = vec![0i16; CANONICAL_FRAME_SAMPLES];
         let mut was_open = false;
         let mut was_speaking = false;
         let mut last_speak_emit = Instant::now() - SPEAKING_EMIT_MIN_INTERVAL;
 
         while !cap_shutdown.load(Ordering::Acquire) {
-            let Some(mut frame_f32) = frame_rx.recv().await else {
-                break;
-            };
-            if frame_f32.len() != CANONICAL_FRAME_SAMPLES {
-                continue;
-            }
-            let open = cap_gate.is_mic_open();
-            if !open {
-                if was_open {
-                    // Send a single silent transition frame so Opus DTX enters pause cleanly.
-                    i16_buf.fill(0);
-                    let silence = AudioFrame {
-                        data: Cow::Borrowed(&i16_buf),
-                        sample_rate: CANONICAL_SAMPLE_RATE,
-                        num_channels: CANONICAL_CHANNELS,
-                        samples_per_channel: CANONICAL_FRAME_SAMPLES as u32,
-                    };
-                    let _ = cap_source.capture_frame(&silence).await;
-                    was_open = false;
-                }
-                if was_speaking {
-                    was_speaking = false;
-                    let _ = cap_event.send(NativeAudioEventDto::MicState {
-                        enabled: !cap_gate.is_muted(),
-                        speaking: false,
-                    });
+            if in_rx.len() < frame_samples {
+                tokio::select! {
+                    _ = cap_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
                 }
                 continue;
             }
-            was_open = true;
-
-            let processed_with_apm = if let Ok(mut guard) = cap_apm.lock() {
-                if let Some(module) = guard.module.as_mut() {
-                    f32_frame_to_i16(&frame_f32, &mut i16_buf);
-                    module
-                        .process_stream(
-                            &mut i16_buf,
-                            CANONICAL_SAMPLE_RATE as i32,
-                            CANONICAL_CHANNELS as i32,
-                        )
-                        .is_ok()
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            let (rms, speaking) = if processed_with_apm {
-                let mut sum_sq = 0.0f32;
-                for &s in &i16_buf {
-                    let f = i16_to_f32(s);
-                    sum_sq += f * f;
-                }
-                let r = (sum_sq / (CANONICAL_FRAME_SAMPLES as f32)).sqrt();
-                (r, r >= SPEAKING_RMS_THRESHOLD)
-            } else {
-                let (r, vad) = fallback_dsp.process_frame(&mut frame_f32);
-                f32_frame_to_i16(&frame_f32, &mut i16_buf);
-                (r, vad)
-            };
-
-            let _ = rms;
-            if speaking != was_speaking && last_speak_emit.elapsed() >= SPEAKING_EMIT_MIN_INTERVAL {
-                was_speaking = speaking;
-                last_speak_emit = Instant::now();
-                let _ = cap_event.send(NativeAudioEventDto::MicState {
-                    enabled: !cap_gate.is_muted(),
-                    speaking,
-                });
+            // Drop stale capture audio if consumer fell behind > 4 frames (40 ms).
+            let max_backlog = frame_samples * 4;
+            if in_rx.len() > max_backlog {
+                in_rx.skip(in_rx.len() - max_backlog);
             }
+            while in_rx.len() >= frame_samples && !cap_shutdown.load(Ordering::Acquire) {
+                let got = in_rx.pop_slice(&mut frame_f32);
+                if got != frame_samples {
+                    break;
+                }
 
-            let out_frame = AudioFrame {
-                data: Cow::Borrowed(&i16_buf),
-                sample_rate: CANONICAL_SAMPLE_RATE,
-                num_channels: CANONICAL_CHANNELS,
-                samples_per_channel: CANONICAL_FRAME_SAMPLES as u32,
-            };
-            let _ = cap_source.capture_frame(&out_frame).await;
-        }
-    });
-
-    // Spawn 10 ms mixer + AEC reverse-stream task.
-    let mix_shutdown = Arc::clone(&shutdown);
-    let mix_buffers = Arc::clone(&remote_buffers);
-    let mix_mixer = Arc::clone(&mixer);
-    let mix_apm = Arc::clone(&apm);
-    let mix_out_queue = Arc::clone(&out_queue);
-    let mix_out_rate = Arc::clone(&out_rate_atomic);
-    let mixer_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(10));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut mixed = vec![0.0f32; CANONICAL_FRAME_SAMPLES];
-        let mut rev_i16 = vec![0i16; CANONICAL_FRAME_SAMPLES];
-        let mut resampled_out = Vec::<f32>::with_capacity(CANONICAL_FRAME_SAMPLES * 2);
-        let mut out_resampler = LinearResampler::new(CANONICAL_SAMPLE_RATE, CANONICAL_SAMPLE_RATE);
-
-        while !mix_shutdown.load(Ordering::Acquire) {
-            ticker.tick().await;
-            let mut per_participant: Vec<(String, Vec<f32>)> = Vec::new();
-            if let Ok(mut map) = mix_buffers.lock() {
-                for (id, buf) in map.iter_mut() {
-                    if buf.is_empty() {
-                        continue;
-                    }
-                    let take_n = buf.len().min(CANONICAL_FRAME_SAMPLES);
-                    let mut samples = Vec::with_capacity(CANONICAL_FRAME_SAMPLES);
-                    for _ in 0..take_n {
-                        if let Some(s) = buf.pop_front() {
-                            samples.push(s);
+                // Feed any available far-end mono reverse frames into APM and update dynamic delay.
+                if !bypass_apm {
+                    let in_ms = cap_in_lat.load(Ordering::Acquire) as f32 / 1_000.0;
+                    let out_ms = cap_out_lat.load(Ordering::Acquire) as f32 / 1_000.0;
+                    let fill_ms = cap_ring_fill.load(Ordering::Acquire) as f32 / 10.0;
+                    let maybe_delay = delay_tracker.update(in_ms + out_ms + fill_ms);
+                    while aec_rev_rx.len() >= CANONICAL_FRAME_SAMPLES {
+                        let rgot = aec_rev_rx.pop_slice(&mut rev_f32);
+                        if rgot != CANONICAL_FRAME_SAMPLES {
+                            break;
+                        }
+                        if let Ok(mut guard) = cap_apm.lock() {
+                            if let Some(module) = guard.module.as_mut() {
+                                if let Some(delay_ms) = maybe_delay {
+                                    let _ = module.set_stream_delay_ms(delay_ms);
+                                }
+                                f32_frame_to_i16(&rev_f32, &mut rev_i16);
+                                let _ = module.process_reverse_stream(
+                                    &mut rev_i16,
+                                    CANONICAL_SAMPLE_RATE as i32,
+                                    1,
+                                );
+                            }
                         }
                     }
-                    if samples.len() < CANONICAL_FRAME_SAMPLES {
-                        samples.resize(CANONICAL_FRAME_SAMPLES, 0.0);
+                    if let Some(delay_ms) = maybe_delay {
+                        if let Ok(mut guard) = cap_apm.lock() {
+                            if let Some(module) = guard.module.as_mut() {
+                                let _ = module.set_stream_delay_ms(delay_ms);
+                            }
+                        }
                     }
-                    per_participant.push((id.clone(), samples));
+                } else {
+                    aec_rev_rx.clear();
                 }
-            }
 
-            if per_participant.is_empty() {
-                continue;
-            }
-
-            let refs: Vec<(&str, &[f32])> = per_participant
-                .iter()
-                .map(|(id, v)| {
-                    let participant_id = id
-                        .strip_suffix(":mic")
-                        .or_else(|| id.strip_suffix(":screen"))
-                        .unwrap_or(id.as_str());
-                    (participant_id, v.as_slice())
-                })
-                .collect();
-            if let Ok(mut m) = mix_mixer.lock() {
-                m.mix_frames(&refs, &mut mixed);
-            } else {
-                mixed.fill(0.0);
-            }
-
-            // Feed mixed far-end playback into WebRTC APM reverse stream for AEC.
-            if let Ok(mut guard) = mix_apm.lock() {
-                if let Some(module) = guard.module.as_mut() {
-                    f32_frame_to_i16(&mixed, &mut rev_i16);
-                    let _ = module.process_reverse_stream(
-                        &mut rev_i16,
-                        CANONICAL_SAMPLE_RATE as i32,
-                        CANONICAL_CHANNELS as i32,
-                    );
+                let open = cap_gate.is_mic_open();
+                if !open {
+                    if was_open {
+                        i16_buf.fill(0);
+                        let silence = AudioFrame {
+                            data: Cow::Borrowed(&i16_buf),
+                            sample_rate: CANONICAL_SAMPLE_RATE,
+                            num_channels: profile.channels(),
+                            samples_per_channel: CANONICAL_FRAME_SAMPLES as u32,
+                        };
+                        let _ = cap_source.capture_frame(&silence).await;
+                        was_open = false;
+                    }
+                    if was_speaking {
+                        was_speaking = false;
+                        let _ = cap_event.send(NativeAudioEventDto::MicState {
+                            enabled: !cap_gate.is_muted(),
+                            speaking: false,
+                        });
+                    }
+                    continue;
                 }
-            }
+                was_open = true;
 
-            let dst_rate = mix_out_rate.load(Ordering::Acquire).max(1);
-            out_resampler.set_rates(CANONICAL_SAMPLE_RATE, dst_rate);
-            resampled_out.clear();
-            out_resampler.process(&mixed, &mut resampled_out);
+                let speaking = if bypass_apm {
+                    f32_frame_to_i16(&frame_f32, &mut i16_buf);
+                    let mut sum_sq = 0.0f32;
+                    for &s in &frame_f32 {
+                        sum_sq += s * s;
+                    }
+                    let r = (sum_sq / (frame_samples as f32)).sqrt();
+                    r >= SPEAKING_RMS_THRESHOLD
+                } else {
+                    let processed_with_apm = if let Ok(mut guard) = cap_apm.lock() {
+                        if let Some(module) = guard.module.as_mut() {
+                            f32_frame_to_i16(&frame_f32, &mut i16_buf);
+                            module
+                                .process_stream(
+                                    &mut i16_buf,
+                                    CANONICAL_SAMPLE_RATE as i32,
+                                    profile.channels() as i32,
+                                )
+                                .is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if processed_with_apm {
+                        let mut sum_sq = 0.0f32;
+                        for &s in &i16_buf {
+                            let f = i16_to_f32(s);
+                            sum_sq += f * f;
+                        }
+                        let r = (sum_sq / (frame_samples as f32)).sqrt();
+                        r >= SPEAKING_RMS_THRESHOLD
+                    } else {
+                        let (_r, vad) = fallback_dsp.process_frame(&mut frame_f32);
+                        f32_frame_to_i16(&frame_f32, &mut i16_buf);
+                        vad
+                    }
+                };
 
-            if let Ok(mut q) = mix_out_queue.lock() {
-                q.extend(resampled_out.iter().copied());
-                let max_samples = ((dst_rate as usize) * (MAX_OUTPUT_BUFFER_MS as usize)) / 1000;
-                if q.len() > max_samples {
-                    let drop_n = q.len() - max_samples;
-                    q.drain(..drop_n);
+                if speaking != was_speaking && last_speak_emit.elapsed() >= SPEAKING_EMIT_MIN_INTERVAL {
+                    was_speaking = speaking;
+                    last_speak_emit = Instant::now();
+                    let _ = cap_event.send(NativeAudioEventDto::MicState {
+                        enabled: !cap_gate.is_muted(),
+                        speaking,
+                    });
                 }
+
+                let out_frame = AudioFrame {
+                    data: Cow::Borrowed(&i16_buf),
+                    sample_rate: CANONICAL_SAMPLE_RATE,
+                    num_channels: profile.channels(),
+                    samples_per_channel: CANONICAL_FRAME_SAMPLES as u32,
+                };
+                let _ = cap_source.capture_frame(&out_frame).await;
             }
         }
     });
@@ -2442,7 +3102,7 @@ pub async fn connect_native_audio_session(
     // Spawn Room event task.
     let ev_room = Arc::clone(&room);
     let ev_shutdown = Arc::clone(&shutdown);
-    let ev_buffers = Arc::clone(&remote_buffers);
+    let ev_mixer_cmds = Arc::clone(&mixer_cmds);
     let ev_readers = Arc::clone(&reader_tasks);
     let ev_video_readers = Arc::clone(&video_reader_tasks);
     let ev_video_channel = on_video_frame.clone();
@@ -2487,16 +3147,9 @@ pub async fn connect_native_audio_session(
                             }
                         }
                     }
-                    if let Ok(mut bufs) = ev_buffers.lock() {
-                        let keys: Vec<String> = bufs
-                            .keys()
-                            .filter(|k| *k == &pid || k.starts_with(&prefix))
-                            .cloned()
-                            .collect();
-                        for k in keys {
-                            bufs.remove(&k);
-                        }
-                    }
+                    ev_mixer_cmds.push(MixerCommand::RemoveParticipant {
+                        participant_id: pid.clone(),
+                    });
                     if let Ok(mut m) = ev_mixer.lock() {
                         m.remove_participant(&pid);
                     }
@@ -2553,12 +3206,23 @@ pub async fn connect_native_audio_session(
                                 "mic"
                             };
                             let buf_key = format!("{pid}:{suffix}");
-                            if let Some(handle) = spawn_remote_audio_reader(
-                                buf_key.clone(),
-                                track,
-                                Arc::clone(&ev_buffers),
-                                Arc::clone(&ev_shutdown),
-                            ) {
+                            let (peer_tx, peer_rx) =
+                                spsc_ring(CANONICAL_FRAME_SAMPLES * 2 * 16);
+                            let (gain, muted) = ev_mixer
+                                .lock()
+                                .ok()
+                                .map(|m| m.participant_gain(&pid))
+                                .unwrap_or((1.0, false));
+                            ev_mixer_cmds.push(MixerCommand::AddPeer {
+                                key: buf_key.clone(),
+                                participant_id: pid,
+                                consumer: peer_rx,
+                                gain,
+                                muted,
+                            });
+                            if let Some(handle) =
+                                spawn_remote_audio_reader(peer_tx, track, Arc::clone(&ev_shutdown))
+                            {
                                 if let Ok(mut r) = ev_readers.lock() {
                                     if let Some(old) = r.insert(buf_key, handle) {
                                         old.abort();
@@ -2613,9 +3277,7 @@ pub async fn connect_native_audio_session(
                                     h.abort();
                                 }
                             }
-                            if let Ok(mut bufs) = ev_buffers.lock() {
-                                bufs.remove(&buf_key);
-                            }
+                            ev_mixer_cmds.push(MixerCommand::RemovePeer { key: buf_key });
                         }
                         RemoteTrack::Video(_) => {
                             let kind_byte = if publication.source() == TrackSource::Screenshare {
@@ -2682,10 +3344,10 @@ pub async fn connect_native_audio_session(
         local_screen_audio,
         visible_cameras,
         apm,
-        remote_buffers,
+        mixer_cmds,
         audio_io: Mutex::new(Some(io_thread)),
         shutdown,
-        tasks: Mutex::new(vec![capture_task, mixer_task, event_task]),
+        tasks: Mutex::new(vec![capture_task, event_task]),
         reader_tasks,
         video_reader_tasks,
         started_at,
@@ -3032,5 +3694,76 @@ mod tests {
         assert!(!should_subscribe_native_camera(&vis, "bob"));
         let empty = Some(HashSet::new());
         assert!(!should_subscribe_native_camera(&empty, "alice"));
+    }
+
+    #[test]
+    fn select_low_latency_stream_config_clamps_range_and_handles_unknown() {
+        let ranged = SupportedStreamConfig::new(
+            2,
+            48_000,
+            SupportedBufferSize::Range { min: 128, max: 1024 },
+            SampleFormat::F32,
+        );
+        let (cfg_10, fixed_10) = select_low_latency_stream_config(&ranged, 10);
+        assert!(fixed_10);
+        assert_eq!(cfg_10.buffer_size, BufferSize::Fixed(480));
+
+        let (cfg_5, fixed_5) = select_low_latency_stream_config(&ranged, 5);
+        assert!(fixed_5);
+        assert_eq!(cfg_5.buffer_size, BufferSize::Fixed(240));
+
+        // Clamps to min when requested size is below device minimum
+        let (cfg_tiny, fixed_tiny) = select_low_latency_stream_config(&ranged, 1);
+        assert!(fixed_tiny);
+        assert_eq!(cfg_tiny.buffer_size, BufferSize::Fixed(128));
+
+        let unknown = SupportedStreamConfig::new(
+            2,
+            48_000,
+            SupportedBufferSize::Unknown,
+            SampleFormat::F32,
+        );
+        let (cfg_unk, fixed_unk) = select_low_latency_stream_config(&unknown, 5);
+        assert!(!fixed_unk);
+        assert_eq!(cfg_unk.buffer_size, BufferSize::Default);
+    }
+
+    #[test]
+    fn pull_mixer_survives_one_hour_simulated_callback_soak() {
+        let cmds = Arc::new(MixerCommandQueue::default());
+        let (aec_tx, mut aec_rx) = spsc_ring(CANONICAL_FRAME_SAMPLES * 16);
+        let fill_x10 = Arc::new(AtomicU32::new(0));
+        let mut pull = PullMixerState::new(Arc::clone(&cmds), aec_tx, Arc::clone(&fill_x10), 48_000, 2);
+
+        let (mut peer_tx, peer_rx) = spsc_ring(CANONICAL_FRAME_SAMPLES * 2 * 16);
+        cmds.push(MixerCommand::AddPeer {
+            key: "alice:mic".into(),
+            participant_id: "alice".into(),
+            consumer: peer_rx,
+            gain: 1.0,
+            muted: false,
+        });
+
+        let feed_frame = [0.25f32; CANONICAL_FRAME_SAMPLES * 2]; // 10 ms stereo
+        let mut out_stereo = [0.0f32; CANONICAL_FRAME_SAMPLES * 2];
+        let mut rev_drain = [0.0f32; CANONICAL_FRAME_SAMPLES];
+
+        // 360,000 * 10 ms = 1 simulated hour
+        for i in 0..360_000usize {
+            let _ = peer_tx.push_slice(&feed_frame);
+            pull.render_interleaved_stereo(&mut out_stereo);
+            let _ = aec_rx.pop_slice(&mut rev_drain);
+            if i == 10 {
+                assert!((out_stereo[0] - 0.25).abs() < 0.01, "expected 0.25, got {}", out_stereo[0]);
+            }
+            if i == 180_000 {
+                cmds.push(MixerCommand::SetDeafened { deafened: true });
+            } else if i == 180_002 {
+                assert!(out_stereo.iter().all(|&s| s == 0.0));
+                cmds.push(MixerCommand::SetDeafened { deafened: false });
+            }
+        }
+        assert!(out_stereo.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(fill_x10.load(Ordering::Acquire) < 2_000);
     }
 }
