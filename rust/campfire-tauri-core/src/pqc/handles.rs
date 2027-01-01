@@ -14,12 +14,15 @@ use super::primitives::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const CFKH_MAGIC: [u8; 8] = *b"CFKHv1\0\0";
 pub const CFKH_HANDLE_LEN: usize = 24;
 const MAX_KEY_HANDLES: usize = 65536;
+const VAULT_EXPORT_CEREMONY_BUDGET: u8 = 2;
+const VAULT_EXPORT_CEREMONY_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub enum StoredSecretKey {
@@ -34,7 +37,8 @@ pub enum StoredSecretKey {
 
 struct HandleEntry {
     key: StoredSecretKey,
-    vault_exportable: bool,
+    vault_export_budget: u8,
+    vault_export_expires_at: Option<Instant>,
 }
 
 impl StoredSecretKey {
@@ -108,14 +112,16 @@ impl KeyHandleRegistry {
             .write()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
         // Deduplicate identical secret material to avoid exhausting MAX_KEY_HANDLES on re-seal.
-        // Upgrade vault_exportable when proven by vault unwrap (`seal_vault_json`).
+        // Refresh ceremony-bounded vault export lease when explicitly proven by keygen or vault unwrap.
         for (existing_id, existing) in map.iter_mut() {
             if existing.key.same_kind(&key)
                 && existing.key.as_bytes().len() == key.as_bytes().len()
                 && bool::from(existing.key.as_bytes().ct_eq(key.as_bytes()))
             {
-                if vault_exportable && !existing.vault_exportable {
-                    existing.vault_exportable = true;
+                if vault_exportable {
+                    existing.vault_export_budget = VAULT_EXPORT_CEREMONY_BUDGET;
+                    existing.vault_export_expires_at =
+                        Some(Instant::now() + VAULT_EXPORT_CEREMONY_TTL);
                 }
                 return Ok(encode_handle(existing_id));
             }
@@ -126,7 +132,22 @@ impl KeyHandleRegistry {
         let raw_id = random_bytes_vec(16)?;
         let mut id = [0u8; 16];
         id.copy_from_slice(&raw_id);
-        map.insert(id, HandleEntry { key, vault_exportable });
+        let (vault_export_budget, vault_export_expires_at) = if vault_exportable {
+            (
+                VAULT_EXPORT_CEREMONY_BUDGET,
+                Some(Instant::now() + VAULT_EXPORT_CEREMONY_TTL),
+            )
+        } else {
+            (0, None)
+        };
+        map.insert(
+            id,
+            HandleEntry {
+                key,
+                vault_export_budget,
+                vault_export_expires_at,
+            },
+        );
         Ok(encode_handle(&id))
     }
 
@@ -474,20 +495,29 @@ impl KeyHandleRegistry {
             return Ok(decoded);
         }
         let id = extract_handle_id(&decoded)?;
-        let map = self
+        let mut map = self
             .inner
-            .read()
+            .write()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
-            Some(HandleEntry {
-                key: StoredSecretKey::SigPrivate(v),
-                vault_exportable: true,
-            }) => Ok(Zeroizing::new(v.clone())),
-            Some(HandleEntry {
-                key: StoredSecretKey::SigPrivate(_),
-                vault_exportable: false,
-            }) => Err("Signing key handle is not exportable to vault".into()),
-            Some(_) => Err("Key handle kind mismatch: expected signing private key".into()),
+        let now = Instant::now();
+        match map.get_mut(&id) {
+            Some(entry) => match &entry.key {
+                StoredSecretKey::SigPrivate(v) => {
+                    let lease_valid = entry.vault_export_budget > 0
+                        && entry.vault_export_expires_at.is_some_and(|exp| now <= exp);
+                    if !lease_valid {
+                        entry.vault_export_budget = 0;
+                        entry.vault_export_expires_at = None;
+                        return Err("Signing key handle is not exportable to vault".into());
+                    }
+                    entry.vault_export_budget -= 1;
+                    if entry.vault_export_budget == 0 {
+                        entry.vault_export_expires_at = None;
+                    }
+                    Ok(Zeroizing::new(v.clone()))
+                }
+                _ => Err("Key handle kind mismatch: expected signing private key".into()),
+            },
             None => Err("Unknown or released signing key handle".into()),
         }
     }
@@ -498,22 +528,145 @@ impl KeyHandleRegistry {
             return Ok(decoded);
         }
         let id = extract_handle_id(&decoded)?;
+        let mut map = self
+            .inner
+            .write()
+            .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
+        let now = Instant::now();
+        match map.get_mut(&id) {
+            Some(entry) => match &entry.key {
+                StoredSecretKey::KemPrivate(v) => {
+                    let lease_valid = entry.vault_export_budget > 0
+                        && entry.vault_export_expires_at.is_some_and(|exp| now <= exp);
+                    if !lease_valid {
+                        entry.vault_export_budget = 0;
+                        entry.vault_export_expires_at = None;
+                        return Err("KEM key handle is not exportable to vault".into());
+                    }
+                    entry.vault_export_budget -= 1;
+                    if entry.vault_export_budget == 0 {
+                        entry.vault_export_expires_at = None;
+                    }
+                    Ok(Zeroizing::new(v.clone()))
+                }
+                _ => Err("Key handle kind mismatch: expected KEM private key".into()),
+            },
+            None => Err("Unknown or released KEM key handle".into()),
+        }
+    }
+
+    fn revoke_vault_export_for_b64(&self, b64: &str) {
+        let Ok(decoded) = b64_dec_secret(b64, HYBRID_KEM_PRIV_LEN + 64) else {
+            return;
+        };
+        if !is_handle_bytes(&decoded) {
+            return;
+        }
+        let Ok(id) = extract_handle_id(&decoded) else {
+            return;
+        };
+        if let Ok(mut map) = self.inner.write() {
+            if let Some(entry) = map.get_mut(&id) {
+                entry.vault_export_budget = 0;
+                entry.vault_export_expires_at = None;
+            }
+        }
+    }
+
+    /// Return `true` iff every handle present in `ik_sig_priv_b64` / `dk_kem_priv_b64`
+    /// currently has an active, non-expired onboarding/recovery ceremony export lease.
+    /// Returns `Err` if a handle is unknown or has the wrong key kind.
+    pub fn vault_json_has_active_ceremony_lease(&self, raw_json: &[u8]) -> Result<bool, String> {
+        let val: serde_json::Value =
+            serde_json::from_slice(raw_json).map_err(|e| format!("Invalid vault JSON: {e}"))?;
+        let Some(obj) = val.as_object() else {
+            return Ok(false);
+        };
         let map = self
             .inner
             .read()
             .map_err(|_| "KeyHandleRegistry lock poisoned".to_string())?;
-        match map.get(&id) {
-            Some(HandleEntry {
-                key: StoredSecretKey::KemPrivate(v),
-                vault_exportable: true,
-            }) => Ok(Zeroizing::new(v.clone())),
-            Some(HandleEntry {
-                key: StoredSecretKey::KemPrivate(_),
-                vault_exportable: false,
-            }) => Err("KEM key handle is not exportable to vault".into()),
-            Some(_) => Err("Key handle kind mismatch: expected KEM private key".into()),
-            None => Err("Unknown or released KEM key handle".into()),
+        let now = Instant::now();
+        let mut saw_handle = false;
+        if let Some(sig_s) = obj.get("ik_sig_priv_b64").and_then(|v| v.as_str()) {
+            let decoded = b64_dec_secret(sig_s, HYBRID_SIG_PRIV_LEN + 64)?;
+            if is_handle_bytes(&decoded) {
+                saw_handle = true;
+                let id = extract_handle_id(&decoded)?;
+                match map.get(&id) {
+                    Some(entry) => match &entry.key {
+                        StoredSecretKey::SigPrivate(_) => {
+                            let valid = entry.vault_export_budget > 0
+                                && entry.vault_export_expires_at.is_some_and(|exp| now <= exp);
+                            if !valid {
+                                return Ok(false);
+                            }
+                        }
+                        _ => return Err("Key handle kind mismatch: expected signing private key".into()),
+                    },
+                    None => return Err("Unknown or released signing key handle".into()),
+                }
+            }
         }
+        if let Some(kem_s) = obj.get("dk_kem_priv_b64").and_then(|v| v.as_str()) {
+            let decoded = b64_dec_secret(kem_s, HYBRID_KEM_PRIV_LEN + 64)?;
+            if is_handle_bytes(&decoded) {
+                saw_handle = true;
+                let id = extract_handle_id(&decoded)?;
+                match map.get(&id) {
+                    Some(entry) => match &entry.key {
+                        StoredSecretKey::KemPrivate(_) => {
+                            let valid = entry.vault_export_budget > 0
+                                && entry.vault_export_expires_at.is_some_and(|exp| now <= exp);
+                            if !valid {
+                                return Ok(false);
+                            }
+                        }
+                        _ => return Err("Key handle kind mismatch: expected KEM private key".into()),
+                    },
+                    None => return Err("Unknown or released KEM key handle".into()),
+                }
+            }
+        }
+        Ok(saw_handle)
+    }
+
+    /// Replace `CFKHv1` handles in a vault JSON object's private key fields with raw Base64 keys.
+    ///
+    /// When `user_confirmed` is `false`, requires and consumes an active 2-wrap ceremony lease.
+    /// When `user_confirmed` is `true` (after an explicit native Rust confirmation dialog),
+    /// resolves valid `SigPrivate`/`KemPrivate` handles without granting future export leases.
+    pub fn unseal_vault_json_with_confirmation(
+        &self,
+        raw_json: &[u8],
+        user_confirmed: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        if !user_confirmed {
+            return self.unseal_vault_json(raw_json);
+        }
+        let mut val: serde_json::Value =
+            serde_json::from_slice(raw_json).map_err(|e| format!("Invalid vault JSON: {e}"))?;
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(sig_s) = obj
+                .get("ik_sig_priv_b64")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                let real = self.resolve_sig_priv_b64(&sig_s, HYBRID_SIG_PRIV_LEN + 64)?;
+                obj.insert("ik_sig_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
+            }
+            if let Some(kem_s) = obj
+                .get("dk_kem_priv_b64")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                let real = self.resolve_kem_priv_b64(&kem_s, HYBRID_KEM_PRIV_LEN + 64)?;
+                obj.insert("dk_kem_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
+            }
+        }
+        serde_json::to_vec(&val)
+            .map(Zeroizing::new)
+            .map_err(|e| format!("Vault JSON serialize error: {e}"))
     }
 
     /// Replace any exportable `CFKHv1` handles in a vault JSON object's private key fields
@@ -684,6 +837,108 @@ impl KeyHandleRegistry {
         serde_json::to_string(&val).map_err(|e| format!("Account payload serialize error: {e}"))
     }
 
+    /// Unseal a single `CFKHv1`-encoded 32-byte CEK handle (or pass through raw Base64)
+    /// into a `Zeroizing<String>`.
+    pub fn unseal_cek_b64(&self, cek_b64: &str) -> Result<Zeroizing<String>, String> {
+        if cek_b64.is_empty() || !is_handle_b64(cek_b64) {
+            return Ok(Zeroizing::new(cek_b64.to_string()));
+        }
+        let real = self.resolve_sym32_b64(cek_b64, 64)?;
+        Ok(Zeroizing::new(b64_enc(&real)))
+    }
+
+    fn unseal_treekem_state_value(&self, state_val: &mut serde_json::Value) -> Result<(), String> {
+        if let Some(privs) = state_val
+            .as_object_mut()
+            .and_then(|s| s.get_mut("node_privs"))
+            .and_then(|v| v.as_object_mut())
+        {
+            let entries: Vec<(String, String)> = privs
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect();
+            for (k, v_str) in entries {
+                if !v_str.is_empty() && is_handle_b64(&v_str) {
+                    let real = self.resolve_kem_priv_b64(&v_str, HYBRID_KEM_PRIV_LEN + 64)?;
+                    privs.insert(k, serde_json::Value::String(b64_enc(&real)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve `CFKHv1` handles inside a single serialized TreeKEM state JSON object.
+    pub fn unseal_treekem_state_json(&self, state_json: &str) -> Result<Zeroizing<String>, String> {
+        let mut val: serde_json::Value = serde_json::from_str(state_json)
+            .map_err(|e| format!("Invalid TreeKEM state JSON: {e}"))?;
+        self.unseal_treekem_state_value(&mut val)?;
+        serde_json::to_string(&val)
+            .map(Zeroizing::new)
+            .map_err(|e| format!("TreeKEM state serialize error: {e}"))
+    }
+
+    fn unseal_dm_ratchet_state_value(&self, r_val: &mut serde_json::Value) -> Result<(), String> {
+        if let Some(r_obj) = r_val.as_object_mut() {
+            for sym_field in ["root_key", "send_chain_key", "recv_chain_key"] {
+                if let Some(s) = r_obj
+                    .get(sym_field)
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    if !s.is_empty() && is_handle_b64(&s) {
+                        let real = self.resolve_sym32_b64(&s, 64)?;
+                        r_obj.insert(sym_field.into(), serde_json::Value::String(b64_enc(&real)));
+                    }
+                }
+            }
+            if let Some(s) = r_obj
+                .get("local_dh_priv")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                if !s.is_empty() && is_handle_b64(&s) {
+                    let real = self.resolve_x25519_priv_b64(&s, 64)?;
+                    r_obj.insert("local_dh_priv".into(), serde_json::Value::String(b64_enc(&real)));
+                }
+            }
+            for pq_field in ["local_pq_priv", "prev_local_pq_priv"] {
+                if let Some(s) = r_obj
+                    .get(pq_field)
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    if !s.is_empty() && is_handle_b64(&s) {
+                        let real = self.resolve_mlkem_priv_b64(&s, MLKEM768_PRIV_LEN + 64)?;
+                        r_obj.insert(pq_field.into(), serde_json::Value::String(b64_enc(&real)));
+                    }
+                }
+            }
+            if let Some(skipped) = r_obj.get_mut("skipped_keys").and_then(|v| v.as_object_mut()) {
+                let entries: Vec<(String, String)> = skipped
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect();
+                for (k, v_str) in entries {
+                    if !v_str.is_empty() && is_handle_b64(&v_str) {
+                        let real = self.resolve_sym32_b64(&v_str, 64)?;
+                        skipped.insert(k, serde_json::Value::String(b64_enc(&real)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve `CFKHv1` handles inside a single serialized SPQR DM ratchet state JSON object.
+    pub fn unseal_dm_ratchet_state_json(&self, state_json: &str) -> Result<Zeroizing<String>, String> {
+        let mut val: serde_json::Value = serde_json::from_str(state_json)
+            .map_err(|e| format!("Invalid DM ratchet state JSON: {e}"))?;
+        self.unseal_dm_ratchet_state_value(&mut val)?;
+        serde_json::to_string(&val)
+            .map(Zeroizing::new)
+            .map_err(|e| format!("DM ratchet state serialize error: {e}"))
+    }
+
     /// Resolve any `CFKHv1` handles in `ik_sig_priv_b64`, `dk_kem_priv_b64`, and
     /// `cek_keyring[*]` back to raw Base64 keys inside a `Zeroizing<String>` before
     /// encrypting the account row to SQLite.
@@ -694,12 +949,14 @@ impl KeyHandleRegistry {
             if let Some(sig_s) = obj.get("ik_sig_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !sig_s.is_empty() && is_handle_b64(&sig_s) {
                     let real = self.resolve_sig_priv_b64(&sig_s, HYBRID_SIG_PRIV_LEN + 64)?;
+                    self.revoke_vault_export_for_b64(&sig_s);
                     obj.insert("ik_sig_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
                 }
             }
             if let Some(kem_s) = obj.get("dk_kem_priv_b64").and_then(|v| v.as_str()).map(str::to_string) {
                 if !kem_s.is_empty() && is_handle_b64(&kem_s) {
                     let real = self.resolve_kem_priv_b64(&kem_s, HYBRID_KEM_PRIV_LEN + 64)?;
+                    self.revoke_vault_export_for_b64(&kem_s);
                     obj.insert("dk_kem_priv_b64".into(), serde_json::Value::String(b64_enc(&real)));
                 }
             }
@@ -710,69 +967,19 @@ impl KeyHandleRegistry {
                     .collect();
                 for (k, v_str) in entries {
                     if !v_str.is_empty() && is_handle_b64(&v_str) {
-                        let real = self.resolve_sym32_b64(&v_str, 64)?;
-                        kr.insert(k, serde_json::Value::String(b64_enc(&real)));
+                        let real = self.unseal_cek_b64(&v_str)?;
+                        kr.insert(k, serde_json::Value::String(real.to_string()));
                     }
                 }
             }
             if let Some(tks) = obj.get_mut("treekem_states").and_then(|v| v.as_object_mut()) {
                 for state_val in tks.values_mut() {
-                    if let Some(privs) = state_val
-                        .as_object_mut()
-                        .and_then(|s| s.get_mut("node_privs"))
-                        .and_then(|v| v.as_object_mut())
-                    {
-                        let entries: Vec<(String, String)> = privs
-                            .iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                            .collect();
-                        for (k, v_str) in entries {
-                            if !v_str.is_empty() && is_handle_b64(&v_str) {
-                                let real = self.resolve_kem_priv_b64(&v_str, HYBRID_KEM_PRIV_LEN + 64)?;
-                                privs.insert(k, serde_json::Value::String(b64_enc(&real)));
-                            }
-                        }
-                    }
+                    self.unseal_treekem_state_value(state_val)?;
                 }
             }
             if let Some(ratchets) = obj.get_mut("dm_ratchet_states").and_then(|v| v.as_object_mut()) {
                 for r_val in ratchets.values_mut() {
-                    if let Some(r_obj) = r_val.as_object_mut() {
-                        for sym_field in ["root_key", "send_chain_key", "recv_chain_key"] {
-                            if let Some(s) = r_obj.get(sym_field).and_then(|v| v.as_str()).map(str::to_string) {
-                                if !s.is_empty() && is_handle_b64(&s) {
-                                    let real = self.resolve_sym32_b64(&s, 64)?;
-                                    r_obj.insert(sym_field.into(), serde_json::Value::String(b64_enc(&real)));
-                                }
-                            }
-                        }
-                        if let Some(s) = r_obj.get("local_dh_priv").and_then(|v| v.as_str()).map(str::to_string) {
-                            if !s.is_empty() && is_handle_b64(&s) {
-                                let real = self.resolve_x25519_priv_b64(&s, 64)?;
-                                r_obj.insert("local_dh_priv".into(), serde_json::Value::String(b64_enc(&real)));
-                            }
-                        }
-                        for pq_field in ["local_pq_priv", "prev_local_pq_priv"] {
-                            if let Some(s) = r_obj.get(pq_field).and_then(|v| v.as_str()).map(str::to_string) {
-                                if !s.is_empty() && is_handle_b64(&s) {
-                                    let real = self.resolve_mlkem_priv_b64(&s, MLKEM768_PRIV_LEN + 64)?;
-                                    r_obj.insert(pq_field.into(), serde_json::Value::String(b64_enc(&real)));
-                                }
-                            }
-                        }
-                        if let Some(skipped) = r_obj.get_mut("skipped_keys").and_then(|v| v.as_object_mut()) {
-                            let entries: Vec<(String, String)> = skipped
-                                .iter()
-                                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                                .collect();
-                            for (k, v_str) in entries {
-                                if !v_str.is_empty() && is_handle_b64(&v_str) {
-                                    let real = self.resolve_sym32_b64(&v_str, 64)?;
-                                    skipped.insert(k, serde_json::Value::String(b64_enc(&real)));
-                                }
-                            }
-                        }
-                    }
+                    self.unseal_dm_ratchet_state_value(r_val)?;
                 }
             }
             if let Some(pk) = obj.get_mut("prekey_state").and_then(|v| v.as_object_mut()) {
@@ -840,5 +1047,101 @@ impl KeyHandleRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_export_ceremony_lease_allows_two_wraps_and_revokes_on_persist() {
+        let reg = KeyHandleRegistry::default();
+        let sig_raw = vec![0x11u8; 64];
+        let kem_raw = vec![0x22u8; 96];
+
+        // Startup-sealed account handles must NOT be vault-exportable.
+        let acct_json = serde_json::json!({
+            "ik_sig_priv_b64": b64_enc(&sig_raw),
+            "dk_kem_priv_b64": b64_enc(&kem_raw),
+        })
+        .to_string();
+        let sealed_acct = reg.seal_account_payload_json(&acct_json).unwrap();
+        assert!(reg.unseal_vault_json(sealed_acct.as_bytes()).is_err());
+
+        // Freshly generated / unwrapped vault handles grant a 2-wrap ceremony budget.
+        let reg_fresh = KeyHandleRegistry::default();
+        let sig_h = b64_enc(&reg_fresh.insert_sig_priv(sig_raw.clone()).unwrap());
+        let kem_h = b64_enc(&reg_fresh.insert_kem_priv(kem_raw.clone()).unwrap());
+        let vault_json = serde_json::to_vec(&serde_json::json!({
+            "ik_sig_priv_b64": sig_h,
+            "dk_kem_priv_b64": kem_h,
+        }))
+        .unwrap();
+        assert!(reg_fresh.unseal_vault_json(&vault_json).is_ok()); // password wrap
+        assert!(reg_fresh.unseal_vault_json(&vault_json).is_ok()); // recovery wrap
+        assert!(reg_fresh.unseal_vault_json(&vault_json).is_err()); // 3rd wrap rejected
+
+        // Persisting the account after 1 wrap immediately revokes the remaining lease.
+        let reg_persist = KeyHandleRegistry::default();
+        let sig_h2 = b64_enc(&reg_persist.insert_sig_priv(sig_raw).unwrap());
+        let kem_h2 = b64_enc(&reg_persist.insert_kem_priv(kem_raw).unwrap());
+        let vault_json2 = serde_json::to_vec(&serde_json::json!({
+            "ik_sig_priv_b64": sig_h2,
+            "dk_kem_priv_b64": kem_h2,
+        }))
+        .unwrap();
+        assert!(reg_persist.unseal_vault_json(&vault_json2).is_ok());
+        assert!(reg_persist
+            .unseal_account_payload_json(&String::from_utf8(vault_json2.clone()).unwrap())
+            .is_ok());
+        assert!(reg_persist.unseal_vault_json(&vault_json2).is_err());
+    }
+
+    #[test]
+    fn post_ceremony_vault_export_requires_confirmation_and_checks_kind() {
+        let reg = KeyHandleRegistry::default();
+        let sig_raw = vec![0x33u8; 64];
+        let kem_raw = vec![0x44u8; 96];
+        let cek_raw = vec![0x55u8; 32];
+
+        let acct_json = serde_json::json!({
+            "ik_sig_priv_b64": b64_enc(&sig_raw),
+            "dk_kem_priv_b64": b64_enc(&kem_raw),
+        })
+        .to_string();
+        let sealed_acct = reg.seal_account_payload_json(&acct_json).unwrap();
+        assert_eq!(
+            reg.vault_json_has_active_ceremony_lease(sealed_acct.as_bytes()),
+            Ok(false)
+        );
+        assert!(reg.unseal_vault_json(sealed_acct.as_bytes()).is_err());
+        assert!(reg
+            .unseal_vault_json_with_confirmation(sealed_acct.as_bytes(), false)
+            .is_err());
+
+        // Confirmed export succeeds once without granting a future ceremony lease.
+        let unsealed = reg
+            .unseal_vault_json_with_confirmation(sealed_acct.as_bytes(), true)
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&unsealed).unwrap();
+        assert_eq!(parsed["ik_sig_priv_b64"], b64_enc(&sig_raw));
+        assert_eq!(parsed["dk_kem_priv_b64"], b64_enc(&kem_raw));
+        assert_eq!(
+            reg.vault_json_has_active_ceremony_lease(sealed_acct.as_bytes()),
+            Ok(false)
+        );
+        assert!(reg.unseal_vault_json(sealed_acct.as_bytes()).is_err());
+
+        // Wrong-kind symmetric handle must be rejected even with user_confirmed == true.
+        let cek_h = b64_enc(&reg.insert_sym32(&cek_raw).unwrap());
+        let bad_vault = serde_json::to_vec(&serde_json::json!({
+            "ik_sig_priv_b64": cek_h,
+        }))
+        .unwrap();
+        assert!(reg.vault_json_has_active_ceremony_lease(&bad_vault).is_err());
+        assert!(reg
+            .unseal_vault_json_with_confirmation(&bad_vault, true)
+            .is_err());
     }
 }

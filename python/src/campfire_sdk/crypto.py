@@ -24,6 +24,7 @@ import json
 import os
 import re
 import struct
+import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -368,44 +369,93 @@ def b64url_decode(value: str) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+def _candidate_libcrypto_paths(
+    platform: str | None = None,
+    env_path: str | None = None,
+    conda_prefix: str | None = None,
+) -> list[str]:
+    """Return ordered OpenSSL 3.5+ ``libcrypto`` candidate paths for the target platform.
+
+    On macOS (``darwin``), never calls ``ctypes.util.find_library("crypto")`` and never
+    includes unversioned ``libcrypto.dylib`` because macOS resolves those to LibreSSL.
+    """
+    plat = sys.platform if platform is None else platform
+    explicit_env = os.environ.get("CAMPFIRE_LIBCRYPTO_PATH") if env_path is None else env_path
+    conda = os.environ.get("CONDA_PREFIX") if conda_prefix is None else conda_prefix
+
+    raw: list[str] = []
+    if explicit_env and explicit_env.strip():
+        raw.append(explicit_env.strip())
+
+    if plat == "darwin":
+        raw.extend(
+            [
+                "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+                "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+                "/opt/local/lib/libcrypto.3.dylib",
+            ]
+        )
+        if conda and conda.strip():
+            raw.append(os.path.join(conda.strip(), "lib", "libcrypto.3.dylib"))
+        raw.append("libcrypto.3.dylib")
+    elif plat == "win32":
+        raw.extend(["libcrypto-3-x64.dll", "libcrypto-3.dll"])
+    else:
+        raw.extend(["libcrypto.so.4", "libcrypto.so.3"])
+        found = ctypes.util.find_library("crypto")
+        if found:
+            raw.append(found)
+        raw.append("libcrypto.so")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if item and item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
+def _try_load_wheel_pqc_backend() -> Any | None:
+    """Extension hook for an optional prebuilt native PQC wheel backend.
+
+    Returns ``None`` when no compatible wheel backend is installed so OpenSSL 3.5+
+    ``libcrypto`` remains the primary zero-dependency backend.
+    """
+    return None
+
+
 class _OpenSslPqcBackend:
     """Thin ctypes binding to OpenSSL 3.5+ / 4.x EVP ML-KEM-768 and ML-DSA-65."""
 
     def __init__(self) -> None:
-        self._lib = self._load_libcrypto()
-        self._bind_symbols()
-        self.version: str = self._lib.OpenSSL_version(0).decode("utf-8", errors="replace")
-        self._verify_pqc_support()
-
-    @staticmethod
-    def _load_libcrypto() -> ctypes.CDLL:
-        candidates: list[str] = []
-        env_path = os.environ.get("CAMPFIRE_LIBCRYPTO_PATH")
-        if env_path:
-            candidates.append(env_path)
-        found = ctypes.util.find_library("crypto")
-        if found:
-            candidates.append(found)
-        candidates.extend(
-            [
-                "libcrypto.so.4",
-                "libcrypto.so.3",
-                "libcrypto.so",
-                "libcrypto.3.dylib",
-                "libcrypto.dylib",
-                "libcrypto-3-x64.dll",
-            ]
-        )
         errors: list[str] = []
-        for name in candidates:
+        loaded = False
+        for name in _candidate_libcrypto_paths():
             try:
-                return ctypes.CDLL(name)
-            except OSError as exc:
+                self._lib = ctypes.CDLL(name)
+                self._bind_symbols()
+                raw_ver = self._lib.OpenSSL_version(0)
+                self.version: str = (
+                    raw_ver.decode("utf-8", errors="replace") if raw_ver else "unknown"
+                )
+                self._verify_pqc_support()
+                loaded = True
+                break
+            except (OSError, AttributeError, PqcBackendError) as exc:
                 errors.append(f"{name}: {exc}")
-        raise PqcBackendError(
-            "Unable to load OpenSSL 3.5+ libcrypto for ML-KEM-768/ML-DSA-65: "
-            + "; ".join(errors)
-        )
+        if not loaded:
+            hint = (
+                "Install OpenSSL 3.5+ (on macOS: `brew install openssl@3`; "
+                "on Linux: upgrade distro openssl/libcrypto) or set CAMPFIRE_LIBCRYPTO_PATH "
+                "to a libcrypto supporting ML-KEM-768 and ML-DSA-65."
+            )
+            raise PqcBackendError(
+                "Unable to load OpenSSL 3.5+ libcrypto for ML-KEM-768/ML-DSA-65. "
+                + hint
+                + " Tried: "
+                + "; ".join(errors)
+            )
 
     def _bind_symbols(self) -> None:
         lib = self._lib

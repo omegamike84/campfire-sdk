@@ -5,6 +5,8 @@
 //!
 //! Signed canonical payload format (UTF-8, pipe-delimited):
 //!   `version|platform|download_url|sha384|size_bytes|published_at|notes_sha384`
+//!   or, when `expires_at` is present (v1.1 freeze protection):
+//!   `version|platform|download_url|sha384|size_bytes|published_at|notes_sha384|expires_at`
 //! signed under domain prefix `b"campfire-desktop-release-v1|"`.
 
 use crate::fs_stream::ApprovedFilePathsState;
@@ -15,13 +17,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::Duration;
-use tauri::State;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{Manager, State};
 use url::Url;
 
 pub const RELEASE_MANIFEST_SIG_DOMAIN: &[u8] = b"campfire-desktop-release-v1|";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_RELEASE_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+/// Warn when a validly signed manifest without `expires_at` is older than 14 days (freeze detection).
+pub const MAX_MANIFEST_SOFT_STALE_SECS: i64 = 14 * 86_400;
+/// Reject manifests claiming to be published more than 5 minutes in the future.
+pub const MAX_MANIFEST_FUTURE_SKEW_SECS: i64 = 300;
+const HIGHEST_VERSION_PREF_KEY: &str = "updater_highest_version_seen_v1";
 
 /// Compile-time release signing public key (1984-byte `Ed25519 || ML-DSA-65`).
 /// Empty by default in dev builds; CI injects the real release key via
@@ -38,6 +45,8 @@ pub struct SignedReleaseManifest {
     pub size_bytes: u64,
     pub published_at: String,
     #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
     pub release_notes: String,
     pub signature_b64: String,
 }
@@ -50,6 +59,8 @@ pub struct VerifiedReleaseInfo {
     pub sha384: String,
     pub size_bytes: u64,
     pub published_at: String,
+    pub expires_at: Option<String>,
+    pub stale_warning: Option<String>,
     pub release_notes: String,
 }
 
@@ -64,6 +75,8 @@ pub struct UpdateCheckResultDto {
     pub size_bytes: Option<u64>,
     pub release_notes: Option<String>,
     pub published_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub stale_warning: Option<String>,
     pub verified_signature: bool,
 }
 
@@ -205,6 +218,136 @@ fn normalize_sha384_hex(raw: &str) -> Result<String, String> {
     Ok(norm)
 }
 
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into Unix seconds (UTC).
+/// Zero external crates — strictly validates calendar ranges and leap years.
+pub fn parse_rfc3339_utc_secs(raw: &str) -> Result<i64, String> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return Err(format!("Invalid RFC3339 timestamp: {raw}"));
+    }
+    let parse_digits = |slice: &[u8], label: &str| -> Result<i64, String> {
+        if slice.is_empty() || !slice.iter().all(|c| c.is_ascii_digit()) {
+            return Err(format!("Invalid {label} in RFC3339 timestamp: {raw}"));
+        }
+        let mut val: i64 = 0;
+        for &ch in slice {
+            val = val * 10 + (ch - b'0') as i64;
+        }
+        Ok(val)
+    };
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') || b[13] != b':' || b[16] != b':' {
+        return Err(format!("Invalid RFC3339 timestamp format: {raw}"));
+    }
+    let year = parse_digits(&b[0..4], "year")?;
+    let month = parse_digits(&b[5..7], "month")?;
+    let day = parse_digits(&b[8..10], "day")?;
+    let hour = parse_digits(&b[11..13], "hour")?;
+    let minute = parse_digits(&b[14..16], "minute")?;
+    let second = parse_digits(&b[17..19], "second")?;
+
+    if !(1..=12).contains(&month) {
+        return Err(format!("Month out of range in RFC3339 timestamp: {raw}"));
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => unreachable!(),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(format!("Day out of range in RFC3339 timestamp: {raw}"));
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return Err(format!("Time component out of range in RFC3339 timestamp: {raw}"));
+    }
+
+    let mut idx = 19;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return Err(format!("Empty fractional seconds in RFC3339 timestamp: {raw}"));
+        }
+    }
+    if idx >= b.len() {
+        return Err(format!("Missing timezone designator in RFC3339 timestamp: {raw}"));
+    }
+    let tz_offset_secs: i64 = if b[idx] == b'Z' || b[idx] == b'z' {
+        if idx + 1 != b.len() {
+            return Err(format!("Trailing characters after 'Z' in RFC3339 timestamp: {raw}"));
+        }
+        0
+    } else if b[idx] == b'+' || b[idx] == b'-' {
+        let sign = if b[idx] == b'+' { 1i64 } else { -1i64 };
+        if idx + 6 != b.len() || b[idx + 3] != b':' {
+            return Err(format!("Invalid timezone offset in RFC3339 timestamp: {raw}"));
+        }
+        let tz_h = parse_digits(&b[idx + 1..idx + 3], "tz_hour")?;
+        let tz_m = parse_digits(&b[idx + 4..idx + 6], "tz_minute")?;
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return Err(format!("Timezone offset out of range in RFC3339 timestamp: {raw}"));
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return Err(format!("Invalid timezone designator in RFC3339 timestamp: {raw}"));
+    };
+
+    // Howard Hinnant's days-from-civil algorithm (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = month + if month > 2 { -3 } else { 9 }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + day - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era * 146_097 + doe - 719_468;
+    let local_secs = days
+        .checked_mul(86_400)
+        .and_then(|d| d.checked_add(hour * 3600 + minute * 60 + second))
+        .ok_or_else(|| format!("RFC3339 timestamp overflow: {raw}"))?;
+    local_secs
+        .checked_sub(tz_offset_secs)
+        .ok_or_else(|| format!("RFC3339 timestamp overflow: {raw}"))
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn read_highest_version_seen(store: &crate::store::StoreState) -> Option<String> {
+    let raw = crate::store::try_get_preference_if_unlocked(store, HIGHEST_VERSION_PREF_KEY)?;
+    let val = serde_json::from_str::<String>(&raw).unwrap_or(raw);
+    let trimmed = val.trim().to_string();
+    if trimmed.is_empty() || parse_semver(&trimmed).is_err() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn record_highest_version_seen(
+    store: &crate::store::StoreState,
+    prev: Option<&str>,
+    candidate: &str,
+) {
+    let should_update = match prev {
+        None => true,
+        Some(p) => is_newer_semver(candidate, p).unwrap_or(false),
+    };
+    if should_update {
+        if let Ok(json) = serde_json::to_string(candidate) {
+            crate::store::try_set_preference_if_unlocked(store, HIGHEST_VERSION_PREF_KEY, &json);
+        }
+    }
+}
+
 pub fn build_release_manifest_payload(manifest: &SignedReleaseManifest) -> Result<Vec<u8>, String> {
     for (name, val) in [
         ("version", manifest.version.as_str()),
@@ -219,7 +362,7 @@ pub fn build_release_manifest_payload(manifest: &SignedReleaseManifest) -> Resul
     }
     let sha = normalize_sha384_hex(&manifest.sha384)?;
     let notes_sha = sha384_hex(manifest.release_notes.as_bytes());
-    let payload = format!(
+    let mut payload = format!(
         "{}|{}|{}|{}|{}|{}|{}",
         manifest.version.trim(),
         manifest.platform.trim(),
@@ -229,6 +372,15 @@ pub fn build_release_manifest_payload(manifest: &SignedReleaseManifest) -> Resul
         manifest.published_at.trim(),
         notes_sha
     );
+    if let Some(ref exp_raw) = manifest.expires_at {
+        let exp = exp_raw.trim();
+        if exp.is_empty() || exp.contains('|') {
+            return Err("Manifest field 'expires_at' must be non-empty and must not contain '|'".into());
+        }
+        let _ = parse_rfc3339_utc_secs(exp)?;
+        payload.push('|');
+        payload.push_str(exp);
+    }
     Ok(payload.into_bytes())
 }
 
@@ -237,6 +389,24 @@ pub fn verify_signed_release_manifest(
     signing_pub_key: &[u8],
     current_version: &str,
     expected_platform: &str,
+) -> Result<VerifiedReleaseInfo, String> {
+    verify_signed_release_manifest_at(
+        manifest_json,
+        signing_pub_key,
+        current_version,
+        expected_platform,
+        current_unix_secs(),
+        None,
+    )
+}
+
+pub fn verify_signed_release_manifest_at(
+    manifest_json: &[u8],
+    signing_pub_key: &[u8],
+    current_version: &str,
+    expected_platform: &str,
+    now_unix: i64,
+    highest_version_seen: Option<&str>,
 ) -> Result<VerifiedReleaseInfo, String> {
     if manifest_json.len() > MAX_MANIFEST_BYTES {
         return Err("Release manifest exceeds 64 KiB cap".into());
@@ -247,6 +417,17 @@ pub fn verify_signed_release_manifest(
     let cur_ver = parse_semver(current_version)?;
     if compare_semver(&cand_ver, &cur_ver) == std::cmp::Ordering::Less {
         return Err("Release manifest version is older than current version (downgrade rejected)".into());
+    }
+    if let Some(hv_raw) = highest_version_seen {
+        if let Ok(hv) = parse_semver(hv_raw) {
+            if compare_semver(&cand_ver, &hv) == std::cmp::Ordering::Less {
+                return Err(format!(
+                    "Release manifest version {} is older than highest previously seen version {} (rollback rejected)",
+                    manifest.version.trim(),
+                    hv_raw.trim()
+                ));
+            }
+        }
     }
 
     if manifest.platform.trim() != expected_platform.trim() {
@@ -263,6 +444,37 @@ pub fn verify_signed_release_manifest(
             manifest.size_bytes
         ));
     }
+    let published_unix = parse_rfc3339_utc_secs(&manifest.published_at)?;
+    if published_unix > now_unix.saturating_add(MAX_MANIFEST_FUTURE_SKEW_SECS) {
+        return Err("Release manifest published_at timestamp is too far in the future".into());
+    }
+    let (expires_at_clean, stale_warning) = match manifest.expires_at.as_deref() {
+        Some(exp_raw) => {
+            let exp_t = exp_raw.trim();
+            if exp_t.is_empty() || exp_t.contains('|') {
+                return Err("Release manifest expires_at must be a non-empty RFC3339 timestamp".into());
+            }
+            let exp_unix = parse_rfc3339_utc_secs(exp_t)?;
+            if exp_unix < published_unix {
+                return Err("Release manifest expires_at precedes published_at".into());
+            }
+            if now_unix > exp_unix {
+                return Err("Release manifest has expired (possible freeze attack)".into());
+            }
+            (Some(exp_t.to_string()), None)
+        }
+        None => {
+            let warn = if now_unix.saturating_sub(published_unix) > MAX_MANIFEST_SOFT_STALE_SECS {
+                Some(
+                    "Update manifest is older than 14 days without a signed expiry timestamp; updates may be frozen."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            (None, warn)
+        }
+    };
     let sig_bytes = B64
         .decode(manifest.signature_b64.trim())
         .map_err(|_| "Invalid signature_b64 in release manifest".to_string())?;
@@ -277,6 +489,8 @@ pub fn verify_signed_release_manifest(
         sha384,
         size_bytes: manifest.size_bytes,
         published_at: manifest.published_at.trim().to_string(),
+        expires_at: expires_at_clean,
+        stale_warning,
         release_notes: manifest.release_notes,
     })
 }
@@ -358,10 +572,12 @@ pub fn current_platform_slug() -> &'static str {
 #[tauri::command]
 pub async fn updater_check_update(
     window: tauri::WebviewWindow,
+    store: State<'_, crate::store::StoreState>,
     manifest_url: Option<String>,
-    current_version: String,
+    _current_version: Option<String>,
 ) -> Result<UpdateCheckResultDto, String> {
     crate::require_main_window(&window)?;
+    let current_version = window.app_handle().package_info().version.to_string();
     let _ = parse_semver(&current_version)?;
 
     let Some(pub_b64) = DEFAULT_RELEASE_SIGNING_PUB_B64
@@ -377,6 +593,8 @@ pub async fn updater_check_update(
             size_bytes: None,
             release_notes: None,
             published_at: None,
+            expires_at: None,
+            stale_warning: None,
             verified_signature: false,
         });
     };
@@ -393,6 +611,8 @@ pub async fn updater_check_update(
             size_bytes: None,
             release_notes: None,
             published_at: None,
+            expires_at: None,
+            stale_warning: None,
             verified_signature: false,
         });
     };
@@ -441,8 +661,16 @@ pub async fn updater_check_update(
         body.extend_from_slice(&chunk);
     }
 
-    let verified =
-        verify_signed_release_manifest(&body, &pub_key, &current_version, current_platform_slug())?;
+    let highest_seen = read_highest_version_seen(&store);
+    let verified = verify_signed_release_manifest_at(
+        &body,
+        &pub_key,
+        &current_version,
+        current_platform_slug(),
+        current_unix_secs(),
+        highest_seen.as_deref(),
+    )?;
+    record_highest_version_seen(&store, highest_seen.as_deref(), &verified.version);
     let newer = is_newer_semver(&verified.version, &current_version)?;
     Ok(UpdateCheckResultDto {
         status: if newer { "update_available" } else { "up_to_date" }.into(),
@@ -453,6 +681,8 @@ pub async fn updater_check_update(
         size_bytes: Some(verified.size_bytes),
         release_notes: Some(verified.release_notes),
         published_at: Some(verified.published_at),
+        expires_at: verified.expires_at,
+        stale_warning: verified.stale_warning,
         verified_signature: true,
     })
 }
@@ -461,11 +691,13 @@ pub async fn updater_check_update(
 pub async fn updater_download_and_verify_release(
     window: tauri::WebviewWindow,
     paths: State<'_, ApprovedFilePathsState>,
+    store: State<'_, crate::store::StoreState>,
     manifest_url: Option<String>,
-    current_version: String,
+    _current_version: Option<String>,
     save_token: String,
 ) -> Result<DownloadReleaseResultDto, String> {
     crate::require_main_window(&window)?;
+    let current_version = window.app_handle().package_info().version.to_string();
     let _ = parse_semver(&current_version)?;
 
     let pub_b64 = DEFAULT_RELEASE_SIGNING_PUB_B64
@@ -526,12 +758,16 @@ pub async fn updater_download_and_verify_release(
         m_body.extend_from_slice(&chunk);
     }
 
-    let verified = verify_signed_release_manifest(
+    let highest_seen = read_highest_version_seen(&store);
+    let verified = verify_signed_release_manifest_at(
         &m_body,
         &pub_key,
         &current_version,
         current_platform_slug(),
+        current_unix_secs(),
+        highest_seen.as_deref(),
     )?;
+    record_highest_version_seen(&store, highest_seen.as_deref(), &verified.version);
     if !is_newer_semver(&verified.version, &current_version)? {
         return Err("No newer verified release is available".into());
     }
@@ -619,7 +855,13 @@ mod tests {
     use super::*;
     use crate::pqc::primitives::{hybrid_sign, sig_keygen};
 
-    fn make_signed_manifest(version: &str, url: &str, size_bytes: u64) -> (Vec<u8>, Vec<u8>) {
+    fn make_signed_manifest_with_times(
+        version: &str,
+        url: &str,
+        size_bytes: u64,
+        published_at: &str,
+        expires_at: Option<&str>,
+    ) -> (Vec<u8>, Vec<u8>) {
         let (pub_k, priv_k) = sig_keygen().expect("sig_keygen");
         let mut manifest = SignedReleaseManifest {
             version: version.into(),
@@ -627,7 +869,8 @@ mod tests {
             download_url: url.into(),
             sha384: sha384_hex(b"dummy-release-artifact"),
             size_bytes,
-            published_at: "2026-12-28T00:00:00Z".into(),
+            published_at: published_at.into(),
+            expires_at: expires_at.map(|s| s.to_string()),
             release_notes: "Phase 18 signed update".into(),
             signature_b64: String::new(),
         };
@@ -636,6 +879,10 @@ mod tests {
         manifest.signature_b64 = B64.encode(&sig);
         let json = serde_json::to_vec(&manifest).expect("serialize");
         (json, pub_k)
+    }
+
+    fn make_signed_manifest(version: &str, url: &str, size_bytes: u64) -> (Vec<u8>, Vec<u8>) {
+        make_signed_manifest_with_times(version, url, size_bytes, "2026-12-28T00:00:00Z", None)
     }
 
     #[test]
@@ -663,6 +910,15 @@ mod tests {
             1024,
         );
         assert!(verify_signed_release_manifest(&old_json, &old_pub, "0.1.0", "linux-x86_64").is_err());
+
+        // Even a validly signed older release (e.g. 0.1.5) is rejected against authoritative 0.2.0.
+        let (older_json, older_pub) = make_signed_manifest(
+            "0.1.5",
+            "https://releases.campfire.example/desktop-0.1.5.AppImage",
+            1024,
+        );
+        assert!(verify_signed_release_manifest(&older_json, &older_pub, "0.2.0", "linux-x86_64").is_err());
+        assert!(!is_newer_semver("0.1.5", "0.2.0").unwrap());
     }
 
     #[test]
@@ -744,5 +1000,99 @@ mod tests {
         assert!(!dest_sz.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rfc3339_parser_handles_utc_offsets_frac_and_rejects_invalid() {
+        assert_eq!(parse_rfc3339_utc_secs("1970-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(parse_rfc3339_utc_secs("2026-12-31T12:30:00.500Z").unwrap(), parse_rfc3339_utc_secs("2026-12-31T12:30:00Z").unwrap());
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-12-31T14:30:00+02:00").unwrap(),
+            parse_rfc3339_utc_secs("2026-12-31T12:30:00Z").unwrap()
+        );
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-12-31T07:30:00-05:00").unwrap(),
+            parse_rfc3339_utc_secs("2026-12-31T12:30:00Z").unwrap()
+        );
+        assert!(parse_rfc3339_utc_secs("2024-02-29T00:00:00Z").is_ok()); // leap year
+        assert!(parse_rfc3339_utc_secs("2026-02-29T00:00:00Z").is_err()); // non-leap year
+        assert!(parse_rfc3339_utc_secs("2026-13-01T00:00:00Z").is_err());
+        assert!(parse_rfc3339_utc_secs("2026-12-31T25:00:00Z").is_err());
+        assert!(parse_rfc3339_utc_secs("2026-12-31T00:00:00").is_err());
+        assert!(parse_rfc3339_utc_secs("not-a-timestamp").is_err());
+    }
+
+    #[test]
+    fn freeze_and_rollback_protection_enforces_expiry_stale_warning_and_high_water_mark() {
+        let now = parse_rfc3339_utc_secs("2026-12-31T12:00:00Z").unwrap();
+
+        // 1. Valid signed expires_at in the future passes with no warning.
+        let (ok_json, ok_pub) = make_signed_manifest_with_times(
+            "0.2.0",
+            "https://releases.campfire.example/desktop-0.2.0.AppImage",
+            1024,
+            "2026-12-28T00:00:00Z",
+            Some("2027-01-15T00:00:00Z"),
+        );
+        let ok = verify_signed_release_manifest_at(&ok_json, &ok_pub, "0.1.0", "linux-x86_64", now, None)
+            .expect("valid unexpired manifest");
+        assert_eq!(ok.expires_at.as_deref(), Some("2027-01-15T00:00:00Z"));
+        assert!(ok.stale_warning.is_none());
+
+        // 2. Tampering with expires_at fails signature verification.
+        let mut tampered: SignedReleaseManifest = serde_json::from_slice(&ok_json).unwrap();
+        tampered.expires_at = Some("2030-01-01T00:00:00Z".into());
+        assert!(verify_signed_release_manifest_at(
+            &serde_json::to_vec(&tampered).unwrap(),
+            &ok_pub,
+            "0.1.0",
+            "linux-x86_64",
+            now,
+            None,
+        )
+        .is_err());
+
+        // 3. Expired signed expires_at is hard-rejected (freeze attack).
+        let (exp_json, exp_pub) = make_signed_manifest_with_times(
+            "0.2.0",
+            "https://releases.campfire.example/desktop-0.2.0.AppImage",
+            1024,
+            "2026-12-01T00:00:00Z",
+            Some("2026-12-30T00:00:00Z"),
+        );
+        assert!(verify_signed_release_manifest_at(&exp_json, &exp_pub, "0.1.0", "linux-x86_64", now, None).is_err());
+
+        // 4. Future published_at beyond skew tolerance is rejected.
+        let (fut_json, fut_pub) = make_signed_manifest_with_times(
+            "0.2.0",
+            "https://releases.campfire.example/desktop-0.2.0.AppImage",
+            1024,
+            "2027-01-02T00:00:00Z",
+            None,
+        );
+        assert!(verify_signed_release_manifest_at(&fut_json, &fut_pub, "0.1.0", "linux-x86_64", now, None).is_err());
+
+        // 5. >14d manifest without expires_at emits stale_warning instead of hard failing.
+        let (stale_json, stale_pub) = make_signed_manifest_with_times(
+            "0.2.0",
+            "https://releases.campfire.example/desktop-0.2.0.AppImage",
+            1024,
+            "2026-12-10T00:00:00Z",
+            None,
+        );
+        let stale = verify_signed_release_manifest_at(&stale_json, &stale_pub, "0.1.0", "linux-x86_64", now, None)
+            .expect("stale without expires_at should warn");
+        assert!(stale.stale_warning.as_deref().unwrap_or("").contains("14 days"));
+
+        // 6. Rollback against highest_version_seen is rejected even when candidate > current_version.
+        assert!(verify_signed_release_manifest_at(
+            &ok_json,
+            &ok_pub,
+            "0.1.0",
+            "linux-x86_64",
+            now,
+            Some("0.2.5"),
+        )
+        .is_err());
     }
 }

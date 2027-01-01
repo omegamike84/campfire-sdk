@@ -786,6 +786,76 @@ export interface PqxdhInitHeader {
   ekX25519Pub: Uint8Array;
   kemCtSpk: Uint8Array;
   kemCtOpk: Uint8Array | null;
+  ikX25519Pub?: Uint8Array | null;
+}
+
+const X25519_BASEPOINT = (() => {
+  const b = new Uint8Array(32);
+  b[0] = 9;
+  return b;
+})();
+
+export function pqxdhInitHeaderToDict(header: PqxdhInitHeader): Record<string, any> {
+  const out: Record<string, any> = {
+    dm_id: header.dmId,
+    init_device_id: header.initDeviceId,
+    resp_device_id: header.respDeviceId,
+    signed_prekey_id: header.signedPrekeyId,
+    one_time_prekey_id: header.oneTimePrekeyId,
+    ek_x25519_pub: b64Encode(header.ekX25519Pub),
+    kem_ct_spk: b64Encode(header.kemCtSpk),
+  };
+  if (header.kemCtOpk) {
+    out.kem_ct_opk = b64Encode(header.kemCtOpk);
+  }
+  if (header.ikX25519Pub) {
+    out.ik_x25519_pub = b64Encode(header.ikX25519Pub);
+  }
+  return out;
+}
+
+export function pqxdhInitHeaderFromDict(data: Record<string, any>): PqxdhInitHeader {
+  if (!data || typeof data !== "object") {
+    throw new RatchetError("pqxdh_init must be an object");
+  }
+  const pickB64 = (a: string, b: string, required: boolean): string | null => {
+    const hasA = data[a] !== undefined && data[a] !== null;
+    const hasB = data[b] !== undefined && data[b] !== null;
+    if (hasA && hasB && String(data[a]) !== String(data[b])) {
+      throw new RatchetError(`Conflicting pqxdh_init fields '${a}' and '${b}'`);
+    }
+    const v = hasA ? data[a] : hasB ? data[b] : null;
+    if (v === null || v === undefined || String(v).trim() === "") {
+      if (required) throw new RatchetError(`Missing pqxdh_init field '${a}'`);
+      return null;
+    }
+    return String(v).trim();
+  };
+  const hasOpkA = data.one_time_prekey_id !== undefined && data.one_time_prekey_id !== null;
+  const hasOpkB = data.opk_id !== undefined && data.opk_id !== null;
+  if (hasOpkA && hasOpkB && Number(data.one_time_prekey_id) !== Number(data.opk_id)) {
+    throw new RatchetError("Conflicting pqxdh_init fields 'one_time_prekey_id' and 'opk_id'");
+  }
+  const opkRaw = hasOpkA ? data.one_time_prekey_id : hasOpkB ? data.opk_id : null;
+  const oneTimePrekeyId =
+    opkRaw === null || opkRaw === undefined
+      ? null
+      : strictInt(Number(opkRaw), "one_time_prekey_id", 1);
+  const ekB64 = pickB64("ek_x25519_pub", "ek_x25519_pub_b64", true)!;
+  const spkCtB64 = pickB64("kem_ct_spk", "spk_kem_ct_b64", true)!;
+  const opkCtB64 = pickB64("kem_ct_opk", "opk_kem_ct_b64", false);
+  const ikB64 = pickB64("ik_x25519_pub", "ik_x25519_pub_b64", false);
+  return {
+    dmId: normId(String(data.dm_id), "dm_id"),
+    initDeviceId: normId(String(data.init_device_id), "init_device_id"),
+    respDeviceId: normId(String(data.resp_device_id), "resp_device_id"),
+    signedPrekeyId: strictInt(Number(data.signed_prekey_id), "signed_prekey_id", 1),
+    oneTimePrekeyId,
+    ekX25519Pub: decodeExactB64(ekB64, X25519_PUB_LEN, "ek_x25519_pub"),
+    kemCtSpk: decodeExactB64(spkCtB64, MLKEM768_CT_LEN, "kem_ct_spk"),
+    kemCtOpk: opkCtB64 ? decodeExactB64(opkCtB64, MLKEM768_CT_LEN, "kem_ct_opk") : null,
+    ikX25519Pub: ikB64 ? decodeExactB64(ikB64, X25519_PUB_LEN, "ik_x25519_pub") : null,
+  };
 }
 
 export interface PqxdhInitResult {
@@ -996,6 +1066,7 @@ export class PqxdhPrekeyManager {
         dhEkOpk,
         kemSsOpk,
       });
+      const ikX25519Pub = await x25519DhWebCrypto(params.initIkX25519Priv, X25519_BASEPOINT);
       return {
         sharedSecret,
         header: {
@@ -1007,6 +1078,7 @@ export class PqxdhPrekeyManager {
           ekX25519Pub: ek.publicKey,
           kemCtSpk: spkEnc.ciphertext,
           kemCtOpk,
+          ikX25519Pub,
         },
       };
     } finally {
@@ -1021,7 +1093,7 @@ export class PqxdhPrekeyManager {
 
   async respond(params: {
     header: PqxdhInitHeader;
-    initIkX25519Pub: Uint8Array;
+    initIkX25519Pub?: Uint8Array | null;
     bundle?: PqxdhBundle | null;
   }): Promise<Uint8Array> {
     const target = params.bundle ?? this.bundle;
@@ -1029,6 +1101,10 @@ export class PqxdhPrekeyManager {
       throw new RatchetError("No PqxdhBundle available to respond to PQXDH");
     }
     const { header } = params;
+    const initIkPub = params.initIkX25519Pub ?? header.ikX25519Pub ?? null;
+    if (!initIkPub) {
+      throw new RatchetError("Missing initIkX25519Pub in PQXDH respond()");
+    }
     if (header.respDeviceId !== target.deviceId) {
       throw new RatchetError(
         `Header respDeviceId ${header.respDeviceId} does not match bundle ${target.deviceId}`,
@@ -1062,7 +1138,7 @@ export class PqxdhPrekeyManager {
     let kemSsOpk: Uint8Array | null = null;
     try {
       dhEkSpk = await x25519DhWebCrypto(target.spkX25519Priv, header.ekX25519Pub);
-      dhIkSpk = await x25519DhWebCrypto(target.spkX25519Priv, params.initIkX25519Pub);
+      dhIkSpk = await x25519DhWebCrypto(target.spkX25519Priv, initIkPub);
       kemSsSpk = await this.pq.mlkemDecapsulate(target.spkMlkemPriv, header.kemCtSpk);
       if (opkRecord && header.kemCtOpk) {
         dhEkOpk = await x25519DhWebCrypto(opkRecord.x25519Priv, header.ekX25519Pub);
@@ -1546,7 +1622,7 @@ export class SpqrDoubleRatchet {
         zeroBytes(sendCkTmp);
         sendCkTmp = step2.newChainKey;
         dhTurnTmp += 1;
-        turnsSincePqTmp += 1;
+        turnsSincePqTmp = didPqRecv ? 0 : turnsSincePqTmp + 1;
       }
 
       if (header.pqPub) {

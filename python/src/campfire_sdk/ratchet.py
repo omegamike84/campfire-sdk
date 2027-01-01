@@ -681,6 +681,7 @@ class PqxdhInitHeader:
     ek_x25519_pub: bytes
     kem_ct_spk: bytes
     kem_ct_opk: bytes | None = None
+    ik_x25519_pub: bytes | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -694,27 +695,54 @@ class PqxdhInitHeader:
         }
         if self.kem_ct_opk is not None:
             out["kem_ct_opk"] = _b64e(self.kem_ct_opk)
+        if self.ik_x25519_pub is not None:
+            out["ik_x25519_pub"] = _b64e(self.ik_x25519_pub)
         return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PqxdhInitHeader:
-        opk_id_raw = data.get("one_time_prekey_id")
-        opk_id = None if opk_id_raw is None else _strict_int(opk_id_raw, "one_time_prekey_id")
-        kem_ct_opk_raw = data.get("kem_ct_opk")
-        kem_ct_opk = (
-            None
-            if kem_ct_opk_raw is None
-            else _b64d(str(kem_ct_opk_raw), MLKEM768_CT_LEN, "kem_ct_opk")
-        )
+        def _pick_b64(a: str, b: str, *, required: bool) -> str | None:
+            has_a = data.get(a) is not None
+            has_b = data.get(b) is not None
+            if has_a and has_b and str(data[a]) != str(data[b]):
+                raise RatchetError(f"Conflicting pqxdh_init fields '{a}' and '{b}'")
+            val = data[a] if has_a else (data[b] if has_b else None)
+            if val is None or str(val).strip() == "":
+                if required:
+                    raise RatchetError(f"Missing pqxdh_init field '{a}'")
+                return None
+            return str(val).strip()
+
+        has_opk_a = data.get("one_time_prekey_id") is not None
+        has_opk_b = data.get("opk_id") is not None
+        if has_opk_a and has_opk_b and data["one_time_prekey_id"] != data["opk_id"]:
+            raise RatchetError("Conflicting pqxdh_init fields 'one_time_prekey_id' and 'opk_id'")
+        opk_id_raw = data["one_time_prekey_id"] if has_opk_a else (data["opk_id"] if has_opk_b else None)
+        opk_id = None if opk_id_raw is None else _strict_int(opk_id_raw, "one_time_prekey_id", min_value=1)
+
+        ek_b64 = _pick_b64("ek_x25519_pub", "ek_x25519_pub_b64", required=True)
+        spk_ct_b64 = _pick_b64("kem_ct_spk", "spk_kem_ct_b64", required=True)
+        opk_ct_b64 = _pick_b64("kem_ct_opk", "opk_kem_ct_b64", required=False)
+        ik_b64 = _pick_b64("ik_x25519_pub", "ik_x25519_pub_b64", required=False)
+        assert ek_b64 is not None and spk_ct_b64 is not None
         return cls(
             dm_id=_norm_id(str(data["dm_id"]), "dm_id"),
             init_device_id=_norm_id(str(data["init_device_id"]), "init_device_id"),
             resp_device_id=_norm_id(str(data["resp_device_id"]), "resp_device_id"),
             signed_prekey_id=_strict_int(data["signed_prekey_id"], "signed_prekey_id", min_value=1),
             one_time_prekey_id=opk_id,
-            ek_x25519_pub=_b64d(str(data["ek_x25519_pub"]), X25519_PUB_LEN, "ek_x25519_pub"),
-            kem_ct_spk=_b64d(str(data["kem_ct_spk"]), MLKEM768_CT_LEN, "kem_ct_spk"),
-            kem_ct_opk=kem_ct_opk,
+            ek_x25519_pub=_b64d(ek_b64, X25519_PUB_LEN, "ek_x25519_pub"),
+            kem_ct_spk=_b64d(spk_ct_b64, MLKEM768_CT_LEN, "kem_ct_spk"),
+            kem_ct_opk=(
+                None
+                if opk_ct_b64 is None
+                else _b64d(opk_ct_b64, MLKEM768_CT_LEN, "kem_ct_opk")
+            ),
+            ik_x25519_pub=(
+                None
+                if ik_b64 is None
+                else _b64d(ik_b64, X25519_PUB_LEN, "ik_x25519_pub")
+            ),
         )
 
 
@@ -911,6 +939,7 @@ class PqxdhPrekeyManager:
                 ek_x25519_pub=ek_pub,
                 kem_ct_spk=kem_ct_spk,
                 kem_ct_opk=kem_ct_opk,
+                ik_x25519_pub=_x25519_pub_from_priv(init_ik_x25519_priv),
             )
             return PqxdhInitResult(shared_secret=sk, header=header)
         finally:
@@ -925,13 +954,18 @@ class PqxdhPrekeyManager:
         self,
         *,
         header: PqxdhInitHeader,
-        init_ik_x25519_pub: bytes | bytearray,
+        init_ik_x25519_pub: bytes | bytearray | None = None,
         bundle: PqxdhBundle | None = None,
     ) -> bytes:
         """Complete a ``PQXDH`` handshake on the responder side, consuming any used OPK."""
         target = bundle or self._bundle
         if target is None:
             raise RatchetError("No PqxdhBundle available to respond to PQXDH")
+        resolved_init_ik_pub = (
+            init_ik_x25519_pub if init_ik_x25519_pub is not None else header.ik_x25519_pub
+        )
+        if resolved_init_ik_pub is None:
+            raise RatchetError("Missing init_ik_x25519_pub for PQXDH respond()")
         if header.resp_device_id != target.device_id:
             raise RatchetError(
                 f"Header resp_device_id {header.resp_device_id} "
@@ -963,7 +997,7 @@ class PqxdhPrekeyManager:
         kem_ss_opk: bytearray | None = None
         try:
             dh_ek_spk = _x25519_dh(target.spk_x25519_priv, header.ek_x25519_pub)
-            dh_ik_spk = _x25519_dh(target.spk_x25519_priv, init_ik_x25519_pub)
+            dh_ik_spk = _x25519_dh(target.spk_x25519_priv, resolved_init_ik_pub)
             kem_ss_spk = bytearray(
                 backend.mlkem768_decapsulate(bytes(target.spk_mlkem_priv), header.kem_ct_spk)
             )
@@ -1090,6 +1124,7 @@ class SpqrDoubleRatchet:
         remote_pq_epoch: int = 0,
         kem_interval: int = SPQR_KEM_INTERVAL,
         skipped_keys: Mapping[tuple[bytes, int, int], bytes | bytearray] | None = None,
+        pending_pqxdh_init: Mapping[str, Any] | None = None,
     ) -> None:
         self.dm_id = _norm_id(dm_id, "dm_id")
         self._root_key = bytearray(_require_len(root_key, _KEY_LEN, "root_key"))
@@ -1136,6 +1171,9 @@ class SpqrDoubleRatchet:
         self.pq_epoch = _strict_int(pq_epoch, "pq_epoch")
         self.remote_pq_epoch = _strict_int(remote_pq_epoch, "remote_pq_epoch")
         self.kem_interval = _strict_int(kem_interval, "kem_interval", min_value=1)
+        self.pending_pqxdh_init: dict[str, Any] | None = (
+            dict(pending_pqxdh_init) if isinstance(pending_pqxdh_init, Mapping) else None
+        )
         self._pending_pq_rekey = False
         self._wiped = False
         self._skipped_keys: dict[tuple[bytes, int, int], bytearray] = {}
@@ -1366,6 +1404,7 @@ class SpqrDoubleRatchet:
             except (InvalidTag, DecryptionError) as exc:
                 raise RatchetError("AEAD authentication failed for skipped SPQR key") from exc
             _wipe(self._skipped_keys.pop(cache_key))
+            self.pending_pqxdh_init = None
             return plaintext
 
         # Try current local_pq_priv first; if a peer's in-flight pq_ct was
@@ -1480,7 +1519,7 @@ class SpqrDoubleRatchet:
                 _wipe(send_ck_tmp)
                 send_ck_tmp = bytearray(next_send_ck)
                 dh_turn_tmp += 1
-                turns_since_pq_tmp += 1
+                turns_since_pq_tmp = 0 if did_pq_recv else turns_since_pq_tmp + 1
 
             if header.pq_pub is not None:
                 remote_pq_pub_tmp = header.pq_pub
@@ -1529,6 +1568,7 @@ class SpqrDoubleRatchet:
             self.dh_turn = dh_turn_tmp
             self.turns_since_pq = turns_since_pq_tmp
             self.remote_pq_epoch = remote_pq_epoch_tmp
+            self.pending_pqxdh_init = None
             if did_pq_recv:
                 self._pending_pq_rekey = False
             # Wipe the retained previous PQ private key once the peer confirms
@@ -1597,6 +1637,9 @@ class SpqrDoubleRatchet:
                 }
                 for k, v in self._skipped_keys.items()
             ],
+            "pending_pqxdh_init": (
+                dict(self.pending_pqxdh_init) if self.pending_pqxdh_init is not None else None
+            ),
         }
 
     @classmethod
@@ -1655,6 +1698,11 @@ class SpqrDoubleRatchet:
             remote_pq_epoch=int(state["remote_pq_epoch"]),
             kem_interval=int(state["kem_interval"]),
             skipped_keys=skipped,
+            pending_pqxdh_init=(
+                state.get("pending_pqxdh_init")
+                if isinstance(state.get("pending_pqxdh_init"), Mapping)
+                else None
+            ),
         )
 
     def wipe(self) -> None:

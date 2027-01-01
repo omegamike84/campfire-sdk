@@ -827,6 +827,93 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
     }
 
     #[test]
+    fn batch_decrypt_messages_resolves_handles_per_epoch_and_isolates_errors() {
+        let reg = KeyHandleRegistry::new();
+        let cek1_raw = random_bytes_vec(AES256GCM_KEY_LEN).unwrap();
+        let cek2_raw = random_bytes_vec(AES256GCM_KEY_LEN).unwrap();
+        let cek1_h = b64_enc(&reg.insert_sym32(&cek1_raw).unwrap());
+        let cek2_h = b64_enc(&reg.insert_sym32(&cek2_raw).unwrap());
+
+        let make_item = |cek: &[u8], ch: &str, id: &str, ep: u64, pt: &[u8], tamper: bool| {
+            let nonce = random_bytes_vec(AES256GCM_NONCE_LEN).unwrap();
+            let k_obj = derive_obj_key(cek, &nonce, id).unwrap();
+            let aad = build_message_aad(ch, id, "alice", ep, None).unwrap();
+            let mut ct = aead_encrypt(&k_obj, &nonce, pt, &aad).unwrap();
+            if tamper {
+                let last = ct.len() - 1;
+                ct[last] ^= 0xff;
+            }
+            BatchDecryptItemDto {
+                channel_id: ch.to_string(),
+                obj_uuid: id.to_string(),
+                author_id: "alice".to_string(),
+                epoch: ep,
+                nonce_b64: b64_enc(&nonce),
+                ciphertext_b64: b64_enc(&ct),
+                reply_to_id: None,
+            }
+        };
+
+        let keys = vec![
+            BatchDecryptKeyEntryDto {
+                channel_id: "chan-a".into(),
+                epoch: 1,
+                cek_b64: cek1_h,
+            },
+            BatchDecryptKeyEntryDto {
+                channel_id: "chan-a".into(),
+                epoch: 2,
+                cek_b64: cek2_h,
+            },
+        ];
+        let items = vec![
+            make_item(&cek1_raw, "CHAN-A", "m1", 1, b"epoch-one-ok", false),
+            make_item(&cek2_raw, "chan-a", "m2", 2, b"epoch-two-tampered", true),
+            make_item(&cek2_raw, "chan-a", "m3", 2, b"epoch-two-ok", false),
+            make_item(&cek1_raw, "chan-a", "m4", 99, b"missing-key", false),
+        ];
+
+        let frame = batch_decrypt_messages_core(&reg, &keys, &items).unwrap();
+        let count = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        assert_eq!(count, 4);
+
+        let mut cursor = 4usize;
+        let mut decoded = Vec::with_capacity(count);
+        for _ in 0..count {
+            let status = frame[cursor];
+            let len = u32::from_be_bytes([
+                frame[cursor + 1],
+                frame[cursor + 2],
+                frame[cursor + 3],
+                frame[cursor + 4],
+            ]) as usize;
+            cursor += 5;
+            let bytes = frame[cursor..cursor + len].to_vec();
+            cursor += len;
+            decoded.push((status, bytes));
+        }
+        assert_eq!(cursor, frame.len());
+        assert_eq!(decoded[0].0, 1);
+        assert_eq!(decoded[0].1, b"epoch-one-ok");
+        assert_eq!(decoded[1].0, 0); // tampered item fails independently
+        assert_eq!(decoded[2].0, 1);
+        assert_eq!(decoded[2].1, b"epoch-two-ok");
+        assert_eq!(decoded[3].0, 0); // missing key fails independently
+
+        // Empty batch returns [0,0,0,0].
+        assert_eq!(
+            batch_decrypt_messages_core(&reg, &[], &[]).unwrap(),
+            vec![0, 0, 0, 0]
+        );
+
+        // Over-cap batch rejected.
+        let too_many: Vec<BatchDecryptItemDto> = std::iter::repeat_with(|| items[0].clone())
+            .take(MAX_BATCH_DECRYPT_ITEMS + 1)
+            .collect();
+        assert!(batch_decrypt_messages_core(&reg, &keys, &too_many).is_err());
+    }
+
+    #[test]
     fn legacy_empty_aad_fallback_is_disabled_by_default() {
         let key = random_bytes_vec(AES256GCM_KEY_LEN).unwrap();
         let nonce = random_bytes_vec(AES256GCM_NONCE_LEN).unwrap();
@@ -1152,4 +1239,134 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
         let expected_okm = hkdf_sha384(&expected_ikm, &[], b"campfire-dm-dh-ratchet-v1", 64).unwrap();
         assert_eq!(&*reg.resolve_sym32_b64(&next_rk_h, 64).unwrap(), &expected_okm[0..32]);
         assert_eq!(&*reg.resolve_sym32_b64(&new_ck_h, 64).unwrap(), &expected_okm[32..64]);
+    }
+
+    #[test]
+    fn phase26_constellation_and_ratchet_scale_security_audit_checks() {
+        use super::constellation::*;
+        use super::ratchet_scale::*;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        use serde_json::{json, Value};
+
+        // 2.5: ASCII DEL (0x7f) must be escaped as \u007f for cross-language canonical JSON parity.
+        assert_eq!(canonical_json_compact_ascii(&json!("\x7f")).unwrap(), br#""\u007f""#);
+
+        // 2.1, 2.2, 2.3, 2.4: constellation timestamp overflow, negative skew, URL, community_id checks.
+        let sha384_hex = |b: &[u8]| hex::encode(sha384_bytes(b));
+        let (pub_k, priv_k) = sig_keygen().unwrap();
+        let fp = sha384_hex(&pub_k);
+        let now = 1_767_225_600i64;
+        let bad_ttl_att = json!({
+            "v": 1,
+            "domain": "guild.example",
+            "api_base_url": "https://guild.example",
+            "server_sig_pub": B64.encode(&pub_k),
+            "server_sig_fingerprint_sha384": fp,
+            "community_id": Value::Null,
+            "issued_at": i64::MIN,
+            "expires_at": i64::MAX,
+        });
+        let msg = canonical_json_compact_ascii(&bad_ttl_att).unwrap();
+        let sig = hybrid_sign(&priv_k, CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN, &msg).unwrap();
+        let bad_env = json!({ "attestation": bad_ttl_att, "signature": B64.encode(&sig) });
+        assert!(verify_locator_attestation(&bad_env, now, 300).is_err());
+        assert!(verify_locator_attestation(&bad_env, now, -1).is_err());
+
+        // Weak URL / bad community_id rejected.
+        let bad_url_att = json!({
+            "v": 1,
+            "domain": "guild.example",
+            "api_base_url": "https://user:pass@guild.example?q=1",
+            "server_sig_pub": B64.encode(&pub_k),
+            "server_sig_fingerprint_sha384": fp,
+            "community_id": "not-hex",
+            "issued_at": now,
+            "expires_at": now + 60,
+        });
+        let bad_url_env = json!({ "attestation": bad_url_att, "signature": B64.encode(&sig) });
+        assert!(verify_locator_attestation(&bad_url_env, now, 300).is_err());
+
+        // Mesh sync overflow & negative skew rejected without panic.
+        let bad_sync = json!({
+            "v": 1,
+            "sender_nexus_id": fp,
+            "sender_nexus_url": "https://nexus.example",
+            "timestamp": now.wrapping_sub(i64::MIN),
+            "nonce": "nonce-12345678",
+            "delisted_tombstones": [],
+            "locators": [],
+        });
+        assert!(verify_mesh_sync_payload(&bad_sync, &json!(B64.encode(&sig)), &pub_k, now, 300).is_err());
+
+        // Oversized base64 rejected immediately before signature check.
+        let huge_b64 = json!(B64.encode(vec![0u8; 8000]));
+        assert!(verify_mesh_sync_payload(&bad_sync, &huge_b64, &pub_k, now, 300).is_err());
+
+        // 1.1, 1.2, 1.3, 1.4, 1.5: ratchet_scale host binding, post-rotation immutable community_id, ISO-8601, strict b64.
+        let (s1_pub, s1_priv) = sig_keygen().unwrap();
+        let (s2_pub, s2_priv) = sig_keygen().unwrap();
+        let (srv_pub, _) = sig_keygen().unwrap();
+        let s1_fp = sha384_hex(&s1_pub);
+        let s2_fp = sha384_hex(&s2_pub);
+        let srv_fp = sha384_hex(&srv_pub);
+        let genesis_cid = compute_community_id(1, &[s1_fp.clone()]).unwrap();
+
+        let make_cert = |api_url: &str, issued_at: Value, sig_pad: &str, cid: &str, stewards_pub: &[(&str, &Vec<u8>, &Vec<u8>)]| {
+            let mut payload = json!({
+                "community_id": cid,
+                "issued_at": issued_at,
+                "monotonic_seq": 1,
+                "new_api_base_url": api_url,
+                "new_domain": "new.campfire.example",
+                "new_server_sig_fp": srv_fp,
+                "new_server_sig_pub": format!("{}{sig_pad}", B64.encode(&srv_pub)),
+                "old_domain": "old.campfire.example",
+                "reason": "migration",
+                "threshold": 1,
+            });
+            let canon = canonical_json_utf8(&payload).unwrap();
+            let sigs: Vec<Value> = stewards_pub
+                .iter()
+                .map(|(fp_s, _, priv_s)| {
+                    let sg = hybrid_sign(priv_s, COMMUNITY_MIGRATION_SIG_DOMAIN, &canon).unwrap();
+                    json!({ "steward_fp": fp_s, "signature": B64.encode(&sg) })
+                })
+                .collect();
+            payload["quorum_sigs"] = Value::Array(sigs);
+            payload
+        };
+
+        // 1.1: mismatched host rejected, subdomain accepted.
+        let s2_stewards = json!([{ "steward_sig_pub": B64.encode(&s2_pub), "steward_sig_fp": s2_fp }]);
+        let cert_evil = make_cert("https://evil.other.example", json!("2026-12-28T01:05:00Z"), "", &genesis_cid, &[(&s2_fp, &s2_pub, &s2_priv)]);
+        let pinned_opts = VerifyMigrationCertOptionsDto {
+            expected_community_id: Some(genesis_cid.clone()),
+            expected_old_domain: Some("old.campfire.example".into()),
+            expected_threshold: Some(1),
+            prev_seq: None,
+            allow_loopback_http: true,
+        };
+        assert!(verify_migration_cert(&cert_evil, &s2_stewards, &pinned_opts).is_err());
+
+        // 1.2: rotated steward s2 signing cert with genesis_cid succeeds when expected_community_id + expected_threshold are pinned.
+        let cert_sub = make_cert("https://api.new.campfire.example", json!("2026-12-28T01:05:00.123456+00:00"), "", &genesis_cid, &[(&s2_fp, &s2_pub, &s2_priv)]);
+        assert!(verify_migration_cert(&cert_sub, &s2_stewards, &pinned_opts).is_ok());
+
+        // Unpinned caller still rejects mismatched steward/community_id.
+        let unpinned = VerifyMigrationCertOptionsDto::default();
+        assert!(verify_migration_cert(&cert_sub, &s2_stewards, &unpinned).is_err());
+
+        // 1.3: invalid ISO-8601 rejected.
+        let cert_bad_ts = make_cert("https://new.campfire.example", json!("not-an-iso-timestamp"), "", &genesis_cid, &[(&s2_fp, &s2_pub, &s2_priv)]);
+        assert!(verify_migration_cert(&cert_bad_ts, &s2_stewards, &pinned_opts).is_err());
+
+        // 1.5: leading/trailing whitespace in base64 rejected.
+        let cert_ws = make_cert("https://new.campfire.example", json!("2026-12-28T01:05:00Z"), " ", &genesis_cid, &[(&s2_fp, &s2_pub, &s2_priv)]);
+        assert!(verify_migration_cert(&cert_ws, &s2_stewards, &pinned_opts).is_err());
+
+        // 1.4: non-string steward_sig_fp rejected.
+        let bad_stewards = json!([{ "steward_sig_pub": B64.encode(&s1_pub), "steward_sig_fp": 12345 }]);
+        let cert_s1 = make_cert("https://new.campfire.example", json!("2026-12-28T01:05:00Z"), "", &genesis_cid, &[(&s1_fp, &s1_pub, &s1_priv)]);
+        assert!(verify_migration_cert(&cert_s1, &bad_stewards, &pinned_opts).is_err());
     }

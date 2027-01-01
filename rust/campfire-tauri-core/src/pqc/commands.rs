@@ -1192,19 +1192,45 @@ pub async fn pqc_wrap_vault(
 ) -> Result<String, String> {
     crate::require_main_window(&window)?;
     let reg = handles.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let raw_pt = b64_dec_secret(&plaintext_b64, MAX_PQC_SMALL_BYTES)?;
-        let aad = b64_dec_capped(&aad_b64, 1024)?;
-        // Prevent raw-key exfiltration oracle: when vault JSON contains CFKHv1 handles,
-        // require a strict vault AAD, a KDF-derived VaultWrapKey handle, and vault-exportable key handles.
-        let (key, pt) = if KeyHandleRegistry::vault_json_contains_handles(&raw_pt) {
-            if aad.as_slice() != b"campfire-vault-wrap-v1|password"
-                && aad.as_slice() != b"campfire-vault-wrap-v1|recovery"
-            {
-                return Err("Vault wrapping with key handles requires a standard vault AAD".into());
+    let raw_pt = b64_dec_secret(&plaintext_b64, MAX_PQC_SMALL_BYTES)?;
+    let aad = b64_dec_capped(&aad_b64, 1024)?;
+
+    // Prevent raw-key exfiltration oracle: when vault JSON contains CFKHv1 handles,
+    // require a strict vault AAD, a KDF-derived VaultWrapKey handle, and either an active
+    // onboarding/recovery ceremony lease OR explicit user confirmation via a native dialog.
+    let contains_handles = KeyHandleRegistry::vault_json_contains_handles(&raw_pt);
+    let mut user_confirmed = false;
+    if contains_handles {
+        if aad.as_slice() != b"campfire-vault-wrap-v1|password"
+            && aad.as_slice() != b"campfire-vault-wrap-v1|recovery"
+        {
+            return Err("Vault wrapping with key handles requires a standard vault AAD".into());
+        }
+        // Pre-validate wrap key handle before surfacing any confirmation dialog.
+        let _ = reg.resolve_vault_wrap_key_b64(&key_b64)?;
+        let within_ceremony = reg.vault_json_has_active_ceremony_lease(&raw_pt)?;
+        if !within_ceremony {
+            let choice = rfd::AsyncMessageDialog::new()
+                .set_title("Confirm Identity Key Export")
+                .set_description(
+                    "Campfire is requesting to re-encrypt your private identity keys for a vault backup or password/recovery update. Only allow this if you just initiated a password change or recovery key export.",
+                )
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .set_parent(&window)
+                .show()
+                .await;
+            if choice != rfd::MessageDialogResult::Yes {
+                return Err("Vault key export cancelled by user".into());
             }
+            user_confirmed = true;
+        }
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let (key, pt) = if contains_handles {
             let wrap_key = reg.resolve_vault_wrap_key_b64(&key_b64)?;
-            let unsealed = reg.unseal_vault_json(&raw_pt)?;
+            let unsealed = reg.unseal_vault_json_with_confirmation(&raw_pt, user_confirmed)?;
             (wrap_key, unsealed)
         } else {
             let sym_key = reg.resolve_sym32_b64(&key_b64, 64)?;
@@ -1413,4 +1439,31 @@ pub async fn pqc_batch_verify_messages(
     tokio::task::spawn_blocking(move || batch_verify_messages_core(&items))
         .await
         .map_err(|e| format!("Batch verify task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pqc_batch_decrypt_messages(
+    window: tauri::WebviewWindow,
+    handles: State<'_, KeyHandleRegistry>,
+    keys: Vec<BatchDecryptKeyEntryDto>,
+    items: Vec<BatchDecryptItemDto>,
+) -> Result<tauri::ipc::Response, String> {
+    crate::require_main_window(&window)?;
+    if items.len() > MAX_BATCH_DECRYPT_ITEMS {
+        return Err(format!(
+            "Batch decrypt exceeds limit of {MAX_BATCH_DECRYPT_ITEMS} items (got {})",
+            items.len()
+        ));
+    }
+    if keys.len() > MAX_BATCH_DECRYPT_KEYS {
+        return Err(format!(
+            "Batch decrypt exceeds limit of {MAX_BATCH_DECRYPT_KEYS} keys (got {})",
+            keys.len()
+        ));
+    }
+    let reg = handles.inner().clone();
+    let frame = tokio::task::spawn_blocking(move || batch_decrypt_messages_core(&reg, &keys, &items))
+        .await
+        .map_err(|e| format!("Batch decrypt task failed: {e}"))??;
+    Ok(tauri::ipc::Response::new(frame))
 }

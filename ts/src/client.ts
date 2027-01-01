@@ -573,7 +573,12 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
   }
 
   /** Block a user (replaces caller's friendship row with `blocked`). */
-  async blockUser(peerUserId: string): Promise<Record<string, unknown>> { return nodeCryptoOps.blockUserImpl.call(this, peerUserId); }
+  async blockUser(
+    peerUserId: string,
+    options?: { reportSpam?: boolean },
+  ): Promise<Record<string, unknown>> {
+    return nodeCryptoOps.blockUserImpl.call(this, peerUserId, options);
+  }
 
   /** Remove the caller's block entry for `peerUserId`. */
   async unblockUser(peerUserId: string): Promise<void> {
@@ -1063,7 +1068,12 @@ export class CampfireClient extends CampfirePortableClient<TofuPinStore, Buffer>
 
   async getPartyWhisperEnvelopes( channelId: string, partyId: string, options: { deviceId: string; epoch?: number | null }, ): Promise<PartyWhisperEnvelope[]> { return nodeFederationOps.getPartyWhisperEnvelopesImpl.call(this, channelId, partyId, options); }
 
-  async setReachability(inboundReachability: ReachabilityTier): Promise<Record<string, any>> { return nodeFederationOps.setReachabilityImpl.call(this, inboundReachability); }
+  async setReachability(
+    inboundReachability: ReachabilityTier,
+    options?: { quarantineUnpeeredRequests?: boolean },
+  ): Promise<Record<string, any>> {
+    return nodeFederationOps.setReachabilityImpl.call(this, inboundReachability, options);
+  }
 
   async listContactCards(): Promise<ContactCard[]> { return nodeFederationOps.listContactCardsImpl.call(this); }
 

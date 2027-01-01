@@ -25,8 +25,22 @@ fn is_hex96(s: &str) -> bool {
 }
 
 fn is_http_url(raw: &str) -> bool {
-    let cleaned = raw.trim().trim_end_matches('/');
-    !cleaned.is_empty() && (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned != raw
+        || cleaned.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(cleaned) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "https" | "http")
+        && parsed.host_str().map(|h| !h.is_empty()).unwrap_or(false)
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
 }
 
 fn decode_b64_exact(raw: &Value, expected_len: usize, field: &str) -> Result<Vec<u8>, String> {
@@ -36,6 +50,10 @@ fn decode_b64_exact(raw: &Value, expected_len: usize, field: &str) -> Result<Vec
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err(format!("{field} must be non-empty"));
+    }
+    let expected_b64_len = expected_len.div_ceil(3) * 4;
+    if trimmed.len() != expected_b64_len {
+        return Err(format!("{field} has invalid base64 length"));
     }
     let decoded = B64
         .decode(trimmed)
@@ -61,7 +79,7 @@ fn push_ascii_json_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c if (c as u32) <= 0x7f => out.push(c),
+            c if (c as u32) < 0x7f => out.push(c),
             c => {
                 let mut buf = [0u16; 2];
                 for unit in c.encode_utf16(&mut buf) {
@@ -120,6 +138,9 @@ pub fn verify_constellation_voucher(
     now: i64,
     max_clock_skew_seconds: i64,
 ) -> Result<Value, String> {
+    if max_clock_skew_seconds < 0 {
+        return Err("max_clock_skew_seconds must be non-negative".into());
+    }
     let obj = envelope
         .as_object()
         .ok_or("Voucher envelope must be an object")?;
@@ -180,13 +201,13 @@ pub fn verify_constellation_voucher(
         .get("expires_at")
         .and_then(Value::as_i64)
         .ok_or("expires_at must be an integer")?;
-    if expires_at <= issued_at || expires_at - issued_at > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS {
+    if !matches!(expires_at.checked_sub(issued_at), Some(ttl) if ttl > 0 && ttl <= MAX_CONSTELLATION_VOUCHER_TTL_SECONDS) {
         return Err("Invalid voucher TTL bounds".into());
     }
-    if issued_at > now + max_clock_skew_seconds {
+    if issued_at > now.saturating_add(max_clock_skew_seconds) {
         return Err("Voucher issued_at is too far in the future".into());
     }
-    if expires_at < now - max_clock_skew_seconds {
+    if expires_at < now.saturating_sub(max_clock_skew_seconds) {
         return Err("Voucher has expired".into());
     }
     let sig_val = obj.get("signature").ok_or("Missing voucher.signature")?;
@@ -204,6 +225,9 @@ pub fn verify_constellation_mesh_roster(
     now: i64,
     max_clock_skew_seconds: i64,
 ) -> Result<Value, String> {
+    if max_clock_skew_seconds < 0 {
+        return Err("max_clock_skew_seconds must be non-negative".into());
+    }
     let obj = envelope
         .as_object()
         .ok_or("Roster envelope must be an object")?;
@@ -236,13 +260,13 @@ pub fn verify_constellation_mesh_roster(
         .get("expires_at")
         .and_then(Value::as_i64)
         .ok_or("roster.expires_at must be an integer")?;
-    if expires_at <= issued_at || expires_at - issued_at > MAX_MESH_ROSTER_TTL_SECONDS {
+    if !matches!(expires_at.checked_sub(issued_at), Some(ttl) if ttl > 0 && ttl <= MAX_MESH_ROSTER_TTL_SECONDS) {
         return Err("Invalid roster TTL bounds".into());
     }
-    if issued_at > now + max_clock_skew_seconds {
+    if issued_at > now.saturating_add(max_clock_skew_seconds) {
         return Err("Roster issued_at is too far in the future".into());
     }
-    if expires_at < now - max_clock_skew_seconds {
+    if expires_at < now.saturating_sub(max_clock_skew_seconds) {
         return Err("Roster has expired".into());
     }
     let peers = rmap
@@ -296,6 +320,9 @@ pub fn verify_mesh_sync_payload(
     now: i64,
     max_clock_skew_seconds: i64,
 ) -> Result<Value, String> {
+    if max_clock_skew_seconds < 0 {
+        return Err("max_clock_skew_seconds must be non-negative".into());
+    }
     let pmap = payload
         .as_object()
         .ok_or("Sync payload must be an object")?;
@@ -320,7 +347,7 @@ pub fn verify_mesh_sync_payload(
         .get("timestamp")
         .and_then(Value::as_i64)
         .ok_or("Sync timestamp must be an integer")?;
-    if (now - ts).abs() > max_clock_skew_seconds {
+    if now.abs_diff(ts) > (max_clock_skew_seconds as u64) {
         return Err("Sync payload timestamp outside clock skew window".into());
     }
     let nonce = pmap
@@ -354,6 +381,9 @@ pub fn verify_locator_attestation(
     now: i64,
     max_clock_skew_seconds: i64,
 ) -> Result<Value, String> {
+    if max_clock_skew_seconds < 0 {
+        return Err("max_clock_skew_seconds must be non-negative".into());
+    }
     let env = envelope
         .as_object()
         .ok_or("Locator attestation envelope must be an object")?;
@@ -369,9 +399,18 @@ pub fn verify_locator_attestation(
     let domain = amap
         .get("domain")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .ok_or("Locator attestation domain must be non-empty")?;
+    if let Some(cid) = amap.get("community_id") {
+        if !cid.is_null() {
+            let cid_s = cid.as_str().ok_or("Invalid community_id")?;
+            if !is_hex96(cid_s) {
+                return Err("Invalid community_id".into());
+            }
+        }
+    }
     let api_url = amap
         .get("api_base_url")
         .and_then(Value::as_str)
@@ -407,10 +446,12 @@ pub fn verify_locator_attestation(
         .get("expires_at")
         .and_then(Value::as_i64)
         .ok_or("attestation.expires_at must be an integer")?;
-    if expires_at <= issued_at || expires_at - issued_at > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS {
+    if !matches!(expires_at.checked_sub(issued_at), Some(ttl) if ttl > 0 && ttl <= MAX_CONSTELLATION_VOUCHER_TTL_SECONDS) {
         return Err("Invalid locator attestation TTL bounds".into());
     }
-    if issued_at > now + max_clock_skew_seconds || expires_at < now - max_clock_skew_seconds {
+    if issued_at > now.saturating_add(max_clock_skew_seconds)
+        || expires_at < now.saturating_sub(max_clock_skew_seconds)
+    {
         return Err("Locator attestation expired or not yet valid".into());
     }
     let sig_val = env

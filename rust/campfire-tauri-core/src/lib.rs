@@ -7,12 +7,17 @@ pub mod autostart;
 pub mod fs_stream;
 pub mod hotkeys;
 pub mod media;
+pub mod native_audio;
 pub mod net;
+pub mod popout;
 pub mod pqc;
 pub mod proxy;
+pub mod screen_lock;
+pub mod sframe;
 pub mod steam;
 pub mod store;
 pub mod updater;
+pub mod webview_guard;
 
 /// Guard Tauri commands that must only be invoked from the primary application window.
 pub fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {

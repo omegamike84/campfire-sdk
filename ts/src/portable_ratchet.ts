@@ -82,6 +82,61 @@ export interface PqxdhInitMetadata {
   opk_kem_ct_b64: string | null;
 }
 
+class PortableSpqrAeadAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PortableSpqrAeadAuthError";
+  }
+}
+
+/**
+ * Dual-schema reader accepting both PortableRatchet's `PqxdhInitMetadata` (`*_b64` / `opk_id`)
+ * and Python/Node `PqxdhInitHeader` (`one_time_prekey_id`, `ek_x25519_pub`, `kem_ct_spk`, `kem_ct_opk`).
+ */
+export function normalizePqxdhInitMetadata(raw: Record<string, any>): PqxdhInitMetadata {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("pqxdh_init must be an object");
+  }
+  const pickStr = (a: string, b: string, required: boolean): string | null => {
+    const hasA = raw[a] !== undefined && raw[a] !== null;
+    const hasB = raw[b] !== undefined && raw[b] !== null;
+    if (hasA && hasB && String(raw[a]) !== String(raw[b])) {
+      throw new Error(`Conflicting pqxdh_init fields '${a}' and '${b}'`);
+    }
+    const v = hasA ? raw[a] : hasB ? raw[b] : null;
+    if (v === null || v === undefined || String(v).trim() === "") {
+      if (required) throw new Error(`Missing pqxdh_init field '${a}'`);
+      return null;
+    }
+    return String(v).trim();
+  };
+  const hasOpkA = raw.opk_id !== undefined && raw.opk_id !== null;
+  const hasOpkB = raw.one_time_prekey_id !== undefined && raw.one_time_prekey_id !== null;
+  if (hasOpkA && hasOpkB && Number(raw.opk_id) !== Number(raw.one_time_prekey_id)) {
+    throw new Error("Conflicting pqxdh_init fields 'opk_id' and 'one_time_prekey_id'");
+  }
+  const opkRaw = hasOpkA ? raw.opk_id : hasOpkB ? raw.one_time_prekey_id : null;
+  let opkId: number | null = null;
+  if (opkRaw !== null && opkRaw !== undefined) {
+    const n = Number(opkRaw);
+    if (!Number.isInteger(n) || n < 1) {
+      throw new Error(`Invalid opk_id in pqxdh_init: ${String(opkRaw)}`);
+    }
+    opkId = n;
+  }
+  return {
+    dm_id: String(raw.dm_id ?? ""),
+    init_device_id: String(raw.init_device_id ?? ""),
+    resp_device_id: String(raw.resp_device_id ?? ""),
+    signed_prekey_id: Number(raw.signed_prekey_id),
+    opk_id: opkId,
+    ek_x25519_pub_b64: pickStr("ek_x25519_pub_b64", "ek_x25519_pub", true)!,
+    ik_x25519_pub_b64: pickStr("ik_x25519_pub_b64", "ik_x25519_pub", true)!,
+    spk_kem_ct_b64: pickStr("spk_kem_ct_b64", "kem_ct_spk", true)!,
+    opk_kem_ct_b64: pickStr("opk_kem_ct_b64", "kem_ct_opk", false),
+  };
+}
+
 function isCfkhHandle(u: Uint8Array | null | undefined): boolean {
   return Boolean(
     u &&
@@ -455,14 +510,14 @@ export async function initiatePortablePqxdh(params: {
 export async function respondPortablePqxdh(params: {
   dmId: string;
   localPrekeyState: PortablePrekeyLocalState;
-  pqxdhInit: PqxdhInitMetadata;
+  pqxdhInit: PqxdhInitMetadata | Record<string, any>;
   mlkem: PortableMlkemProvider;
 }): Promise<{
   ratchet: PortableSpqrDoubleRatchet;
   consumedOpkId: number | null;
 }> {
   const normDm = params.dmId.trim().toLowerCase();
-  const initMeta = params.pqxdhInit;
+  const initMeta = normalizePqxdhInitMetadata(params.pqxdhInit as Record<string, any>);
   const metaDm = String(initMeta.dm_id ?? "").trim().toLowerCase();
   if (metaDm !== normDm) {
     throw new Error(`pqxdh_init dm_id mismatch (got ${metaDm}, expected ${normDm})`);
@@ -931,6 +986,9 @@ export class PortableSpqrDoubleRatchet {
       try {
         return await this.decryptAttempt(frame, aad, cand.priv, cand.usedPrev);
       } catch (err) {
+        if (!(err instanceof PortableSpqrAeadAuthError)) {
+          throw err;
+        }
         lastErr = err;
       }
     }
@@ -1079,6 +1137,10 @@ export class PortableSpqrDoubleRatchet {
           this.mlkem.aeadDecrypt && isCfkhHandle(msgStep.messageKey)
             ? await this.mlkem.aeadDecrypt(msgStep.messageKey, frame.nonce, frame.ciphertext, aad)
             : await aeadDecrypt(msgStep.messageKey, frame.nonce, frame.ciphertext, aad);
+      } catch (err) {
+        throw new PortableSpqrAeadAuthError(
+          err instanceof Error ? err.message : "AEAD authentication failed",
+        );
       } finally {
         releaseIfHandle(this.mlkem, msgStep.messageKey);
         zeroBytes(msgStep.messageKey);
@@ -1103,7 +1165,10 @@ export class PortableSpqrDoubleRatchet {
       this.turnsSincePq = turnsSincePqTmp;
       this.remotePqEpoch = remotePqEpochTmp;
       this.pendingPqxdhInit = null;
-      if (usedPrev) {
+      // Wipe prevLocalPqPriv immediately when used OR once the peer confirms
+      // our new PQ epoch (via PQ encapsulation or DH turn under post-rekey rootKey).
+      if (this.prevLocalPqPriv && (usedPrev || didPq || rotatedDh)) {
+        releaseIfHandle(this.mlkem, this.prevLocalPqPriv);
         zeroBytes(this.prevLocalPqPriv);
         this.prevLocalPqPriv = null;
       }

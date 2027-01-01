@@ -600,6 +600,19 @@ export async function decryptCustomEmojiImpl(this: PortableClientThis, params: {
   return this.crypto.aeadDecrypt(fek, blobNonce, blobCt, blobAad);
 }
 
+async function fetchChannelKeysRateLimited(
+  client: PortableClientThis,
+  channelId: string,
+  verifyTofu = true,
+): Promise<DeviceKey[]> {
+  const cid = channelId.trim().toLowerCase();
+  const lastTs = client.channelKeyFetchTs.get(cid);
+  if (lastTs !== undefined && Date.now() - lastTs < client.channelKeyRefreshCooldownMs) {
+    return [];
+  }
+  return client.getChannelKeys(channelId, verifyTofu);
+}
+
 export async function getChannelKeysImpl(this: PortableClientThis, 
     channelId: string,
     verifyTofu = true,
@@ -711,7 +724,7 @@ export async function fetchAndUnwrapEnvelopesImpl(this: PortableClientThis, chan
     const senderDev = String(r.sender_device_id).toLowerCase();
     let dk = this.deviceKeyCache.get(senderDev);
     if (!dk) {
-      const keys = await this.getChannelKeys(channelId, true);
+      const keys = await fetchChannelKeysRateLimited(this, channelId, true);
       dk = keys.find((k: any) => k.device_id.toLowerCase() === senderDev);
     }
     if (!dk) continue;
@@ -1145,6 +1158,7 @@ export async function decryptMessagePayloadImpl(this: PortableClientThis,
       knownCampfireHandles?: Iterable<string>;
       localHomeDomain?: string | null;
       preVerifiedSig?: boolean;
+      preDecryptedPlaintext?: Uint8Array;
     } = {},
   ): Promise<DecryptedMessage> {
   const requireValidSignature = options.requireValidSignature ?? true;
@@ -1224,7 +1238,7 @@ export async function decryptMessagePayloadImpl(this: PortableClientThis,
 
   let dk = hasSig || deniableAccepted ? this.deviceKeyCache.get(senderDeviceId.toLowerCase()) : undefined;
   if ((hasSig || deniableAccepted) && !dk) {
-    const keys = await this.getChannelKeys(channelId, true);
+    const keys = await fetchChannelKeysRateLimited(this, channelId, true);
     dk = keys.find((k: any) => k.device_id.toLowerCase() === senderDeviceId.toLowerCase());
   }
   if ((hasSig || deniableAccepted) && !dk && requireValidSignature) {
@@ -1316,16 +1330,18 @@ export async function decryptMessagePayloadImpl(this: PortableClientThis,
       throw new PortableClientError(`Invalid Hybrid PQ message signature for ${msgId}`);
     }
     plaintext = unpadMessagePayload(
-      await this.crypto.decryptMessage({
-        cek,
-        channelId,
-        objUuid: msgId,
-        authorId,
-        epoch,
-        nonce,
-        ciphertext,
-        replyToId,
-      }),
+      options.preDecryptedPlaintext !== undefined
+        ? options.preDecryptedPlaintext
+        : await this.crypto.decryptMessage({
+            cek,
+            channelId,
+            objUuid: msgId,
+            authorId,
+            epoch,
+            nonce,
+            ciphertext,
+            replyToId,
+          }),
     );
   }
   const env = parseMessageEnvelope(plaintext, { unpad: false });
@@ -1501,6 +1517,73 @@ export async function listMessagesPageImpl(this: PortableClientThis,
     }
   }
 
+  // Optional batch AEAD message decryption fast path for standard (non-ratchet, non-edited) messages.
+  const preDecryptedByIdx = new Map<number, Uint8Array>();
+  if (typeof this.crypto.batchDecryptMessages === "function" && liveRows.length > 0) {
+    const decItems: Array<{
+      cek: Uint8Array;
+      channelId: string;
+      objUuid: string;
+      authorId: string;
+      epoch: number;
+      nonce: Uint8Array;
+      ciphertext: Uint8Array;
+      replyToId?: string | null;
+    }> = [];
+    const decRowIndices: number[] = [];
+    for (let idx = 0; idx < liveRows.length; idx++) {
+      const r = liveRows[idx]!;
+      const hasRatchet =
+        (r.chain_index !== null && r.chain_index !== undefined) ||
+        (r.ratchet_header !== null && r.ratchet_header !== undefined);
+      if (hasRatchet || r.edited_at) continue;
+      if (requireValidSignature && preVerifiedByIdx.get(idx) === false) continue;
+      const epoch = Number(r.epoch);
+      const cek = this.getChannelCek(channelId, epoch);
+      if (!cek) continue;
+      try {
+        const rowChannelId = String(r.channel_id ?? channelId).toLowerCase();
+        const msgId = String(r.id).toLowerCase();
+        const authorId = String(r.author_id).toLowerCase();
+        const replyToId = r.reply_to_id ? String(r.reply_to_id).toLowerCase() : null;
+        if (!rowChannelId || !msgId || !authorId) continue;
+        const nonce = b64Decode(String(r.nonce));
+        const ciphertext = b64Decode(String(r.ciphertext));
+        decItems.push({
+          cek,
+          channelId: rowChannelId,
+          objUuid: msgId,
+          authorId,
+          epoch,
+          nonce,
+          ciphertext,
+          replyToId,
+        });
+        decRowIndices.push(idx);
+      } catch {
+        // Malformed base64 falls through to decryptMessagePayload for strict error handling.
+      }
+    }
+    if (decItems.length > 0) {
+      try {
+        const decResults = await this.crypto.batchDecryptMessages(decItems);
+        for (let i = 0; i < decRowIndices.length; i++) {
+          const entry = decResults[i];
+          if (entry && entry.ok) {
+            preDecryptedByIdx.set(decRowIndices[i]!, entry.plaintext);
+          }
+        }
+      } catch (err) {
+        // Fall back cleanly to per-message decryptMessage.
+        preDecryptedByIdx.clear();
+        console.warn(
+          "batchDecryptMessages failed; falling back to per-message decryption:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
+
   for (let idx = 0; idx < liveRows.length; idx++) {
     const r = liveRows[idx]!;
     const epoch = Number(r.epoch);
@@ -1523,6 +1606,7 @@ export async function listMessagesPageImpl(this: PortableClientThis,
           knownCampfireHandles: options.knownCampfireHandles,
           localHomeDomain: options.localHomeDomain,
           preVerifiedSig: preVerifiedByIdx.get(idx),
+          preDecryptedPlaintext: preDecryptedByIdx.get(idx),
         }),
       );
     } catch (err) {
@@ -1694,7 +1778,7 @@ export async function applyTreekemCommitEventImpl(this: PortableClientThis,
     if (!senderDeviceId) continue;
     let senderKey = this.deviceKeyCache.get(senderDeviceId);
     if (!senderKey) {
-      const keys = await this.getChannelKeys(normCid, true);
+      const keys = await fetchChannelKeysRateLimited(this, normCid, true);
       senderKey = keys.find((k: any) => k.device_id.toLowerCase() === senderDeviceId);
     }
     if (!senderKey) continue;

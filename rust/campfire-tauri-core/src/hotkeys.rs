@@ -403,8 +403,11 @@ fn validate_distinct_bindings(
     Ok(())
 }
 
+type WakeFn = Box<dyn FnOnce() + Send>;
+
 struct StopGuard {
     flag: Arc<AtomicBool>,
+    wake: Option<WakeFn>,
     task: Option<tokio::task::JoinHandle<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -412,6 +415,9 @@ struct StopGuard {
 impl StopGuard {
     fn stop(&mut self) {
         self.flag.store(true, Ordering::SeqCst);
+        if let Some(wake) = self.wake.take() {
+            wake();
+        }
         if let Some(h) = self.task.take() {
             h.abort();
         }
@@ -448,6 +454,12 @@ impl HotkeyState {
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn emit_hotkey(app: &AppHandle, ev: HotkeyEventDto) {
+    use tauri::Manager;
+    if let Some(native_audio) = app.try_state::<crate::native_audio::NativeAudioEngineState>() {
+        native_audio
+            .ptt_gate()
+            .on_hotkey_event(&ev.action, ev.pressed);
+    }
     let _ = app.emit_to("main", HOTKEY_EVENT_NAME, ev);
 }
 
@@ -628,12 +640,20 @@ mod linux_backend {
         ptt: Option<Accelerator>,
         mute: Option<Accelerator>,
         stop_flag: Arc<AtomicBool>,
-    ) -> Result<std::thread::JoinHandle<()>, String> {
-        use std::ffi::c_void;
+    ) -> Result<(std::thread::JoinHandle<()>, WakeFn), String> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use x11_dl::{xinput2, xlib};
 
         let xlib = xlib::Xlib::open().map_err(|e| format!("libX11 unavailable: {e}"))?;
         let xi = xinput2::XInput2::open().map_err(|e| format!("libXi unavailable: {e}"))?;
+
+        let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_efd < 0 {
+            return Err("Failed creating X11 stop eventfd".to_string());
+        }
+        let stop_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_efd) });
+        let thread_stop_fd = Arc::clone(&stop_fd);
+        let wake_fd = Arc::clone(&stop_fd);
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -691,11 +711,14 @@ mod linux_backend {
                 (xlib.XFlush)(dpy);
                 let _ = ready_tx.send(Ok(()));
 
+                let x_fd = (xlib.XConnectionNumber)(dpy);
+                let stop_raw_fd = thread_stop_fd.as_raw_fd();
                 let start = Instant::now();
                 let mut matcher = HotkeyMatcher::new(ptt, mute, DEFAULT_DEBOUNCE_MS);
                 let mut mods = ModifierState::default();
 
                 while !stop_flag.load(Ordering::SeqCst) {
+                    // Always drain Xlib's userspace event queue before blocking in poll().
                     while (xlib.XPending)(dpy) > 0 {
                         let mut xev: xlib::XEvent = std::mem::zeroed();
                         (xlib.XNextEvent)(dpy, &mut xev);
@@ -750,15 +773,51 @@ mod linux_backend {
                             (xlib.XFreeEventData)(dpy, cookie);
                         }
                     }
-                    let _ = std::mem::size_of::<*const c_void>();
-                    std::thread::sleep(Duration::from_millis(10));
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: x_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: stop_raw_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let rc = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1);
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (fds[1].revents & libc::POLLIN) != 0 || stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
                 (xlib.XCloseDisplay)(dpy);
             })
             .map_err(|e| format!("Failed spawning X11 hotkey thread: {e}"))?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(handle),
+            Ok(Ok(())) => {
+                let wake: WakeFn = Box::new(move || {
+                    let one: u64 = 1;
+                    unsafe {
+                        let _ = libc::write(
+                            wake_fd.as_raw_fd(),
+                            &one as *const u64 as *const libc::c_void,
+                            std::mem::size_of::<u64>(),
+                        );
+                    }
+                });
+                Ok((handle, wake))
+            }
             Ok(Err(e)) => {
                 let _ = handle.join();
                 Err(e)
@@ -781,7 +840,7 @@ mod windows_backend {
         ptt: Option<Accelerator>,
         mute: Option<Accelerator>,
         stop_flag: Arc<AtomicBool>,
-    ) -> Result<std::thread::JoinHandle<()>, String> {
+    ) -> Result<(std::thread::JoinHandle<()>, WakeFn), String> {
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::Input::{
@@ -790,8 +849,8 @@ mod windows_backend {
             RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-            RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, WM_INPUT,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            PostMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WM_APP, WM_INPUT,
             WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
         };
 
@@ -825,7 +884,7 @@ mod windows_backend {
             }
         }
 
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<isize, String>>(1);
         let handle = std::thread::Builder::new()
             .name("campfire-win-hotkeys".into())
             .spawn(move || unsafe {
@@ -880,7 +939,7 @@ mod windows_backend {
                     let _ = ready_tx.send(Err("RegisterRawInputDevices failed".into()));
                     return;
                 }
-                let _ = ready_tx.send(Ok(()));
+                let _ = ready_tx.send(Ok(hwnd as isize));
 
                 let start = Instant::now();
                 let mut matcher = HotkeyMatcher::new(ptt, mute, DEFAULT_DEBOUNCE_MS);
@@ -888,8 +947,11 @@ mod windows_backend {
                 let mut msg: MSG = std::mem::zeroed();
 
                 while !stop_flag.load(Ordering::SeqCst) {
-                    while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
-                        if msg.message == WM_INPUT {
+                    let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                    if ret <= 0 || stop_flag.load(Ordering::SeqCst) || msg.message == WM_APP {
+                        break;
+                    }
+                    if msg.message == WM_INPUT {
                             let mut size: u32 = 0;
                             GetRawInputData(
                                 msg.lParam as HRAWINPUT,
@@ -974,10 +1036,8 @@ mod windows_backend {
                                 }
                             }
                         }
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
                 let remove_devs = [
                     RAWINPUTDEVICE {
@@ -1003,7 +1063,16 @@ mod windows_backend {
             .map_err(|e| format!("Failed spawning Windows hotkey thread: {e}"))?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(handle),
+            Ok(Ok(hwnd_raw)) => {
+                let wake: WakeFn = Box::new(move || {
+                    use windows_sys::Win32::Foundation::HWND;
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+                    unsafe {
+                        let _ = PostMessageW(hwnd_raw as HWND, WM_APP, 0, 0);
+                    }
+                });
+                Ok((handle, wake))
+            }
             Ok(Err(e)) => {
                 let _ = handle.join();
                 Err(e)
@@ -1183,9 +1252,14 @@ mod macos_backend {
     const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+    }
+
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
-        fn AXIsProcessTrusted() -> u8;
         fn CGEventTapCreate(
             tap: u32,
             place: u32,
@@ -1311,10 +1385,13 @@ mod macos_backend {
         mute: Option<Accelerator>,
         stop_flag: Arc<AtomicBool>,
     ) -> Result<std::thread::JoinHandle<()>, String> {
-        if unsafe { AXIsProcessTrusted() } == 0 {
+        if !unsafe { CGPreflightListenEventAccess() } {
+            unsafe {
+                let _ = CGRequestListenEventAccess();
+            }
             return Err(
-                "macOS Accessibility permission is required for global hotkeys. \
-                 Grant access in System Settings -> Privacy & Security -> Accessibility, \
+                "macOS Input Monitoring permission is required for global hotkeys. \
+                 Grant access in System Settings -> Privacy & Security -> Input Monitoring, \
                  then try again."
                     .to_string(),
             );
@@ -1354,7 +1431,7 @@ mod macos_backend {
                 );
                 if tap.is_null() {
                     let _ = ready_tx.send(Err(
-                        "Failed to create macOS CGEventTap; ensure Accessibility permission is enabled in System Settings -> Privacy & Security -> Accessibility".into(),
+                        "Failed to create macOS CGEventTap; ensure Input Monitoring permission is enabled in System Settings -> Privacy & Security -> Input Monitoring".into(),
                     ));
                     return;
                 }
@@ -1470,6 +1547,7 @@ pub async fn hotkeys_configure(
     };
     let mut task_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut thread_handle: Option<std::thread::JoinHandle<()>> = None;
+    let mut wake_fn: Option<WakeFn> = None;
 
     #[cfg(target_os = "linux")]
     {
@@ -1495,11 +1573,12 @@ pub async fn hotkeys_configure(
         }
         if !status.active && std::env::var_os("DISPLAY").is_some() {
             match linux_backend::start_x11_xinput2(app, ptt_acc, mute_acc, Arc::clone(&stop_flag)) {
-                Ok(th) => {
+                Ok((th, wake)) => {
                     status.backend = "x11-xinput2".to_string();
                     status.active = true;
                     status.error = None;
                     thread_handle = Some(th);
+                    wake_fn = Some(wake);
                 }
                 Err(e) => {
                     status.error = Some(match last_err {
@@ -1518,10 +1597,11 @@ pub async fn hotkeys_configure(
     #[cfg(target_os = "windows")]
     {
         match windows_backend::start_raw_input(app, ptt_acc, mute_acc, Arc::clone(&stop_flag)) {
-            Ok(th) => {
+            Ok((th, wake)) => {
                 status.backend = "windows-rawinput".to_string();
                 status.active = true;
                 thread_handle = Some(th);
+                wake_fn = Some(wake);
             }
             Err(e) => {
                 status.error = Some(e);
@@ -1553,6 +1633,7 @@ pub async fn hotkeys_configure(
     if status.active {
         inner.guard = Some(StopGuard {
             flag: stop_flag,
+            wake: wake_fn,
             task: task_handle,
             thread: thread_handle,
         });
@@ -1733,6 +1814,7 @@ mod tests {
             inner.status.active = true;
             inner.guard = Some(StopGuard {
                 flag: Arc::clone(&flag),
+                wake: None,
                 task: None,
                 thread: Some(th),
             });

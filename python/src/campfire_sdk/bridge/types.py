@@ -18,8 +18,28 @@ DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024  # 10 MiB
 MAX_CONFIG_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MiB
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _FORBIDDEN_JSON_SECRET_KEYS = frozenset(
-    {"bot_token", "access_token", "password", "hs_token", "as_token", "client_secret"}
+    {
+        "bot_token",
+        "access_token",
+        "password",
+        "hs_token",
+        "as_token",
+        "client_secret",
+        "secret",
+        "token",
+        "sig_priv_b64",
+        "kem_priv_b64",
+        "private_key",
+    }
 )
+
+
+def _require_bool(val: Any, field_name: str, default: bool) -> bool:
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ValueError(f"{field_name} must be a boolean")
+    return val
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +126,8 @@ class BridgeConfig:
     def __post_init__(self) -> None:
         parsed = urlsplit(self.campfire_url)
         host = (parsed.hostname or "").lower()
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("campfire_url must not contain embedded credentials")
         if parsed.scheme not in ("https", "http") or not host:
             raise ValueError(f"Invalid campfire_url: {self.campfire_url!r}")
         if parsed.scheme == "http" and host not in _LOOPBACK_HOSTS:
@@ -133,12 +155,13 @@ class BridgeConfig:
                 )
             cid = m.campfire_channel_id.strip().lower()
             rid = m.external_room_id.strip()
+            rid_key = rid.lower() if net in ("irc", "xmpp") else rid
             if cid in seen_channels:
                 raise ValueError(f"Duplicate campfire_channel_id in mappings: {cid}")
-            if (net, rid) in seen_rooms:
+            if (net, rid_key) in seen_rooms:
                 raise ValueError(f"Duplicate external_room_id in mappings: {rid}")
             seen_channels.add(cid)
-            seen_rooms.add((net, rid))
+            seen_rooms.add((net, rid_key))
 
     def resolve_bot_token(self) -> str | None:
         val = os.environ.get(self.bot_token_env)
@@ -203,7 +226,9 @@ def load_bridge_config(path: str | Path) -> BridgeConfig:
                 campfire_channel_id=cid.strip(),
                 external_room_id=rid.strip(),
                 network=m_net if isinstance(m_net, str) else None,  # type: ignore[arg-type]
-                relay_attachments=bool(entry.get("relay_attachments", True)),
+                relay_attachments=_require_bool(
+                    entry.get("relay_attachments"), "mapping.relay_attachments", True
+                ),
             )
         )
 
@@ -225,6 +250,10 @@ def load_bridge_config(path: str | Path) -> BridgeConfig:
     if raw_secret_env is not None and not isinstance(raw_secret_env, str):
         raise ValueError("secret_env must be a string or null")
 
+    raw_max_att = data.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES)
+    if isinstance(raw_max_att, bool) or not isinstance(raw_max_att, int):
+        raise ValueError("max_attachment_bytes must be an integer")
+
     return BridgeConfig(
         campfire_url=campfire_url.strip(),
         network=network.strip(),  # type: ignore[arg-type]
@@ -235,8 +264,16 @@ def load_bridge_config(path: str | Path) -> BridgeConfig:
         secret_env=raw_secret_env.strip() if isinstance(raw_secret_env, str) else None,
         known_campfire_handles=tuple(raw_known),
         local_home_domain=raw_home.strip() if isinstance(raw_home, str) else None,
-        max_attachment_bytes=int(data.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES)),
-        allow_private_attachment_urls=bool(data.get("allow_private_attachment_urls", False)),
-        strict_allowlist=bool(data.get("strict_allowlist", True)),
+        max_attachment_bytes=raw_max_att,
+        allow_private_attachment_urls=_require_bool(
+            data.get("allow_private_attachment_urls"),
+            "allow_private_attachment_urls",
+            False,
+        ),
+        strict_allowlist=_require_bool(
+            data.get("strict_allowlist"),
+            "strict_allowlist",
+            True,
+        ),
         adapter_options=dict(raw_adapter),
     )

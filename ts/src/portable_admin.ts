@@ -408,6 +408,17 @@ export function updateAdminFederationSettings(
     federation_enabled?: boolean;
     dm_federation_policy?: string;
     allow_contact_card_dms?: boolean;
+    default_federation_discoverability?: string;
+    allow_nexus_domain_fallback?: boolean;
+    federation_posture?: "isolated" | "peered_cards" | "constellation" | "open";
+    min_constellation_domain_age_hours?: number;
+    s2s_intro_pow_difficulty_bits?: number;
+    s2s_intro_pow_mode?: "fixed" | "auto";
+    s2s_cold_intro_origin_limit_per_hour?: number;
+    s2s_cold_intro_sender_limit_per_hour?: number;
+    max_pending_inbound_requests_per_origin?: number;
+    spam_circuit_breaker_unique_users?: number;
+    spam_circuit_breaker_cooldown_days?: number;
   },
 ): Promise<Record<string, any>> {
   return ctx.requestJson<Record<string, any>>("PATCH", "/api/v1/admin/federation/settings", {
@@ -428,7 +439,9 @@ export function addConstellationHub(
     send_telemetry?: boolean;
     list_publicly?: boolean;
     enable_constellation_dms?: boolean;
+    trust_hop1_vouchers?: boolean;
     bootstrap?: boolean;
+    invite_token?: string;
   },
 ): Promise<Record<string, any>> {
   return ctx.requestJson<Record<string, any>>("POST", "/api/v1/admin/constellations", {
@@ -443,6 +456,8 @@ export function updateConstellationHub(
     send_telemetry?: boolean;
     list_publicly?: boolean;
     enable_constellation_dms?: boolean;
+    trust_hop1_vouchers?: boolean;
+    invite_token?: string;
   },
 ): Promise<Record<string, any>> {
   return ctx.requestJson<Record<string, any>>(
@@ -552,12 +567,30 @@ export function listFederationDomainRules(
 export function upsertFederationDomainRule(
   ctx: PortableDomainContext,
   domain: string,
-  payload: { rule: string; reason?: string | null },
+  payload: { rule: string; reason?: string | null; expires_in_days?: number | null },
 ): Promise<Record<string, any>> {
   return ctx.requestJson<Record<string, any>>(
     "PUT",
     `/api/v1/admin/federation/domain-rules/${encodeURIComponent(domain)}`,
     { body: { ...payload } },
+  );
+}
+
+export function listFederationSpamSignals(
+  ctx: PortableDomainContext,
+): Promise<Record<string, any>[]> {
+  return ctx.requestJson<Record<string, any>[]>("GET", "/api/v1/admin/federation/spam-signals");
+}
+
+export function reportSpamDomainToNexus(
+  ctx: PortableDomainContext,
+  domain: string,
+  payload: { reason?: string; details?: string; nexus_url?: string } = {},
+): Promise<Record<string, any>> {
+  return ctx.requestJson<Record<string, any>>(
+    "POST",
+    `/api/v1/admin/federation/spam-signals/${encodeURIComponent(domain)}/report-nexus`,
+    { body: { reason: payload.reason ?? "spam", details: payload.details ?? "", ...(payload.nexus_url ? { nexus_url: payload.nexus_url } : {}) } },
   );
 }
 

@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import os
 import posixpath
 import re
 import stat
+import zlib
 import struct
 import sys
 import tempfile
@@ -62,9 +65,19 @@ ZIP64_EOCD_SIG = struct.pack("<I", 0x06064B50)  # b"PK\x06\x06"
 ZIP64_LOCATOR_SIG = struct.pack("<I", 0x07064B50)  # b"PK\x06\x07"
 ZIP64_EXTRA_TAG = 0x0001
 
-SCENE_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+SCENE_ID_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z")
+PLAYLIST_RESOURCE_PATH_RE = re.compile(r"\Ares://assets/audio/music/[a-z0-9_]{1,64}\.ogg\Z")
+MAX_AUDIO_PLAYLIST_ITEMS = 64
+MAX_ZIP_COMPRESSION_RATIO = 100
+ZIP_RATIO_CHECK_MIN_BYTES = 64 * 1024
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {val!r} is forbidden")
+
+def _strict_json_loads(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_json_constant)
 
 VALID_RENDERERS = frozenset({"3d", "2d"})
 MIN_OCCUPANTS = 2
@@ -382,7 +395,7 @@ def validate_manifest_data(
         )
 
     scene_id = manifest.get("scene_id")
-    if not isinstance(scene_id, str) or not SCENE_ID_RE.match(scene_id):
+    if not isinstance(scene_id, str) or not SCENE_ID_RE.fullmatch(scene_id):
         errors.append(
             f"manifest.json 'scene_id' must match ^[a-z0-9_]{{1,64}}$, got {scene_id!r}."
         )
@@ -418,6 +431,34 @@ def validate_manifest_data(
 
     audio = manifest.get("audio")
     if isinstance(audio, dict):
+        default_track = audio.get("default_track_id")
+        if default_track not in (None, "") and (
+            not isinstance(default_track, str) or not SCENE_ID_RE.fullmatch(default_track)
+        ):
+            errors.append(
+                f"manifest.json audio.default_track_id must match ^[a-z0-9_]{{1,64}}$, got {default_track!r}."
+            )
+        playlist = audio.get("playlist")
+        if playlist is not None:
+            if not isinstance(playlist, list):
+                errors.append("manifest.json audio.playlist must be a JSON array.")
+            elif len(playlist) > MAX_AUDIO_PLAYLIST_ITEMS:
+                errors.append(
+                    f"manifest.json audio.playlist has {len(playlist)} entries, "
+                    f"exceeding cap of {MAX_AUDIO_PLAYLIST_ITEMS}."
+                )
+            else:
+                for idx, entry in enumerate(playlist):
+                    if not isinstance(entry, dict):
+                        errors.append(f"manifest.json audio.playlist[{idx}] must be an object.")
+                        continue
+                    rpath = entry.get("resource_path")
+                    if rpath not in (None, "") and (
+                        not isinstance(rpath, str) or not PLAYLIST_RESOURCE_PATH_RE.fullmatch(rpath)
+                    ):
+                        errors.append(
+                            f"manifest.json audio.playlist[{idx}].resource_path is disallowed: {rpath!r}."
+                        )
         emitters = audio.get("ambient_emitters")
         if isinstance(emitters, list) and len(emitters) > MAX_AMBIENT_EMITTERS_WARN:
             warnings.append(
@@ -580,10 +621,14 @@ def _validate_glb_scene_graph(
 
     # Iterative 3-color DFS for cycle & max-depth checks across all nodes
     # (0 = unvisited, 1 = visiting, 2 = visited).
+    # Order roots first so reverse-indexed chains cannot mask true depth.
+    has_parent = {kid for kids in children_map for kid in kids}
+    unrooted = [i for i in range(node_count) if i not in seen_roots and i not in has_parent]
+    remaining = [i for i in range(node_count) if i not in seen_roots and i in has_parent]
     color = [0] * node_count
     cycle_reported = False
     depth_reported = False
-    traversal_order = list(scene_roots) + [i for i in range(node_count) if i not in seen_roots]
+    traversal_order = list(scene_roots) + unrooted + remaining
     for start in traversal_order:
         if color[start] != 0:
             continue
@@ -624,7 +669,7 @@ def _validate_glb_scene_graph(
     # Recursive-equivalent iterative instanced node & triangle summation from scenes[*].nodes
     instanced_nodes = 0
     instanced_tris = 0
-    if scenes_raw and topology_ok:
+    if scene_roots and topology_ok:
         walk_stack: list[tuple[int, int]] = [(r, 1) for r in reversed(scene_roots)]
         while walk_stack:
             cur, depth = walk_stack.pop()
@@ -647,7 +692,7 @@ def _validate_glb_scene_graph(
                 instanced_tris += mesh_tris[m_idx]
             for kid in reversed(children_map[cur]):
                 walk_stack.append((kid, depth + 1))
-    elif not scenes_raw:
+    elif not scene_roots:
         # Fallback for minimal GLBs omitting scenes or with an empty scenes array:
         # sum mesh triangles across flat node_mesh_idx entries so instanced mesh refs
         # still count toward the triangle budget.
@@ -736,8 +781,8 @@ def validate_glb_bytes(
         return stats
 
     try:
-        gltf = json.loads(json_chunk.rstrip(b"\x00 ").decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        gltf = _strict_json_loads(json_chunk.rstrip(b"\x00 ").decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         errors.append(f"{path}: Invalid GLB JSON chunk: {exc}")
         return stats
 
@@ -878,14 +923,21 @@ def validate_glb_bytes(
 # ---------------------------------------------------------------------------
 
 
-def _count_tmj_layers(layers: list[Any]) -> int:
+def _count_tmj_layers(layers: list[Any], cap: int = TILED_MAX_LAYERS) -> int:
     count = 0
-    for layer in layers:
-        count += 1
-        if isinstance(layer, dict):
-            sublayers = layer.get("layers")
-            if isinstance(sublayers, list):
-                count += _count_tmj_layers(sublayers)
+    stack: list[Any] = [layers]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, list):
+            continue
+        for layer in cur:
+            count += 1
+            if count > cap:
+                return count
+            if isinstance(layer, dict):
+                sublayers = layer.get("layers")
+                if isinstance(sublayers, list):
+                    stack.append(sublayers)
     return count
 
 
@@ -901,8 +953,8 @@ def _resolve_tmj_image_path(
     if raw_image_uri.startswith("/"):
         errors.append(f"{label}: Image URI must not be absolute: {raw_image_uri!r}.")
         return None
-    if WINDOWS_DRIVE_RE.match(raw_image_uri) or URI_SCHEME_RE.match(raw_image_uri):
-        errors.append(f"{label}: Image URI must not use external scheme/drive: {raw_image_uri!r}.")
+    if ":" in raw_image_uri or WINDOWS_DRIVE_RE.match(raw_image_uri) or URI_SCHEME_RE.match(raw_image_uri):
+        errors.append(f"{label}: Image URI must not use external scheme/drive/colon: {raw_image_uri!r}.")
         return None
 
     base_dir = posixpath.dirname(tmj_path)
@@ -939,8 +991,8 @@ def validate_tmj_bytes(
     stats = TmjStats(path=path)
 
     try:
-        tmj = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        tmj = _strict_json_loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         errors.append(f"{path}: Invalid Tiled .tmj JSON: {exc}")
         return stats
 
@@ -1077,24 +1129,6 @@ def validate_tmj_bytes(
 # ---------------------------------------------------------------------------
 
 
-def _read_entry_bounded(
-    zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int
-) -> tuple[bytes | None, str | None]:
-    """Read a ZIP member with a hard streaming byte limit (zip-bomb protection)."""
-    chunks: list[bytes] = []
-    total = 0
-    with zf.open(info, "r") as stream:
-        while True:
-            buf = stream.read(min(65536, max_bytes + 1 - total))
-            if not buf:
-                break
-            total += len(buf)
-            if total > max_bytes:
-                return None, f"exceeds uncompressed limit of {max_bytes} bytes while reading."
-            chunks.append(buf)
-    return b"".join(chunks), None
-
-
 def _has_zip64_extra_field(extra: bytes) -> bool:
     """Return True if a ZIP extra-field buffer contains the ZIP64 tag (0x0001)."""
     pos = 0
@@ -1110,71 +1144,138 @@ def _has_zip64_extra_field(extra: bytes) -> bool:
     return False
 
 
-def _detect_zip64_eocd_errors(path: Path) -> list[str]:
-    """Reject ZIP64 EOCD64 records/locators (0x06064b50/0x07064b50) before opening zipfile."""
+def _read_entry_bounded_raw(
+    archive_bytes: bytes, info: zipfile.ZipInfo, max_bytes: int
+) -> tuple[bytes | None, tuple[int, int] | None, str | None]:
+    """Validate LFH/CD consistency and decompress ZIP member with a hard streaming byte cap."""
+    off = info.header_offset
+    if off < 0 or off + 30 > len(archive_bytes):
+        return None, None, "has invalid local header offset."
+    if archive_bytes[off : off + 4] != ZIP_LFH_SIG:
+        return None, None, "is missing local file header signature."
+    (
+        _ver,
+        lfh_flags,
+        lfh_method,
+        _mod_time,
+        _mod_date,
+        lfh_crc,
+        lfh_comp_size,
+        lfh_file_size,
+        lfh_name_len,
+        lfh_extra_len,
+    ) = struct.unpack("<HHHHHIIIHH", archive_bytes[off + 4 : off + 30])
+    name_start = off + 30
+    extra_start = name_start + lfh_name_len
+    data_start = extra_start + lfh_extra_len
+    if data_start > len(archive_bytes):
+        return None, None, "has truncated local file header."
+    lfh_name = archive_bytes[name_start:extra_start]
+    lfh_extra = archive_bytes[extra_start:data_start]
+    if _has_zip64_extra_field(info.extra) or _has_zip64_extra_field(lfh_extra):
+        return None, None, "contains disallowed ZIP64 extra field (0x0001)."
+    if (
+        info.file_size == 0xFFFFFFFF
+        or info.compress_size == 0xFFFFFFFF
+        or lfh_file_size == 0xFFFFFFFF
+        or lfh_comp_size == 0xFFFFFFFF
+        or info.header_offset == 0xFFFFFFFF
+    ):
+        return None, None, "uses disallowed ZIP64 size/offset sentinel."
+    if (lfh_flags & 0x0001) or (info.flag_bits & 0x0001):
+        return None, None, "is encrypted (unsupported)."
+    if (lfh_flags & 0x0060) or (info.flag_bits & 0x0060):
+        return None, None, "uses unsupported ZIP flag bits."
+    if lfh_method != info.compress_type or lfh_flags != info.flag_bits:
+        return None, None, "has LFH/CD metadata mismatch."
+    if not (lfh_flags & 0x0008):
+        if lfh_crc != info.CRC or lfh_comp_size != info.compress_size or lfh_file_size != info.file_size:
+            return None, None, "has LFH/CD size or CRC mismatch."
+    try:
+        lfh_name_str = lfh_name.decode("utf-8" if (lfh_flags & 0x0800) else "cp437")
+    except UnicodeDecodeError:
+        return None, None, "has invalid filename encoding in local header."
+    if lfh_name_str != info.filename or "\x00" in lfh_name_str:
+        return None, None, "has LFH/CD filename mismatch."
+    if info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size:
+        return None, None, "has STORED compress_size != file_size."
+    data_end = data_start + info.compress_size
+    if data_end > len(archive_bytes):
+        return None, None, "has truncated payload."
+    comp = archive_bytes[data_start:data_end]
+    if info.compress_type == zipfile.ZIP_STORED:
+        data = comp
+        if len(data) > max_bytes:
+            return None, None, f"exceeds uncompressed limit of {max_bytes} bytes."
+    else:
+        try:
+            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+            data = decomp.decompress(comp, max_bytes + 1)
+            if len(data) <= max_bytes and not decomp.eof:
+                data += decomp.flush(max_bytes + 1 - len(data))
+        except zlib.error as exc:
+            return None, None, f"has corrupt DEFLATE stream: {exc}"
+        if len(data) > max_bytes:
+            return None, None, f"exceeds uncompressed limit of {max_bytes} bytes while reading."
+        if not decomp.eof or decomp.unconsumed_tail:
+            return None, None, "has incomplete or oversized DEFLATE stream."
+    if len(data) != info.file_size:
+        return None, None, "has decompressed size mismatch vs header."
+    if (zlib.crc32(data) & 0xFFFFFFFF) != (info.CRC & 0xFFFFFFFF):
+        return None, None, "failed CRC-32 check."
+    if (
+        len(data) > ZIP_RATIO_CHECK_MIN_BYTES
+        and (len(data) > max(1, info.compress_size) * MAX_ZIP_COMPRESSION_RATIO)
+    ):
+        return None, None, f"exceeds max compression ratio ({MAX_ZIP_COMPRESSION_RATIO}:1)."
+    return data, (off, data_end), None
+
+
+def _detect_zip64_eocd_errors_bytes(archive_bytes: bytes) -> list[str]:
+    """Reject ZIP64 EOCD64 records/locators, multi-disk, and trailing bytes in memory."""
     errors: list[str] = []
-    file_size = path.stat().st_size
+    file_size = len(archive_bytes)
     if file_size < 22:
+        errors.append("Archive is too small to be a valid ZIP file.")
         return errors
     tail_len = min(file_size, 65557 + 128)
-    with open(path, "rb") as fh:
-        fh.seek(file_size - tail_len)
-        tail = fh.read(tail_len)
+    tail_start = file_size - tail_len
+    tail = archive_bytes[tail_start:]
 
-        eocd_rel = tail.rfind(ZIP_EOCD_SIG)
-        if eocd_rel < 0:
-            return errors
-        eocd_abs = file_size - tail_len + eocd_rel
-        if eocd_rel + 22 <= len(tail):
-            cd_size, cd_offset = struct.unpack("<II", tail[eocd_rel + 12 : eocd_rel + 20])
-            if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
-                errors.append("Archive uses disallowed ZIP64 EOCD sentinel values.")
-            if cd_offset != 0xFFFFFFFF and cd_size != 0xFFFFFFFF:
-                post_cd_start = cd_offset + cd_size
-                if 0 <= post_cd_start <= eocd_abs:
-                    fh.seek(post_cd_start)
-                    post_cd = fh.read(file_size - post_cd_start)
-                    if ZIP64_EOCD_SIG in post_cd:
-                        errors.append(
-                            "Archive contains disallowed ZIP64 EOCD record (0x06064b50)."
-                        )
-                    if ZIP64_LOCATOR_SIG in post_cd:
-                        errors.append(
-                            "Archive contains disallowed ZIP64 EOCD locator (0x07064b50)."
-                        )
-        if eocd_rel >= 20 and tail[eocd_rel - 20 : eocd_rel - 16] == ZIP64_LOCATOR_SIG:
-            msg = "Archive contains disallowed ZIP64 EOCD locator (0x07064b50)."
-            if msg not in errors:
-                errors.append(msg)
-    return errors
-
-
-def _detect_zip64_entry_errors(path: Path, infos: list[zipfile.ZipInfo]) -> list[str]:
-    """Reject ZIP64 size sentinels and extra-field tag 0x0001 in CD and local file headers."""
-    errors: list[str] = []
-    with open(path, "rb") as fh:
-        for info in infos:
-            if info.file_size == 0xFFFFFFFF or info.compress_size == 0xFFFFFFFF:
-                errors.append(f"Entry {info.filename!r} uses disallowed ZIP64 size sentinel.")
-            if _has_zip64_extra_field(info.extra):
-                errors.append(
-                    f"Entry {info.filename!r} contains disallowed ZIP64 extra field (0x0001)."
-                )
-            # Also inspect the Local File Header extra field for tag 0x0001
-            fh.seek(info.header_offset)
-            lfh = fh.read(30)
-            if len(lfh) == 30 and lfh[:4] == ZIP_LFH_SIG:
-                lfh_name_len, lfh_extra_len = struct.unpack("<HH", lfh[26:30])
-                if lfh_extra_len > 0:
-                    fh.seek(info.header_offset + 30 + lfh_name_len)
-                    lfh_extra = fh.read(lfh_extra_len)
-                    if _has_zip64_extra_field(lfh_extra):
-                        msg = (
-                            f"Entry {info.filename!r} contains disallowed ZIP64 extra field "
-                            f"(0x0001) in local header."
-                        )
-                        if msg not in errors:
-                            errors.append(msg)
+    eocd_rel = tail.rfind(ZIP_EOCD_SIG)
+    if eocd_rel < 0:
+        errors.append("Archive is missing ZIP End of Central Directory record.")
+        return errors
+    eocd_abs = tail_start + eocd_rel
+    if eocd_rel + 22 > len(tail):
+        errors.append("Archive has truncated ZIP EOCD record.")
+        return errors
+    disk_no, cd_disk, disk_entries, total_entries, cd_size, cd_offset, comment_len = struct.unpack(
+        "<HHHHIIH", tail[eocd_rel + 4 : eocd_rel + 22]
+    )
+    if disk_no != 0 or cd_disk != 0 or disk_entries != total_entries:
+        errors.append("Multi-disk ZIP archives are disallowed.")
+    if (
+        total_entries == 0xFFFF
+        or disk_entries == 0xFFFF
+        or cd_size == 0xFFFFFFFF
+        or cd_offset == 0xFFFFFFFF
+    ):
+        errors.append("Archive uses disallowed ZIP64 EOCD sentinel values.")
+    if eocd_abs + 22 + comment_len != file_size:
+        errors.append("Archive contains unexpected trailing bytes after EOCD record.")
+    if cd_offset != 0xFFFFFFFF and cd_size != 0xFFFFFFFF:
+        post_cd_start = cd_offset + cd_size
+        if 0 <= post_cd_start <= eocd_abs:
+            post_cd = archive_bytes[post_cd_start:file_size]
+            if ZIP64_EOCD_SIG in post_cd:
+                errors.append("Archive contains disallowed ZIP64 EOCD record (0x06064b50).")
+            if ZIP64_LOCATOR_SIG in post_cd:
+                errors.append("Archive contains disallowed ZIP64 EOCD locator (0x07064b50).")
+    if eocd_rel >= 20 and tail[eocd_rel - 20 : eocd_rel - 16] == ZIP64_LOCATOR_SIG:
+        msg = "Archive contains disallowed ZIP64 EOCD locator (0x07064b50)."
+        if msg not in errors:
+            errors.append(msg)
     return errors
 
 
@@ -1183,42 +1284,43 @@ def validate_cfroom(path: str | Path) -> ValidationReport:
     p = Path(path)
     report = ValidationReport(path=str(p))
 
-    if not p.is_file():
-        report.errors.append(f"File not found: {p}")
+    try:
+        with open(p, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                report.errors.append(f"File not found or not a regular file: {p}")
+                return report
+            archive_bytes = fh.read(MAX_COMPRESSED_BYTES + 1)
+    except OSError as exc:
+        report.errors.append(f"File not found: {p} ({exc})")
         return report
 
-    report.compressed_bytes = p.stat().st_size
-    report.sha384 = compute_sha384(p)
-
+    report.compressed_bytes = len(archive_bytes)
     if report.compressed_bytes > MAX_COMPRESSED_BYTES:
         report.errors.append(
-            f"Archive compressed size {report.compressed_bytes} bytes exceeds "
-            f"cap of {MAX_COMPRESSED_BYTES} bytes (32 MiB)."
+            f"Archive compressed size exceeds cap of {MAX_COMPRESSED_BYTES} bytes (32 MiB)."
         )
         return report
+    report.sha384 = hashlib.sha384(archive_bytes).hexdigest()
 
-    zip64_eocd_errors = _detect_zip64_eocd_errors(p)
+    zip64_eocd_errors = _detect_zip64_eocd_errors_bytes(archive_bytes)
     if zip64_eocd_errors:
         report.errors.extend(zip64_eocd_errors)
         return report
 
     try:
-        zf_ctx = zipfile.ZipFile(p, "r")
-    except (zipfile.BadZipFile, OSError) as exc:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(archive_bytes), "r")
+    except (zipfile.BadZipFile, UnicodeDecodeError, NotImplementedError, ValueError, OSError) as exc:
         report.errors.append(f"Invalid ZIP archive: {exc}")
         return report
 
     entries_data: dict[str, bytes] = {}
     seen_lower: dict[str, str] = {}
+    spans: list[tuple[int, int]] = []
     total_uncompressed = 0
 
     with zf_ctx as zf:
         infos = zf.infolist()
-        zip64_entry_errors = _detect_zip64_entry_errors(p, infos)
-        if zip64_entry_errors:
-            report.errors.extend(zip64_entry_errors)
-            return report
-
         if len(infos) > MAX_ENTRIES:
             report.errors.append(
                 f"Archive entry count {len(infos)} exceeds cap of {MAX_ENTRIES}."
@@ -1226,6 +1328,12 @@ def validate_cfroom(path: str | Path) -> ValidationReport:
             return report
 
         for info in infos:
+            if info.filename != info.orig_filename:
+                report.errors.append(
+                    f"Archive entry filename mismatch/spoofing detected: {info.orig_filename!r}."
+                )
+                continue
+
             if _is_symlink_info(info):
                 report.errors.append(f"Archive contains forbidden symlink: {info.filename!r}.")
                 continue
@@ -1236,16 +1344,24 @@ def validate_cfroom(path: str | Path) -> ValidationReport:
                 )
                 continue
 
-            norm, path_err = validate_entry_path(info.filename)
+            norm, path_err = validate_entry_path(info.orig_filename)
             if path_err is not None or norm is None:
-                report.errors.append(path_err or f"Invalid path: {info.filename!r}")
+                report.errors.append(path_err or f"Invalid path: {info.orig_filename!r}")
                 continue
 
-            # Skip benign explicit directory entries after checking symlink/traversal
+            # Reject dir/file collisions and non-empty directory entries.
+            low = norm.lower().rstrip("/")
             if norm.endswith("/"):
+                if info.file_size != 0 or info.compress_size != 0:
+                    report.errors.append(f"Directory entry {norm!r} must be empty.")
+                elif low in seen_lower:
+                    report.errors.append(
+                        f"Duplicate normalized archive path: {norm!r} (conflicts with {seen_lower[low]!r})."
+                    )
+                else:
+                    seen_lower[low] = norm
                 continue
 
-            low = norm.lower()
             if low in seen_lower:
                 report.errors.append(
                     f"Duplicate normalized archive path: {norm!r} (conflicts with "
@@ -1276,15 +1392,15 @@ def validate_cfroom(path: str | Path) -> ValidationReport:
                 continue
 
             read_limit = min(MAX_SINGLE_ENTRY_BYTES, remaining_budget)
-            try:
-                data, read_err = _read_entry_bounded(zf, info, read_limit)
-            except (zipfile.BadZipFile, RuntimeError, OSError, EOFError) as exc:
-                report.errors.append(f"Failed to read entry {norm!r}: {exc}")
-                continue
-
-            if read_err is not None or data is None:
+            data, span, read_err = _read_entry_bounded_raw(archive_bytes, info, read_limit)
+            if read_err is not None or data is None or span is None:
                 report.errors.append(f"Entry {norm!r} {read_err}")
                 continue
+            overlap = any(span[0] < pe and ps < span[1] for ps, pe in spans)
+            if overlap:
+                report.errors.append(f"Entry {norm!r} overlaps another archive entry.")
+                continue
+            spans.append(span)
 
             total_uncompressed += len(data)
             entries_data[norm] = data
@@ -1298,37 +1414,67 @@ def validate_cfroom(path: str | Path) -> ValidationReport:
         report.errors.append("Missing required root file 'manifest.json'.")
     else:
         try:
-            raw_manifest = json.loads(entries_data["manifest.json"].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raw_manifest = _strict_json_loads(entries_data["manifest.json"].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             report.errors.append(f"manifest.json is not valid UTF-8 JSON: {exc}")
         else:
             report.manifest = validate_manifest_data(
                 raw_manifest, report.errors, report.warnings
             )
 
-    # Validate GLB files
+    # Validate GLB files and aggregate budgets
     glb_paths = [p_name for p_name in report.entries if p_name.lower().endswith(".glb")]
+    total_glb_tris = 0
+    total_glb_vram = 0
     for gpath in glb_paths:
-        report.glb_stats.append(
-            validate_glb_bytes(entries_data[gpath], gpath, report.errors, report.warnings)
+        gs = validate_glb_bytes(entries_data[gpath], gpath, report.errors, report.warnings)
+        total_glb_tris += gs.triangles
+        total_glb_vram += gs.vram_bytes
+        report.glb_stats.append(gs)
+    if len(glb_paths) > 1 and total_glb_tris > GLB_MAX_TRIANGLES:
+        report.errors.append(
+            f"Aggregate GLB triangle count ({total_glb_tris}) exceeds cap of {GLB_MAX_TRIANGLES}."
+        )
+    if len(glb_paths) > 1 and total_glb_vram > GLB_MAX_VRAM_BYTES:
+        report.errors.append(
+            f"Aggregate GLB VRAM ({total_glb_vram} bytes) exceeds cap of {GLB_MAX_VRAM_BYTES} bytes."
         )
 
-    # Validate Tiled .tmj files
+    # Validate Tiled .tmj files and aggregate VRAM budget
     tmj_paths = [p_name for p_name in report.entries if p_name.lower().endswith(".tmj")]
+    total_tmj_vram = 0
     for tpath in tmj_paths:
-        report.tmj_stats.append(
-            validate_tmj_bytes(
-                entries_data[tpath], tpath, entries_data, report.errors, report.warnings
-            )
+        ts = validate_tmj_bytes(
+            entries_data[tpath], tpath, entries_data, report.errors, report.warnings
         )
+        total_tmj_vram += ts.vram_bytes
+        report.tmj_stats.append(ts)
+    if len(tmj_paths) > 1 and total_tmj_vram > TILED_MAX_VRAM_BYTES:
+        report.errors.append(
+            f"Aggregate Tiled VRAM ({total_tmj_vram} bytes) exceeds cap of {TILED_MAX_VRAM_BYTES} bytes."
+        )
+
+    # Validate standalone PNG / WebP entries (e.g. preview.png)
+    for ipath in report.entries:
+        low_i = ipath.lower()
+        if not (low_i.endswith(".png") or low_i.endswith(".webp")):
+            continue
+        blob = entries_data[ipath]
+        dims = parse_png_dimensions(blob) if low_i.endswith(".png") else parse_webp_dimensions(blob)
+        if dims is None:
+            report.errors.append(f"{ipath}: Invalid or mismatched image file format.")
+        elif dims[0] <= 0 or dims[1] <= 0 or dims[0] > MAX_IMAGE_DIMENSION or dims[1] > MAX_IMAGE_DIMENSION:
+            report.errors.append(
+                f"{ipath}: Image dimensions {dims[0]}x{dims[1]} exceed cap of {MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION}."
+            )
 
     # Validate other JSON files are syntactically valid UTF-8 JSON
     for jpath in report.entries:
         if jpath == "manifest.json" or not jpath.lower().endswith(".json"):
             continue
         try:
-            json.loads(entries_data[jpath].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _strict_json_loads(entries_data[jpath].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             report.errors.append(f"{jpath}: Invalid JSON: {exc}")
 
     # Cross-check renderer vs included assets (helpful errors for creators)

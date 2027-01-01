@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ CLI_PATH = SDK_DIR / "tools" / "cfcart_cli.py"
 INCLUDE_DIR = KIT_DIR / "include"
 DIST_DIR = HERE / "dist"
 PUB_OUT = HERE / "first_party_signer_pub.json"
-DEFAULT_DEV_KEY = Path("/tmp/campfire_first_party_dev_signer.json")
+DEFAULT_DEV_KEY = Path.home() / ".config" / "campfire" / "first_party_dev_signer.json"
 
 CLIENT_INSTALL_DIR = REPO_ROOT / "campfire-client" / "assets" / "cartridges"
 WEB_INSTALL_DIR = REPO_ROOT / "campfire-web" / "public" / "cartridges"
@@ -192,8 +193,25 @@ CARTRIDGES: list[dict[str, Any]] = [
 
 
 def load_or_create_keypair(key_path: Path) -> tuple[bytes, bytes, str]:
-    if key_path.exists():
-        data = json.loads(key_path.read_text(encoding="utf-8"))
+    flags_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if key_path.exists() or key_path.is_symlink():
+        fd = os.open(str(key_path), flags_r)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"Signer key path is not a regular file: {key_path}")
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                raise RuntimeError(f"Signer key file is not owned by current user: {key_path}")
+            if (st.st_mode & 0o077) != 0:
+                raise RuntimeError(
+                    f"Signer key file permissions are too open ({oct(st.st_mode & 0o777)}); expected 0o600: {key_path}"
+                )
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                data = json.load(fh)
+        finally:
+            if fd >= 0:
+                os.close(fd)
         sig_priv = crypto.b64_decode(data["sig_priv_b64"])
         sig_pub = crypto.b64_decode(data["sig_pub_b64"])
     else:
@@ -202,6 +220,10 @@ def load_or_create_keypair(key_path: Path) -> tuple[bytes, bytes, str]:
         sig_pub = kp.public_key
         fp = hashlib.sha384(sig_pub).hexdigest()
         key_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(key_path.parent, 0o700)
+        except OSError:
+            pass
         payload = {
             "suite": crypto.PQC_SUITE_VERSION,
             "note": "Dev-only first-party signer private key. DO NOT COMMIT.",
@@ -209,8 +231,17 @@ def load_or_create_keypair(key_path: Path) -> tuple[bytes, bytes, str]:
             "sig_priv_b64": crypto.b64_encode(sig_priv),
             "signer_fp_sha384": fp,
         }
-        key_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.chmod(key_path, 0o600)
+        flags_w = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(key_path), flags_w, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(json.dumps(payload, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
     fp = hashlib.sha384(sig_pub).hexdigest()
     pub_record = {

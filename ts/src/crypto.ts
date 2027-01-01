@@ -479,9 +479,22 @@ function loadEd25519PublicKey(edPub: Uint8Array): nodeCrypto.KeyObject {
 // 1. Hybrid KEM: X25519 + ML-KEM-768
 // ---------------------------------------------------------------------------
 
+function generatePqKeyPair(algorithm: "ml-kem-768" | "ml-dsa-65") {
+  try {
+    return nodeCrypto.generateKeyPairSync(algorithm);
+  } catch (err) {
+    if ((err as { code?: string })?.code === "ERR_INVALID_ARG_VALUE") {
+      throw new Error(
+        `Node.js runtime does not support ${algorithm} (OpenSSL ${process.versions.openssl ?? "unknown"}). Campfire SDK requires Node.js >=24.7.0 linked against OpenSSL >=3.5.`,
+      );
+    }
+    throw err;
+  }
+}
+
 export function kemKeygen(): HybridKemKeypair {
   const xKp = nodeCrypto.generateKeyPairSync("x25519");
-  const mlKp = nodeCrypto.generateKeyPairSync("ml-kem-768");
+  const mlKp = generatePqKeyPair("ml-kem-768");
   const xPub = xKp.publicKey.export({ format: "raw-public" });
   const xPriv = xKp.privateKey.export({ format: "raw-private" });
   const mlPub = mlKp.publicKey.export({ format: "raw-public" });
@@ -569,7 +582,7 @@ export function kemDecapsulate(
 
 export function sigKeygen(): HybridSigKeypair {
   const edKp = nodeCrypto.generateKeyPairSync("ed25519");
-  const mlKp = nodeCrypto.generateKeyPairSync("ml-dsa-65");
+  const mlKp = generatePqKeyPair("ml-dsa-65");
   const edPub = edKp.publicKey.export({ format: "raw-public" });
   const edPriv = edKp.privateKey.export({ format: "raw-private" });
   const mlPub = mlKp.publicKey.export({ format: "raw-public" });
@@ -3908,7 +3921,7 @@ export function parseContactCardUri(uri: string): ParsedContactCardUri {
 
 /** Generate a raw ML-KEM-768 keypair (1184 B public key, 64 B compact seed private key). */
 export function mlkem768Keygen(): { publicKey: Uint8Array; privateKey: Uint8Array } {
-  const mlKp = nodeCrypto.generateKeyPairSync("ml-kem-768");
+  const mlKp = generatePqKeyPair("ml-kem-768");
   const publicKey = new Uint8Array(mlKp.publicKey.export({ format: "raw-public" }));
   const privateKey = new Uint8Array(mlKp.privateKey.export({ format: "raw-seed" }));
   return { publicKey, privateKey };

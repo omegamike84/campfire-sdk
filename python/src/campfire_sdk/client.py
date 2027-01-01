@@ -996,7 +996,7 @@ class CampfireClient(_Phase17Wave1Mixin):
             dm_federation_policy=str(data.get("dm_federation_policy", "peered_only")),
         )
         if verify_tofu:
-            self.tofu.verify_server_info(info, self.base_url)
+            await asyncio.to_thread(self.tofu.verify_server_info, info, self.base_url)
         return info
 
     async def discover_well_known(
@@ -1623,11 +1623,16 @@ class CampfireClient(_Phase17Wave1Mixin):
                 max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
             )
         ).json()
-        return self._parse_and_verify_device_keys(
+        keys = await asyncio.to_thread(
+            self._parse_and_verify_device_keys,
             rows,
             verify_tofu=verify_tofu,
-            cache_keys=(evict_gen == self._cache_eviction_gen),
+            cache_keys=False,
         )
+        if evict_gen == self._cache_eviction_gen:
+            for dk in keys:
+                self._cache_device_key(dk)
+        return keys
 
     async def _fetch_channel_keys_rate_limited(
         self, channel_id: str, *, verify_tofu: bool = True
@@ -1673,11 +1678,16 @@ class CampfireClient(_Phase17Wave1Mixin):
                 max_response_bytes=MAX_CHANNEL_KEYS_RESPONSE_BYTES,
             )
         ).json()
-        return self._parse_and_verify_device_keys(
+        keys = await asyncio.to_thread(
+            self._parse_and_verify_device_keys,
             rows,
             verify_tofu=verify_tofu,
-            cache_keys=(evict_gen == self._cache_eviction_gen),
+            cache_keys=False,
         )
+        if evict_gen == self._cache_eviction_gen:
+            for dk in keys:
+                self._cache_device_key(dk)
+        return keys
 
     def _parse_and_verify_device_keys(
         self,
@@ -1745,10 +1755,14 @@ class CampfireClient(_Phase17Wave1Mixin):
             peer_keys = await self.get_channel_keys(channel_id, verify_tofu=True)
         else:
             peer_keys = recipients
-            with self.tofu.batch():
-                for dk in peer_keys:
-                    # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
-                    self.tofu.verify_device_key(dk)
+
+            def _verify_recipients() -> None:
+                with self.tofu.batch():
+                    for dk in peer_keys:
+                        # ALWAYS verify device self-sig and TOFU pin before wrapping a CEK!
+                        self.tofu.verify_device_key(dk)
+
+            await asyncio.to_thread(_verify_recipients)
         envelopes: list[dict[str, str]] = []
         sig_priv = self.sig_keypair.private_key
         for dk in peer_keys:
@@ -2062,7 +2076,7 @@ class CampfireClient(_Phase17Wave1Mixin):
         if dm_ratchet is not None:
             raw_pt = env.to_bytes()
             padded_pt = crypto.pad_message_payload(raw_pt) if pad else raw_pt
-            frame = dm_ratchet.encrypt(padded_pt)
+            frame = await asyncio.to_thread(dm_ratchet.encrypt, padded_pt)
             enc_nonce = frame.nonce
             enc_ciphertext = frame.ciphertext
             enc_aad = frame.aad
@@ -2705,8 +2719,9 @@ class CampfireClient(_Phase17Wave1Mixin):
                     f"Message {msg_id} from device {sender_device_id} failed hybrid "
                     "Ed25519+ML-DSA-65 ratchet signature verification"
                 )
-            padded_pt = dm_ratchet.decrypt(
-                SpqrCiphertext(header=spqr_hdr, nonce=nonce, ciphertext=ciphertext, aad=spqr_aad)
+            padded_pt = await asyncio.to_thread(
+                dm_ratchet.decrypt,
+                SpqrCiphertext(header=spqr_hdr, nonce=nonce, ciphertext=ciphertext, aad=spqr_aad),
             )
             plaintext = crypto.unpad_message_payload(padded_pt)
         elif row.get("edited_at"):
@@ -3104,7 +3119,8 @@ class CampfireClient(_Phase17Wave1Mixin):
             if expected_domain is not None
             else (_normalize_hostname(urlsplit(self.base_url).hostname) or None)
         )
-        return crypto.verify_server_card_envelope(
+        return await asyncio.to_thread(
+            crypto.verify_server_card_envelope,
             data,
             expected_domain=target_domain,
             expected_fingerprint=expected_fingerprint,
@@ -3127,13 +3143,15 @@ class CampfireClient(_Phase17Wave1Mixin):
 
         raw_local = data.get("local_card")
         local_card: VerifiedServerCard | None = None
+        allow_hosts_tuple = tuple(allowlist_hosts)
         if isinstance(raw_local, dict):
             if verify:
-                local_card = crypto.verify_server_card_envelope(
+                local_card = await asyncio.to_thread(
+                    crypto.verify_server_card_envelope,
                     raw_local,
                     expected_domain=base_domain,
                     allow_loopback_http=allow_loopback_http,
-                    allowlist_hosts=tuple(allowlist_hosts),
+                    allowlist_hosts=allow_hosts_tuple,
                     now=now,
                 )
             else:
@@ -3154,6 +3172,7 @@ class CampfireClient(_Phase17Wave1Mixin):
                 )
 
         entries: list[DirectoryCardEntry] = []
+        raw_cards_to_verify: list[tuple[int, dict[str, Any]]] = []
         for raw_entry in data.get("cards", ()):
             if not isinstance(raw_entry, dict):
                 continue
@@ -3163,23 +3182,7 @@ class CampfireClient(_Phase17Wave1Mixin):
             if hop < 1 or hop > crypto.DISCOVERY_MAX_HOP_DISTANCE:
                 continue
             if verify:
-                try:
-                    verified = crypto.verify_server_card_envelope(
-                        raw_entry,
-                        allow_loopback_http=allow_loopback_http,
-                        allowlist_hosts=tuple(allowlist_hosts),
-                        now=now,
-                    )
-                except crypto.CampfireCryptoError:
-                    continue
-                entries.append(
-                    DirectoryCardEntry(
-                        hop_distance=hop,
-                        card=verified.card,
-                        signature=verified.signature,
-                        verified=verified,
-                    )
-                )
+                raw_cards_to_verify.append((hop, raw_entry))
             else:
                 raw_card = raw_entry.get("card")
                 raw_sig = raw_entry.get("signature")
@@ -3193,6 +3196,32 @@ class CampfireClient(_Phase17Wave1Mixin):
                         verified=None,
                     )
                 )
+
+        if verify and raw_cards_to_verify:
+
+            def _verify_dir_cards() -> list[DirectoryCardEntry]:
+                verified_entries: list[DirectoryCardEntry] = []
+                for hop, raw_entry in raw_cards_to_verify:
+                    try:
+                        verified = crypto.verify_server_card_envelope(
+                            raw_entry,
+                            allow_loopback_http=allow_loopback_http,
+                            allowlist_hosts=allow_hosts_tuple,
+                            now=now,
+                        )
+                    except crypto.CampfireCryptoError:
+                        continue
+                    verified_entries.append(
+                        DirectoryCardEntry(
+                            hop_distance=hop,
+                            card=verified.card,
+                            signature=verified.signature,
+                            verified=verified,
+                        )
+                    )
+                return verified_entries
+
+            entries.extend(await asyncio.to_thread(_verify_dir_cards))
 
         return DirectoryResponse(local_card=local_card, cards=tuple(entries))
 
@@ -3253,21 +3282,29 @@ class CampfireClient(_Phase17Wave1Mixin):
         data = resp.json()
 
         cards: list[VerifiedServerCard] = []
-        for raw_env in data.get("cards", ()):
-            if not isinstance(raw_env, dict):
-                continue
-            if verify_cards:
-                try:
-                    verified = crypto.verify_server_card_envelope(
-                        raw_env,
-                        allow_loopback_http=allow_loopback_http,
-                        allowlist_hosts=tuple(allowlist_hosts),
-                        now=now,
-                    )
-                except crypto.CampfireCryptoError:
-                    continue
-                cards.append(verified)
-            else:
+        raw_envs = [raw_env for raw_env in data.get("cards", ()) if isinstance(raw_env, dict)]
+        if verify_cards and raw_envs:
+            allow_hosts_tuple = tuple(allowlist_hosts)
+
+            def _verify_nexus_cards() -> list[VerifiedServerCard]:
+                verified_list: list[VerifiedServerCard] = []
+                for raw_env in raw_envs:
+                    try:
+                        verified_list.append(
+                            crypto.verify_server_card_envelope(
+                                raw_env,
+                                allow_loopback_http=allow_loopback_http,
+                                allowlist_hosts=allow_hosts_tuple,
+                                now=now,
+                            )
+                        )
+                    except crypto.CampfireCryptoError:
+                        continue
+                return verified_list
+
+            cards.extend(await asyncio.to_thread(_verify_nexus_cards))
+        else:
+            for raw_env in raw_envs:
                 raw_card = raw_env.get("card")
                 raw_sig = raw_env.get("signature")
                 if not isinstance(raw_card, dict) or not isinstance(raw_sig, str):
@@ -3325,12 +3362,22 @@ class CampfireClient(_Phase17Wave1Mixin):
         """Remove an accepted friendship or decline/cancel a pending friend request."""
         await self._request("DELETE", f"/api/v1/friends/{quote(peer_user_id, safe='')}")
 
-    async def block_user(self, peer_user_id: str) -> dict[str, Any]:
+    async def block_user(
+        self,
+        peer_user_id: str,
+        *,
+        report_spam: bool = False,
+    ) -> dict[str, Any]:
         """Block a user (replaces caller's friendship row with ``blocked``)."""
+        kwargs: dict[str, Any] = {}
+        if report_spam:
+            kwargs["json_body"] = {"report_spam": True}
         return dict(
             (
                 await self._request(
-                    "POST", f"/api/v1/friends/{quote(peer_user_id, safe='')}/block"
+                    "POST",
+                    f"/api/v1/friends/{quote(peer_user_id, safe='')}/block",
+                    **kwargs,
                 )
             ).json()
         )
@@ -3844,7 +3891,8 @@ class CampfireClient(_Phase17Wave1Mixin):
                 "utf-8"
             )
         )
-        enc = crypto.encrypt_p2p_signal(
+        enc = await asyncio.to_thread(
+            crypto.encrypt_p2p_signal,
             cek=resolved_cek,
             dm_id=dm_id,
             transfer_id=transfer_id,
@@ -3906,7 +3954,8 @@ class CampfireClient(_Phase17Wave1Mixin):
         resolved_cek = cek if cek is not None else self.get_channel_cek(dm_id, epoch)
         if resolved_cek is None:
             raise MissingChannelKeyError(f"No CEK cached for DM {dm_id} epoch {epoch}")
-        return crypto.decrypt_p2p_signal(
+        return await asyncio.to_thread(
+            crypto.decrypt_p2p_signal,
             cek=resolved_cek,
             dm_id=dm_id,
             transfer_id=transfer_id,
@@ -5221,7 +5270,10 @@ class CampfireClient(_Phase17Wave1Mixin):
         ]
 
     async def set_reachability(
-        self, inbound_reachability: ReachabilityTier
+        self,
+        inbound_reachability: ReachabilityTier,
+        *,
+        quarantine_unpeered_requests: bool | None = None,
     ) -> dict[str, Any]:
         """Set the current user's ``inbound_reachability`` policy."""
         if (
@@ -5232,10 +5284,13 @@ class CampfireClient(_Phase17Wave1Mixin):
                 f"Invalid inbound_reachability {inbound_reachability!r}; expected one of "
                 f"{sorted(VALID_REACHABILITY_TIERS)}"
             )
+        body: dict[str, Any] = {"inbound_reachability": inbound_reachability}
+        if quarantine_unpeered_requests is not None:
+            body["quarantine_unpeered_requests"] = bool(quarantine_unpeered_requests)
         resp = await self._request(
             "PUT",
             "/api/v1/users/me/reachability",
-            json_body={"inbound_reachability": inbound_reachability},
+            json_body=body,
         )
         data = resp.json() if resp.content else {}
         return (

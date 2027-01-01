@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import hashlib
+import ipaddress
 import re
 import ssl
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from collections.abc import Sequence
+from urllib.parse import urlsplit
 from uuid import uuid4
 from xml.sax.saxutils import quoteattr
 
 from campfire_sdk.bridge.base import (
     DEFAULT_MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
     BridgeAdapter,
     BridgeError,
     MessageCallback,
     format_bridged_body,
+    neutralize_mass_mentions,
+    sanitize_attachment_filename,
     sanitize_bridge_text,
 )
 from campfire_sdk.bridge.types import ExternalAttachment, ExternalMessage
@@ -27,6 +34,32 @@ MAX_XML_STANZA_BYTES = 256 * 1024  # 256 KiB
 _FORBIDDEN_XML_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _OOB_NS = "jabber:x:oob"
 _XMPP_JID_RE = re.compile(r"^[^@\s]+@[^@\s/]+(?:/[^\s]+)?$")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = host.strip().lower().strip("[]").rstrip(".")
+    if norm in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
+
+
+def _sanitize_oob_url(raw_url: str | None) -> str | None:
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = sanitize_bridge_text(raw_url, max_chars=2048)
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("https", "http") or not parsed.hostname:
+        return None
+    return cleaned
 
 
 def parse_xml_stanza(raw_xml: str | bytes) -> ET.Element:
@@ -94,11 +127,13 @@ class XmppBridgeAdapter(BridgeAdapter):
             raise BridgeError(f"Invalid XMPP port: {port}")
         self.host = host.strip()
         self.port = int(port)
+        self.use_tls = bool(use_tls)
+        if not self.use_tls and not _is_loopback_host(self.host):
+            raise BridgeError("XMPP connections to non-loopback hosts must use TLS (use_tls=True)")
         self.component_jid = component_jid.strip() if component_jid else None
         self.nick = sanitize_bridge_text(nick, max_chars=64) or "campfire-bridge"
         self._secret = secret
         self._room_jids = {r.strip().lower() for r in room_jids if r.strip()}
-        self.use_tls = bool(use_tls)
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
 
@@ -151,7 +186,7 @@ class XmppBridgeAdapter(BridgeAdapter):
         if resource and resource.lower() == self.nick.lower():
             return None
 
-        stanza_id = (root.attrib.get("id") or "").strip() or None
+        stanza_id = sanitize_bridge_text(root.attrib.get("id") or "", max_chars=128) or None
         dedup_key = f"xmpp:id:{bare_room.lower()}:{stanza_id}"
         if stanza_id and not self.deduplicator.mark_seen(dedup_key):
             return None
@@ -162,8 +197,10 @@ class XmppBridgeAdapter(BridgeAdapter):
             local = _local_tag(child.tag)
             if local == "body" and child.text:
                 body_text = child.text
-            elif local == "x" and (
-                child.tag == f"{{{_OOB_NS}}}x" or child.attrib.get("xmlns") == _OOB_NS
+            elif (
+                local == "x"
+                and (child.tag == f"{{{_OOB_NS}}}x" or child.attrib.get("xmlns") == _OOB_NS)
+                and len(attachments) < MAX_ATTACHMENTS_PER_MESSAGE
             ):
                 url_text = ""
                 desc_text = ""
@@ -173,15 +210,21 @@ class XmppBridgeAdapter(BridgeAdapter):
                         url_text = sub.text.strip()
                     elif sub_local == "desc" and sub.text:
                         desc_text = sub.text.strip()
-                if url_text:
-                    filename = sanitize_bridge_text(
-                        desc_text or url_text.rsplit("/", 1)[-1] or "attachment",
-                        max_chars=128,
+                safe_url = _sanitize_oob_url(url_text)
+                if safe_url:
+                    url_leaf = ""
+                    try:
+                        url_leaf = urlsplit(safe_url).path.rsplit("/", 1)[-1]
+                    except ValueError:
+                        url_leaf = ""
+                    filename = sanitize_attachment_filename(
+                        desc_text or url_leaf or "attachment",
+                        fallback="attachment",
                     )
                     attachments.append(
                         ExternalAttachment(
-                            filename=filename or "attachment",
-                            url=url_text,
+                            filename=filename,
+                            url=safe_url,
                         )
                     )
 
@@ -217,7 +260,9 @@ class XmppBridgeAdapter(BridgeAdapter):
         clean_room = sanitize_bridge_text(room_jid, max_chars=128)
         if not clean_room:
             raise BridgeError("XMPP room_jid must be non-empty")
-        clean_sender = sanitize_bridge_text(sender_display, max_chars=64) or "Campfire"
+        clean_sender = neutralize_mass_mentions(
+            sanitize_bridge_text(sender_display, max_chars=64) or "Campfire"
+        )
         clean_body = format_bridged_body(body)
         sid = sanitize_bridge_text(stanza_id or str(uuid4()), max_chars=128)
 
@@ -234,13 +279,18 @@ class XmppBridgeAdapter(BridgeAdapter):
         if clean_body:
             body_el = ET.SubElement(msg, "body")
             body_el.text = f"<{clean_sender}> {clean_body}"
+        added_atts = 0
         for att in attachments:
-            if att.url:
+            if added_atts >= MAX_ATTACHMENTS_PER_MESSAGE:
+                break
+            safe_url = _sanitize_oob_url(att.url)
+            if safe_url:
                 x_el = ET.SubElement(msg, "x", attrib={"xmlns": _OOB_NS})
                 url_el = ET.SubElement(x_el, "url")
-                url_el.text = att.url.strip()
+                url_el.text = safe_url
                 desc_el = ET.SubElement(x_el, "desc")
-                desc_el.text = sanitize_bridge_text(att.filename, max_chars=128)
+                desc_el.text = sanitize_attachment_filename(att.filename, fallback="attachment")
+                added_atts += 1
         return ET.tostring(msg, encoding="unicode")
 
     async def listen(
@@ -251,23 +301,120 @@ class XmppBridgeAdapter(BridgeAdapter):
     ) -> None:
         if self._reader is None:
             raise BridgeError("XMPP connection is not started")
-        buffer = ""
+
+        completed_messages: list[ET.Element] = []
+        depth = 0
+        current_msg: list[ET.Element] = []
+        in_message = False
+        msg_bytes = 0
+        root_opened = False
+        utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+        parser = expat.ParserCreate(namespace_separator="}")
+
+        def _reject_dtd(*_args: object) -> None:
+            raise BridgeError("Rejected XMPP stream containing forbidden <!DOCTYPE or <!ENTITY")
+
+        def _on_start(name: str, attrs: dict[str, str]) -> None:
+            nonlocal depth, in_message, msg_bytes
+            local = _local_tag(name)
+            if depth == 0:
+                depth = 1
+                return
+            depth += 1
+            # Top-level stanza directly beneath <stream:stream> or synthetic wrapper.
+            if depth == 2:
+                if local == "message":
+                    in_message = True
+                    msg_bytes = 0
+                    el = ET.Element(name, attrs)
+                    current_msg.clear()
+                    current_msg.append(el)
+                else:
+                    in_message = False
+                    current_msg.clear()
+            elif in_message and current_msg:
+                el = ET.Element(name, attrs)
+                current_msg[-1].append(el)
+                current_msg.append(el)
+                msg_bytes += len(name) + sum(len(k) + len(v) for k, v in attrs.items())
+                if msg_bytes > MAX_XML_STANZA_BYTES:
+                    in_message = False
+                    current_msg.clear()
+
+        def _on_char(data: str) -> None:
+            nonlocal in_message, msg_bytes
+            if not in_message or not current_msg:
+                return
+            msg_bytes += len(data.encode("utf-8"))
+            if msg_bytes > MAX_XML_STANZA_BYTES:
+                in_message = False
+                current_msg.clear()
+                return
+            top = current_msg[-1]
+            if len(top) == 0:
+                top.text = (top.text or "") + data
+            else:
+                top[-1].tail = (top[-1].tail or "") + data
+
+        def _on_end(name: str) -> None:
+            nonlocal depth, in_message
+            if depth == 2 and in_message and current_msg:
+                completed_messages.append(current_msg[0])
+                current_msg.clear()
+                in_message = False
+            elif in_message and len(current_msg) > 1:
+                current_msg.pop()
+            if depth > 0:
+                depth -= 1
+
+        parser.StartDoctypeDeclHandler = _reject_dtd
+        parser.EntityDeclHandler = _reject_dtd
+        parser.StartElementHandler = _on_start
+        parser.CharacterDataHandler = _on_char
+        parser.EndElementHandler = _on_end
+
+        wrapped = False
+        preamble = ""
         while stop_event is None or not stop_event.is_set():
-            chunk = await self._reader.read(4096)
+            try:
+                chunk = await asyncio.wait_for(self._reader.read(4096), timeout=5.0)
+            except TimeoutError:
+                continue
             if not chunk:
                 break
-            buffer += chunk.decode("utf-8", errors="replace")
-            if len(buffer) > MAX_XML_STANZA_BYTES * 2:
-                raise BridgeError("XMPP stanza buffer overflow")
-            while "</message>" in buffer:
-                end_idx = buffer.index("</message>") + len("</message>")
-                start_idx = buffer.find("<message")
-                if start_idx == -1 or start_idx > end_idx:
-                    buffer = buffer[end_idx:]
+            text = utf8_decoder.decode(chunk, final=False)
+            if not text:
+                continue
+            if "\x00" in text:
+                raise BridgeError("XMPP stream contains NUL byte")
+            if _FORBIDDEN_XML_DECL_RE.search(text):
+                raise BridgeError("Rejected XMPP stream containing forbidden <!DOCTYPE or <!ENTITY")
+            if not wrapped:
+                preamble += text
+                stripped = preamble.lstrip()
+                if not stripped:
                     continue
-                stanza_xml = buffer[start_idx:end_idx]
-                buffer = buffer[end_idx:]
-                msg = self.parse_muc_message_stanza(stanza_xml)
+                if len(stripped) < 15 and (
+                    "<stream:stream".startswith(stripped) or "<?xml".startswith(stripped)
+                ):
+                    continue
+                if not stripped.startswith("<stream:stream") and not stripped.startswith("<?xml"):
+                    parser.Parse("<cf_stream>", False)
+                text = preamble
+                preamble = ""
+                wrapped = True
+            try:
+                parser.Parse(text, False)
+            except expat.ExpatError as exc:
+                raise BridgeError(f"Malformed XMPP XML stream: {exc}") from exc
+            while completed_messages:
+                elem = completed_messages.pop(0)
+                try:
+                    stanza_bytes = ET.tostring(elem, encoding="utf-8")
+                    msg = self.parse_muc_message_stanza(stanza_bytes)
+                except (BridgeError, ET.ParseError):
+                    continue
                 if msg is not None:
                     await on_message(msg)
 

@@ -871,6 +871,9 @@ class _Phase17Wave1Mixin:
         federation_enabled: bool | None = None,
         dm_federation_policy: str | None = None,
         allow_contact_card_dms: bool | None = None,
+        default_federation_discoverability: str | None = None,
+        allow_nexus_domain_fallback: bool | None = None,
+        federation_posture: str | None = None,
     ) -> dict[str, Any]:
         """Update federation settings via ``PATCH /api/v1/admin/federation/settings``."""
         body: dict[str, Any] = {}
@@ -880,6 +883,12 @@ class _Phase17Wave1Mixin:
             body["dm_federation_policy"] = dm_federation_policy
         if allow_contact_card_dms is not None:
             body["allow_contact_card_dms"] = bool(allow_contact_card_dms)
+        if default_federation_discoverability is not None:
+            body["default_federation_discoverability"] = default_federation_discoverability
+        if allow_nexus_domain_fallback is not None:
+            body["allow_nexus_domain_fallback"] = bool(allow_nexus_domain_fallback)
+        if federation_posture is not None:
+            body["federation_posture"] = federation_posture
         resp = await self._request(
             "PATCH",
             "/api/v1/admin/federation/settings",
@@ -900,18 +909,22 @@ class _Phase17Wave1Mixin:
         list_publicly: bool = False,
         enable_constellation_dms: bool = False,
         bootstrap: bool = True,
+        invite_token: str | None = None,
     ) -> dict[str, Any]:
         """Add a Constellation hub via ``POST /api/v1/admin/constellations``."""
+        body: dict[str, Any] = {
+            "nexus_url": nexus_url,
+            "send_telemetry": bool(send_telemetry),
+            "list_publicly": bool(list_publicly),
+            "enable_constellation_dms": bool(enable_constellation_dms),
+            "bootstrap": bool(bootstrap),
+        }
+        if invite_token and invite_token.strip():
+            body["invite_token"] = invite_token.strip()
         resp = await self._request(
             "POST",
             "/api/v1/admin/constellations",
-            json_body={
-                "nexus_url": nexus_url,
-                "send_telemetry": bool(send_telemetry),
-                "list_publicly": bool(list_publicly),
-                "enable_constellation_dms": bool(enable_constellation_dms),
-                "bootstrap": bool(bootstrap),
-            },
+            json_body=body,
         )
         return dict(resp.json())
 
@@ -1033,13 +1046,39 @@ class _Phase17Wave1Mixin:
         *,
         rule: str,
         reason: str | None = None,
+        expires_in_days: int | None = None,
     ) -> dict[str, Any]:
         """Upsert a domain rule via ``PUT /api/v1/admin/federation/domain-rules/{domain}``."""
         body: dict[str, Any] = {"rule": rule}
         if reason is not None:
             body["reason"] = reason
+        if expires_in_days is not None:
+            body["expires_in_days"] = int(expires_in_days)
         path = f"/api/v1/admin/federation/domain-rules/{quote(domain, safe='')}"
         return dict((await self._request("PUT", path, json_body=body)).json())
+
+    async def list_federation_spam_signals(self) -> list[dict[str, Any]]:
+        """List spam signal aggregates via ``GET /api/v1/admin/federation/spam-signals``."""
+        rows = (await self._request("GET", "/api/v1/admin/federation/spam-signals")).json()
+        return [dict(r) for r in rows]
+
+    async def report_spam_domain_to_nexus(
+        self,
+        domain: str,
+        *,
+        reason: str = "spam",
+        details: str = "",
+        nexus_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Proxy an abuse report for ``domain`` to its issuing Nexus hub."""
+        body: dict[str, Any] = {"reason": reason, "details": details}
+        if nexus_url:
+            body["nexus_url"] = nexus_url
+        path = (
+            f"/api/v1/admin/federation/spam-signals/"
+            f"{quote(domain, safe='')}/report-nexus"
+        )
+        return dict((await self._request("POST", path, json_body=body)).json())
 
     async def delete_federation_domain_rule(self, domain: str) -> None:
         """Delete a domain rule via ``DELETE /api/v1/admin/federation/domain-rules/{domain}``."""

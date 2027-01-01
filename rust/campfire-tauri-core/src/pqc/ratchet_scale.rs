@@ -135,15 +135,36 @@ fn validate_migration_domain(value: &serde_json::Value, field: &str) -> Result<S
     Ok(s.to_string())
 }
 
+fn b64_dec_strict_exact(s: &str, expected_len: usize, field: &str) -> Result<Vec<u8>, String> {
+    if s.is_empty() || s != s.trim() {
+        return Err(format!("{field} must be non-empty base64 without surrounding whitespace"));
+    }
+    let expected_b64_len = expected_len.div_ceil(3) * 4;
+    if s.len() != expected_b64_len {
+        return Err(format!("{field} has invalid base64 length"));
+    }
+    let decoded = b64_dec_capped(s, MAX_PQC_SMALL_BYTES)
+        .map_err(|_| format!("{field} is not valid base64"))?;
+    if decoded.len() != expected_len {
+        return Err(format!("{field} must be {expected_len} bytes, got {}", decoded.len()));
+    }
+    Ok(decoded)
+}
+
 fn validate_migration_api_base_url(
     value: &serde_json::Value,
+    new_domain: &str,
     allow_loopback_http: bool,
 ) -> Result<String, String> {
     let s = value
         .as_str()
         .ok_or_else(|| "new_api_base_url must be a string".to_string())?;
-    if s.is_empty() || s != s.trim() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("new_api_base_url must not contain whitespace or control chars".into());
+    if s.is_empty()
+        || s != s.trim()
+        || s.contains('\\')
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("new_api_base_url must not contain whitespace, backslashes, or control chars".into());
     }
     if s.contains('?') || s.contains('#') {
         return Err("new_api_base_url must not contain query or fragment".into());
@@ -157,6 +178,12 @@ fn validate_migration_api_base_url(
         .ok_or_else(|| "new_api_base_url missing host".to_string())?
         .trim_end_matches('.')
         .to_ascii_lowercase();
+    let norm_dom = new_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host != norm_dom && !host.ends_with(&format!(".{norm_dom}")) {
+        return Err(format!(
+            "new_api_base_url host '{host}' does not match new_domain '{norm_dom}'"
+        ));
+    }
     match parsed.scheme() {
         "https" => Ok(s.to_string()),
         "http" if allow_loopback_http && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]") => {
@@ -174,8 +201,54 @@ fn validate_issued_at_p15(value: &serde_json::Value) -> Result<(), String> {
         return Ok(());
     }
     if let Some(s) = value.as_str() {
-        if s.is_empty() || s != s.trim() || s.chars().any(|c| c.is_control()) {
+        if s.len() < 20 || s.len() > 32 || s != s.trim() {
             return Err("issued_at ISO-8601 string is invalid".into());
+        }
+        let b = s.as_bytes();
+        let all_digits = |sl: &[u8]| !sl.is_empty() && sl.iter().all(|c| c.is_ascii_digit());
+        if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+            return Err("issued_at must be UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ)".into());
+        }
+        if !all_digits(&b[0..4])
+            || !all_digits(&b[5..7])
+            || !all_digits(&b[8..10])
+            || !all_digits(&b[11..13])
+            || !all_digits(&b[14..16])
+            || !all_digits(&b[17..19])
+        {
+            return Err("issued_at contains non-digit date/time component".into());
+        }
+        let year: i64 = s[0..4].parse().map_err(|_| "invalid year")?;
+        let month: u32 = s[5..7].parse().map_err(|_| "invalid month")?;
+        let day: u32 = s[8..10].parse().map_err(|_| "invalid day")?;
+        let hour: u32 = s[11..13].parse().map_err(|_| "invalid hour")?;
+        let min: u32 = s[14..16].parse().map_err(|_| "invalid minute")?;
+        let sec: u32 = s[17..19].parse().map_err(|_| "invalid second")?;
+        let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+        let max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => if is_leap { 29 } else { 28 },
+            _ => return Err("issued_at month out of range".into()),
+        };
+        if year < 1970 || !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+            return Err("issued_at calendar/time value out of range".into());
+        }
+        let mut idx = 19;
+        if idx < b.len() && b[idx] == b'.' {
+            idx += 1;
+            let start = idx;
+            while idx < b.len() && b[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            let frac_len = idx - start;
+            if frac_len == 0 || frac_len > 6 {
+                return Err("issued_at fractional seconds must be 1..=6 digits".into());
+            }
+        }
+        let tz = &s[idx..];
+        if tz != "Z" && tz != "+00:00" {
+            return Err("issued_at must use UTC timezone ('Z' or '+00:00')".into());
         }
         return Ok(());
     }
@@ -189,27 +262,32 @@ fn decode_steward_pubkey_map(
     let mut out = BTreeMap::new();
     match stewards {
         serde_json::Value::Array(arr) => {
+            if arr.is_empty() || arr.len() > MAX_COMMUNITY_STEWARDS {
+                return Err(format!(
+                    "active_stewards array length must be in 1..={MAX_COMMUNITY_STEWARDS}"
+                ));
+            }
             for item in arr {
                 let (pub_bytes, claimed_fp) = match item {
-                    serde_json::Value::String(b64) => (b64_dec_capped(b64, MAX_PQC_SMALL_BYTES)?, None),
+                    serde_json::Value::String(b64) => {
+                        (b64_dec_strict_exact(b64, HYBRID_SIG_PUB_LEN, "steward_sig_pub")?, None)
+                    }
                     serde_json::Value::Object(obj) => {
                         let pub_b64 = obj
                             .get("steward_sig_pub")
                             .or_else(|| obj.get("steward_sig_pub_b64"))
                             .and_then(|v| v.as_str())
                             .ok_or_else(|| "Steward object missing steward_sig_pub".to_string())?;
-                        let pb = b64_dec_capped(pub_b64, MAX_PQC_SMALL_BYTES)?;
-                        let fp_opt = obj.get("steward_sig_fp").and_then(|v| v.as_str());
+                        let pb = b64_dec_strict_exact(pub_b64, HYBRID_SIG_PUB_LEN, "steward_sig_pub")?;
+                        let fp_opt = match obj.get("steward_sig_fp") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                            Some(_) => return Err("steward_sig_fp must be a string".into()),
+                        };
                         (pb, fp_opt)
                     }
                     _ => return Err("Active steward entry must be base64 string or object".into()),
                 };
-                if pub_bytes.len() != HYBRID_SIG_PUB_LEN {
-                    return Err(format!(
-                        "Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {}",
-                        pub_bytes.len()
-                    ));
-                }
                 let actual_fp = sha384_hex(&pub_bytes);
                 if let Some(fp) = claimed_fp {
                     if !is_hex_sha384(fp, false) {
@@ -225,6 +303,11 @@ fn decode_steward_pubkey_map(
             }
         }
         serde_json::Value::Object(map) => {
+            if map.is_empty() || map.len() > MAX_COMMUNITY_STEWARDS {
+                return Err(format!(
+                    "active_stewards object length must be in 1..={MAX_COMMUNITY_STEWARDS}"
+                ));
+            }
             for (raw_fp, raw_pub) in map {
                 if !is_hex_sha384(raw_fp, false) {
                     return Err(format!("Invalid steward fingerprint key: {raw_fp}"));
@@ -233,13 +316,7 @@ fn decode_steward_pubkey_map(
                 let pub_b64 = raw_pub
                     .as_str()
                     .ok_or_else(|| "Steward map value must be base64 string".to_string())?;
-                let pub_bytes = b64_dec_capped(pub_b64, MAX_PQC_SMALL_BYTES)?;
-                if pub_bytes.len() != HYBRID_SIG_PUB_LEN {
-                    return Err(format!(
-                        "Steward public key must be {HYBRID_SIG_PUB_LEN} bytes, got {}",
-                        pub_bytes.len()
-                    ));
-                }
+                let pub_bytes = b64_dec_strict_exact(pub_b64, HYBRID_SIG_PUB_LEN, "steward_sig_pub")?;
                 let actual_fp = sha384_hex(&pub_bytes);
                 if actual_fp != fp {
                     return Err(format!("Steward fingerprint mismatch for {fp}"));
@@ -292,6 +369,9 @@ fn verify_quorum_sigs(
     required_threshold: usize,
     label: &str,
 ) -> Result<Vec<String>, String> {
+    if required_threshold < 1 {
+        return Err(format!("{label} required_threshold must be >= 1"));
+    }
     let arr = quorum_sigs
         .as_array()
         .ok_or_else(|| format!("{label} quorum_sigs must be an array"))?;
@@ -329,14 +409,8 @@ fn verify_quorum_sigs(
         if sig_b64.trim().is_empty() {
             return Err(format!("{label} missing signature for steward {fp}"));
         }
-        let sig_bytes = b64_dec_capped(sig_b64, MAX_PQC_SMALL_BYTES)
+        let sig_bytes = b64_dec_strict_exact(sig_b64, HYBRID_SIG_LEN, "quorum signature")
             .map_err(|_| format!("{label} invalid base64 signature for steward {fp}"))?;
-        if sig_bytes.len() != HYBRID_SIG_LEN {
-            return Err(format!(
-                "{label} signature for {fp} must be {HYBRID_SIG_LEN} bytes, got {}",
-                sig_bytes.len()
-            ));
-        }
         if !hybrid_verify(pub_bytes, domain_prefix, message, &sig_bytes) {
             return Err(format!(
                 "{label} invalid Hybrid Ed25519+ML-DSA-65 signature from steward {fp}"
@@ -388,19 +462,34 @@ pub fn verify_migration_cert(
             ));
         }
     }
-    let active_fps: Vec<String> = steward_map.keys().cloned().collect();
-    let computed_cid = compute_community_id(threshold, &active_fps)?;
+    if threshold < 1 || threshold > steward_map.len() || steward_map.len() > MAX_COMMUNITY_STEWARDS {
+        return Err(format!(
+            "Must satisfy 1 <= threshold <= len(stewards) <= {MAX_COMMUNITY_STEWARDS}, got threshold={threshold}, count={}",
+            steward_map.len()
+        ));
+    }
     let cid = rec["community_id"]
         .as_str()
         .ok_or_else(|| "community_id must be a string".to_string())?;
-    if !is_hex_sha384(cid, true) || cid != computed_cid {
-        return Err(format!(
-            "Migration cert community_id mismatch: got {cid}, expected {computed_cid}"
-        ));
+    if !is_hex_sha384(cid, true) {
+        return Err(format!("Migration cert invalid community_id: {cid}"));
     }
-    if let Some(exp_cid) = &opts.expected_community_id {
-        if cid != exp_cid.to_ascii_lowercase() {
+    if let (Some(exp_cid), Some(_exp_t)) = (&opts.expected_community_id, opts.expected_threshold) {
+        if !is_hex_sha384(exp_cid, false) || cid != exp_cid.to_ascii_lowercase() {
             return Err("Migration cert community_id does not match expected root".into());
+        }
+    } else {
+        let active_fps: Vec<String> = steward_map.keys().cloned().collect();
+        let computed_cid = compute_community_id(threshold, &active_fps)?;
+        if cid != computed_cid {
+            return Err(format!(
+                "Migration cert community_id mismatch: got {cid}, expected {computed_cid}"
+            ));
+        }
+        if let Some(exp_cid) = &opts.expected_community_id {
+            if !is_hex_sha384(exp_cid, false) || cid != exp_cid.to_ascii_lowercase() {
+                return Err("Migration cert community_id does not match expected root".into());
+            }
         }
     }
     let old_dom = validate_migration_domain(&rec["old_domain"], "old_domain")?;
@@ -413,17 +502,12 @@ pub fn verify_migration_cert(
             ));
         }
     }
-    let _api_url = validate_migration_api_base_url(&rec["new_api_base_url"], opts.allow_loopback_http)?;
+    let _api_url =
+        validate_migration_api_base_url(&rec["new_api_base_url"], &new_dom, opts.allow_loopback_http)?;
     let new_pub_b64 = rec["new_server_sig_pub"]
         .as_str()
         .ok_or_else(|| "new_server_sig_pub must be a string".to_string())?;
-    let new_pub = b64_dec_capped(new_pub_b64, MAX_PQC_SMALL_BYTES)?;
-    if new_pub.len() != HYBRID_SIG_PUB_LEN {
-        return Err(format!(
-            "new_server_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes, got {}",
-            new_pub.len()
-        ));
-    }
+    let new_pub = b64_dec_strict_exact(new_pub_b64, HYBRID_SIG_PUB_LEN, "new_server_sig_pub")?;
     let new_fp = rec["new_server_sig_fp"]
         .as_str()
         .ok_or_else(|| "new_server_sig_fp must be a string".to_string())?;
@@ -470,7 +554,6 @@ pub fn verify_migration_cert(
         "valid_signers".to_string(),
         serde_json::Value::Array(valid_signers.into_iter().map(serde_json::Value::String).collect()),
     );
-    let _ = new_dom;
     Ok(serde_json::Value::Object(payload_map))
 }
 
@@ -491,17 +574,24 @@ pub fn verify_quorum_update(
         return Err("Invalid quorum update keys".into());
     }
     let steward_map = decode_steward_pubkey_map(current_stewards)?;
-    let active_fps: Vec<String> = steward_map.keys().cloned().collect();
-    let computed_cid = compute_community_id(old_threshold, &active_fps)?;
+    if old_threshold < 1 || old_threshold > steward_map.len() || steward_map.len() > MAX_COMMUNITY_STEWARDS {
+        return Err("Invalid old_threshold / current_stewards count".into());
+    }
     let cid = rec["community_id"]
         .as_str()
         .ok_or_else(|| "community_id must be a string".to_string())?;
-    if !is_hex_sha384(cid, true) || cid != computed_cid {
-        return Err("Quorum update community_id mismatch".into());
+    if !is_hex_sha384(cid, true) {
+        return Err("Quorum update invalid community_id".into());
     }
     if let Some(exp_cid) = expected_community_id {
-        if cid != exp_cid.to_ascii_lowercase() {
+        if !is_hex_sha384(exp_cid, false) || cid != exp_cid.to_ascii_lowercase() {
             return Err("Quorum update community_id does not match expected root".into());
+        }
+    } else {
+        let active_fps: Vec<String> = steward_map.keys().cloned().collect();
+        let computed_cid = compute_community_id(old_threshold, &active_fps)?;
+        if cid != computed_cid {
+            return Err("Quorum update community_id mismatch".into());
         }
     }
     let q_seq = rec["quorum_seq"]
@@ -562,8 +652,8 @@ pub fn verify_quorum_update(
         let pub_b64 = obj["steward_sig_pub"]
             .as_str()
             .ok_or_else(|| "steward_sig_pub must be a string".to_string())?;
-        let pb = b64_dec_capped(pub_b64, MAX_PQC_SMALL_BYTES)?;
-        if pb.len() != HYBRID_SIG_PUB_LEN || sha384_hex(&pb) != fp {
+        let pb = b64_dec_strict_exact(pub_b64, HYBRID_SIG_PUB_LEN, "new_stewards.steward_sig_pub")?;
+        if sha384_hex(&pb) != fp {
             return Err("new_stewards steward_sig_fp does not match steward_sig_pub".into());
         }
     }
@@ -690,7 +780,7 @@ pub fn verify_replication_log_chain(
             .get("server_sig")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("Replication entry seq={seq} missing server_sig"))?;
-        let sig_bytes = b64_dec_capped(sig_b64, MAX_PQC_SMALL_BYTES)?;
+        let sig_bytes = b64_dec_strict_exact(sig_b64, HYBRID_SIG_LEN, "server_sig")?;
         if sig_bytes.len() != HYBRID_SIG_LEN {
             return Err(format!("Replication entry seq={seq} server_sig must be {HYBRID_SIG_LEN} bytes"));
         }

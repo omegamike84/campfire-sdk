@@ -1,10 +1,12 @@
 //! Envelope construction, AAD builders, message/P2P/vault helpers, and parallel batch verify.
 
+use super::handles::KeyHandleRegistry;
 use super::primitives::*;
 use super::ratchet_scale::MAX_BATCH_VERIFY_ITEMS;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha384;
+use std::collections::HashMap;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 type HmacSha384 = Hmac<Sha384>;
@@ -482,5 +484,128 @@ pub fn batch_verify_messages_core(items: &[BatchVerifyItemDto]) -> Result<Vec<bo
         }
     });
     Ok(results)
+}
+
+pub const MAX_BATCH_DECRYPT_ITEMS: usize = 256;
+pub const MAX_BATCH_DECRYPT_KEYS: usize = 64;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BatchDecryptKeyEntryDto {
+    pub channel_id: String,
+    pub epoch: u64,
+    pub cek_b64: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BatchDecryptItemDto {
+    pub channel_id: String,
+    pub obj_uuid: String,
+    pub author_id: String,
+    pub epoch: u64,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+/// Resolve each `(channel_id, epoch)` CEK handle once and decrypt up to
+/// `MAX_BATCH_DECRYPT_ITEMS` messages in parallel into a compact binary frame:
+/// `[u32_be count]` followed per item by `[u8 status (1=ok, 0=err)][u32_be len][bytes]`.
+pub fn batch_decrypt_messages_core(
+    reg: &KeyHandleRegistry,
+    keys: &[BatchDecryptKeyEntryDto],
+    items: &[BatchDecryptItemDto],
+) -> Result<Vec<u8>, String> {
+    if items.len() > MAX_BATCH_DECRYPT_ITEMS {
+        return Err(format!(
+            "Batch decrypt exceeds limit of {MAX_BATCH_DECRYPT_ITEMS} items (got {})",
+            items.len()
+        ));
+    }
+    if keys.len() > MAX_BATCH_DECRYPT_KEYS {
+        return Err(format!(
+            "Batch decrypt exceeds limit of {MAX_BATCH_DECRYPT_KEYS} keys (got {})",
+            keys.len()
+        ));
+    }
+
+    let mut cek_map: HashMap<(String, u64), Zeroizing<Vec<u8>>> =
+        HashMap::with_capacity(keys.len());
+    for entry in keys {
+        let ch = entry.channel_id.trim().to_ascii_lowercase();
+        let cek = reg.resolve_sym32_b64(&entry.cek_b64, 64)?;
+        if cek.len() != AES256GCM_KEY_LEN {
+            return Err(format!(
+                "Invalid CEK length for batch decrypt ({})",
+                cek.len()
+            ));
+        }
+        cek_map.insert((ch, entry.epoch), cek);
+    }
+
+    let mut results: Vec<Result<Zeroizing<Vec<u8>>, String>> = (0..items.len())
+        .map(|_| Err("not processed".to_string()))
+        .collect();
+
+    if !items.is_empty() {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(items.len());
+        let chunk_size = (items.len() + threads - 1) / threads;
+        let cek_ref = &cek_map;
+        std::thread::scope(|scope| {
+            for (item_chunk, res_chunk) in items.chunks(chunk_size).zip(results.chunks_mut(chunk_size)) {
+                scope.spawn(move || {
+                    for (item, out) in item_chunk.iter().zip(res_chunk.iter_mut()) {
+                        let dec = (|| -> Result<Zeroizing<Vec<u8>>, String> {
+                            let ch = item.channel_id.trim().to_ascii_lowercase();
+                            let cek = cek_ref
+                                .get(&(ch, item.epoch))
+                                .ok_or_else(|| "Missing CEK for channel/epoch".to_string())?;
+                            let nonce = b64_dec_capped(&item.nonce_b64, 64)?;
+                            let ct = b64_dec_capped(&item.ciphertext_b64, MAX_PQC_SMALL_BYTES)?;
+                            let k_obj = Zeroizing::new(derive_obj_key(cek, &nonce, &item.obj_uuid)?);
+                            let aad = build_message_aad(
+                                &item.channel_id,
+                                &item.obj_uuid,
+                                &item.author_id,
+                                item.epoch,
+                                item.reply_to_id.as_deref(),
+                            )?;
+                            Ok(Zeroizing::new(aead_decrypt(&k_obj, &nonce, &ct, &aad)?))
+                        })();
+                        *out = dec;
+                    }
+                });
+            }
+        });
+    }
+
+    let count_u32 = u32::try_from(results.len())
+        .map_err(|_| "Batch decrypt count overflow".to_string())?;
+    let mut frame = Vec::with_capacity(4 + results.len() * 64);
+    frame.extend_from_slice(&count_u32.to_be_bytes());
+    for res in results {
+        match res {
+            Ok(pt) => {
+                let len = u32::try_from(pt.len())
+                    .map_err(|_| "Batch decrypt item length overflow".to_string())?;
+                frame.push(1u8);
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(&pt);
+            }
+            Err(err) => {
+                let bytes = err.as_bytes();
+                let len = u32::try_from(bytes.len())
+                    .map_err(|_| "Batch decrypt error length overflow".to_string())?;
+                frame.push(0u8);
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(bytes);
+            }
+        }
+    }
+    Ok(frame)
 }
 

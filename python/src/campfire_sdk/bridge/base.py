@@ -24,11 +24,16 @@ from campfire_sdk.models import BridgeNetwork
 
 MAX_BRIDGE_BODY_CHARS = 4000
 MAX_SSRF_REDIRECTS = 3
+MAX_ATTACHMENTS_PER_MESSAGE = 10
 
 _SINGLELINE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MULTILINE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MASS_MENTION_EVERYONE_RE = re.compile(r"(?<!\w)@everyone\b", re.IGNORECASE)
 _MASS_MENTION_HERE_RE = re.compile(r"(?<!\w)@here\b", re.IGNORECASE)
+_MASS_MENTION_ROOM_RE = re.compile(r"(?<!\w)@room\b", re.IGNORECASE)
+_RFC9110_MIME_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]{1,64}/[A-Za-z0-9!#$&^_.+-]{1,64}$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_LOOPBACK_ENDPOINT_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class BridgeError(RuntimeError):
@@ -49,10 +54,57 @@ def sanitize_bridge_text(
     return cleaned
 
 
+def sanitize_attachment_filename(
+    name: str | None,
+    fallback: str = "attachment",
+    max_chars: int = 128,
+) -> str:
+    """Sanitize untrusted attachment filenames against path/control/header injection."""
+    if not isinstance(name, str):
+        return fallback
+    cleaned = _SINGLELINE_CTRL_RE.sub("", name).strip()
+    if not cleaned:
+        return fallback
+    # Split on both POSIX and Windows separators and take the last non-empty segment.
+    parts = [p for p in re.split(r"[/\\]+", cleaned) if p]
+    if not parts:
+        return fallback
+    leaf = parts[-1].replace('"', "").replace("'", "").strip()
+    while leaf.startswith("."):
+        leaf = leaf[1:]
+    if _WIN_DRIVE_RE.match(leaf):
+        leaf = leaf[2:].lstrip(".")
+    leaf = leaf.strip()
+    if not leaf or leaf in (".", ".."):
+        return fallback
+    if len(leaf) > max_chars:
+        if "." in leaf and not leaf.endswith("."):
+            stem, ext = leaf.rsplit(".", 1)
+            ext_part = f".{ext}" if len(ext) <= 12 else ""
+            keep = max(1, max_chars - len(ext_part))
+            leaf = stem[:keep] + ext_part
+        else:
+            leaf = leaf[:max_chars]
+    return leaf or fallback
+
+
+def sanitize_content_type(content_type: str | None) -> str:
+    """Validate and normalize an RFC 9110 ``type/subtype`` MIME type."""
+    if not isinstance(content_type, str):
+        return "application/octet-stream"
+    if _SINGLELINE_CTRL_RE.search(content_type):
+        return "application/octet-stream"
+    base = content_type.split(";", 1)[0].strip().lower()
+    if not _RFC9110_MIME_RE.fullmatch(base):
+        return "application/octet-stream"
+    return base
+
+
 def neutralize_mass_mentions(text: str) -> str:
-    """Defang ``@everyone`` and ``@here`` pings across bridged networks."""
+    """Defang ``@everyone``, ``@here``, and ``@room`` pings across bridged networks."""
     out = _MASS_MENTION_EVERYONE_RE.sub("[at]everyone", text)
-    return _MASS_MENTION_HERE_RE.sub("[at]here", out)
+    out = _MASS_MENTION_HERE_RE.sub("[at]here", out)
+    return _MASS_MENTION_ROOM_RE.sub("[at]room", out)
 
 
 def format_bridged_body(text: str, *, max_chars: int = MAX_BRIDGE_BODY_CHARS) -> str:
@@ -108,6 +160,7 @@ _OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]
 _CLOUD_METADATA_IPS = frozenset(
     {
         ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("100.100.100.200"),
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
@@ -118,7 +171,65 @@ def _normalize_hostname(host: str) -> str:
     cleaned = host.strip().lower()
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
-    return cleaned.rstrip(".")
+    cleaned = cleaned.rstrip(".")
+    if not cleaned:
+        return ""
+    if not cleaned.isascii():
+        try:
+            cleaned = cleaned.encode("idna").decode("ascii").lower()
+        except UnicodeError as exc:
+            raise BridgeError(f"Invalid internationalized hostname: {host!r}") from exc
+    return cleaned
+
+
+def validate_tls_endpoint_url(
+    url: str,
+    *,
+    allowed_tls_schemes: tuple[str, ...] = ("https",),
+    allowed_loopback_schemes: tuple[str, ...] = ("https", "http"),
+    label: str = "endpoint",
+) -> str:
+    """Validate an external service endpoint URL, requiring TLS for non-loopback hosts."""
+    if not isinstance(url, str) or not url.strip():
+        raise BridgeError(f"Invalid {label} URL: must be non-empty")
+    cleaned = url.strip()
+    if _has_control_or_whitespace(cleaned):
+        raise BridgeError(f"Rejected {label} URL containing control characters or whitespace")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise BridgeError(f"Malformed {label} URL: {exc}") from exc
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise BridgeError(f"Rejected {label} URL containing embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise BridgeError(f"Rejected {label} URL containing query or fragment")
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise BridgeError(f"Invalid {label} URL: missing hostname")
+    host = _normalize_hostname(raw_host)
+    scheme = parsed.scheme.lower()
+    is_loopback = host in _LOOPBACK_ENDPOINT_HOSTS
+    if not is_loopback:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+    if is_loopback:
+        if scheme not in allowed_loopback_schemes:
+            raise BridgeError(
+                f"Unsupported {label} URL scheme {parsed.scheme!r} for loopback host"
+            )
+    elif scheme not in allowed_tls_schemes:
+        raise BridgeError(
+            f"{label} URL must use {'/'.join(allowed_tls_schemes)}:// for non-loopback hosts"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise BridgeError(f"Invalid port in {label} URL") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise BridgeError(f"Invalid port in {label} URL")
+    return cleaned.rstrip("/")
 
 
 def _has_control_or_whitespace(value: str) -> bool:
@@ -226,6 +337,7 @@ def is_ip_disallowed_for_ssrf(
     if (
         unwrapped in _CLOUD_METADATA_IPS
         or unwrapped.is_link_local
+        or (isinstance(unwrapped, ipaddress.IPv6Address) and unwrapped.is_site_local)
         or unwrapped.is_multicast
         or unwrapped.is_reserved
         or unwrapped.is_unspecified
@@ -440,69 +552,98 @@ async def download_external_attachment(
     allow_private: bool = False,
     headers: Mapping[str, str] | None = None,
     timeout: float = 15.0,
+    total_timeout: float | None = None,
 ) -> bytes:
     """SSRF-safe bounded attachment downloader with DNS pinning and redirect header stripping."""
     if max_bytes < 1:
         raise ValueError("max_bytes must be >= 1")
+    overall_timeout = total_timeout if total_timeout is not None else max(timeout * 2.0, 30.0)
     current_url = url
-    current_headers: dict[str, str] | None = dict(headers) if headers else None
-    for _ in range(MAX_SSRF_REDIRECTS + 1):
-        validated, pinned_ips = validate_and_resolve_external_url(
-            current_url, allow_private=allow_private
-        )
-        parsed = urlsplit(validated)
-        expected_host = _normalize_hostname(parsed.hostname or "")
-        if client is not None:
-            http = client
-            owns_hop_client = False
-        else:
-            http = httpx.AsyncClient(
-                transport=_PinnedAsyncTransport(expected_host, pinned_ips),
-                timeout=timeout,
-                follow_redirects=False,
-            )
-            owns_hop_client = True
-        try:
-            async with http.stream(
-                "GET",
-                validated,
-                headers=current_headers,
-                follow_redirects=False,
-            ) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("Location")
-                    if not location:
-                        raise BridgeError("Redirect response missing Location header")
-                    next_url = urljoin(validated, location)
-                    try:
-                        same_origin = _origin_tuple(next_url) == _origin_tuple(validated)
-                    except ValueError:
-                        same_origin = False
-                    if not same_origin:
-                        current_headers = _strip_cross_origin_headers(current_headers)
-                    current_url = next_url
-                    continue
-                resp.raise_for_status()
-                content_len = resp.headers.get("Content-Length")
-                if content_len is not None:
-                    try:
-                        if int(content_len) > max_bytes:
+    current_headers: dict[str, str] = dict(headers) if headers else {}
+    current_headers["Accept-Encoding"] = "identity"
+    try:
+        async with asyncio.timeout(overall_timeout):
+            for _ in range(MAX_SSRF_REDIRECTS + 1):
+                try:
+                    validated, pinned_ips = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            validate_and_resolve_external_url,
+                            current_url,
+                            allow_private=allow_private,
+                        ),
+                        timeout=timeout,
+                    )
+                except TimeoutError as exc:
+                    raise BridgeError("Timed out resolving attachment host") from exc
+                parsed = urlsplit(validated)
+                expected_host = _normalize_hostname(parsed.hostname or "")
+                if client is not None:
+                    http = client
+                    owns_hop_client = False
+                else:
+                    http = httpx.AsyncClient(
+                        transport=_PinnedAsyncTransport(expected_host, pinned_ips),
+                        timeout=timeout,
+                        follow_redirects=False,
+                        trust_env=False,
+                    )
+                    owns_hop_client = True
+                try:
+                    async with http.stream(
+                        "GET",
+                        validated,
+                        headers=current_headers,
+                        follow_redirects=False,
+                    ) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            location = resp.headers.get("Location")
+                            if not location:
+                                raise BridgeError("Redirect response missing Location header")
+                            next_url = urljoin(validated, location)
+                            try:
+                                same_origin = _origin_tuple(next_url) == _origin_tuple(validated)
+                            except ValueError:
+                                same_origin = False
+                            if not same_origin:
+                                current_headers = (
+                                    _strip_cross_origin_headers(current_headers) or {}
+                                )
+                            current_headers["Accept-Encoding"] = "identity"
+                            current_url = next_url
+                            continue
+                        resp.raise_for_status()
+                        content_enc = (resp.headers.get("Content-Encoding") or "").strip().lower()
+                        if content_enc and content_enc != "identity":
                             raise BridgeError(
-                                f"Attachment Content-Length {content_len} exceeds {max_bytes}"
+                                f"Rejected non-identity Content-Encoding: {content_enc!r}"
                             )
-                    except ValueError:
-                        pass
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise BridgeError(f"Attachment download exceeded {max_bytes} bytes")
-                    chunks.append(chunk)
-                return b"".join(chunks)
-        finally:
-            if owns_hop_client:
-                await http.aclose()
+                        content_len = resp.headers.get("Content-Length")
+                        if content_len is not None:
+                            try:
+                                if int(content_len) > max_bytes:
+                                    raise BridgeError(
+                                        f"Attachment Content-Length {content_len} exceeds {max_bytes}"
+                                    )
+                            except ValueError:
+                                pass
+                        chunks: list[bytes] = []
+                        total = 0
+                        if resp.is_stream_consumed:
+                            data = resp.content
+                            if len(data) > max_bytes:
+                                raise BridgeError(f"Attachment download exceeded {max_bytes} bytes")
+                            return data
+                        async for chunk in resp.aiter_raw():
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise BridgeError(f"Attachment download exceeded {max_bytes} bytes")
+                            chunks.append(chunk)
+                        return b"".join(chunks)
+                finally:
+                    if owns_hop_client:
+                        await http.aclose()
+    except TimeoutError as exc:
+        raise BridgeError("Attachment download timed out") from exc
     raise BridgeError("Too many redirects while downloading attachment")
 
 
