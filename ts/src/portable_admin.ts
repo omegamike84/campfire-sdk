@@ -282,6 +282,19 @@ export function listAiAgents(ctx: PortableDomainContext): Promise<Record<string,
   return ctx.requestJson<Record<string, any>[]>("GET", "/api/v1/admin/ai-agents");
 }
 
+export function getAiCompanionStatus(ctx: PortableDomainContext): Promise<Record<string, any>> {
+  return ctx.requestJson<Record<string, any>>("GET", "/api/v1/admin/ai-agents/status");
+}
+
+export function listAiProviderModels(
+  ctx: PortableDomainContext,
+  payload: Record<string, any>,
+): Promise<Record<string, any>> {
+  return ctx.requestJson<Record<string, any>>("POST", "/api/v1/admin/ai-agents/models", {
+    body: { ...payload },
+  });
+}
+
 export function createAiAgent(
   ctx: PortableDomainContext,
   payload: Record<string, any>,

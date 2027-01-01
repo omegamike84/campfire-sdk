@@ -1848,6 +1848,12 @@ export class CampfirePortableClient<
   listAiAgents(): Promise<Record<string, any>[]> {
     return adminApi.listAiAgents(this._domainCtx());
   }
+  getAiCompanionStatus(): Promise<Record<string, any>> {
+    return adminApi.getAiCompanionStatus(this._domainCtx());
+  }
+  listAiProviderModels(payload: Record<string, any>): Promise<Record<string, any>> {
+    return adminApi.listAiProviderModels(this._domainCtx(), payload);
+  }
   createAiAgent(payload: Record<string, any>): Promise<Record<string, any>> {
     return adminApi.createAiAgent(this._domainCtx(), payload);
   }

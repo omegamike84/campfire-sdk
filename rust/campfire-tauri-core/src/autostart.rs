@@ -32,7 +32,7 @@ impl AutostartConfig {
         Self {
             app_id: "org.campfire.desktop".to_string(),
             display_name: "Campfire".to_string(),
-            comment: "Post-quantum E2EE hangout desktop client".to_string(),
+            comment: "End-to-end encrypted, self-hosted desktop chat for text, voice, and video".to_string(),
             icon: "campfire-desktop".to_string(),
             windows_run_value: "Campfire".to_string(),
         }
