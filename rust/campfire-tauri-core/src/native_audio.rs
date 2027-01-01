@@ -320,6 +320,10 @@ pub struct NativeAudioEngineStatusDto {
     pub sframe_supported: bool,
     #[serde(default)]
     pub video_supported: bool,
+    #[serde(default)]
+    pub native_screen_capture_supported: bool,
+    #[serde(default)]
+    pub hardware_video_encoders: Vec<String>,
     pub direct_ptt_gate: bool,
     pub dsp_supported: bool,
     pub transport_backend: String,
@@ -409,6 +413,8 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
             ready_for_calls: ready,
             sframe_supported: true,
             video_supported: ready,
+            native_screen_capture_supported: false,
+            hardware_video_encoders: Vec::new(),
             direct_ptt_gate: true,
             dsp_supported: true,
             transport_backend: "livekit-rust-sframe-v1".to_string(),
@@ -433,6 +439,8 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
             ready_for_calls: false,
             sframe_supported: true,
             video_supported: false,
+            native_screen_capture_supported: false,
+            hardware_video_encoders: Vec::new(),
             direct_ptt_gate: true,
             dsp_supported: true,
             transport_backend: "sframe-foundation-js-fallback".to_string(),
@@ -991,6 +999,80 @@ pub async fn media_native_video_set_subscription(
     #[cfg(not(feature = "native-audio-transport"))]
     {
         let _ = (state, trimmed, kind, subscribed);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_video_sync_visible_cameras(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    identities: Option<Vec<String>>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        if let Some(sess) = session {
+            sess.sync_visible_cameras(identities)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, identities);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_screen_audio_start(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    target_id: Option<String>,
+) -> Result<bool, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        let Some(sess) = session else {
+            return Err("No active native audio/video session".into());
+        };
+        sess.start_screen_audio_track(target_id).await
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, target_id);
+        Err("native-audio-transport feature is disabled in this build".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_screen_audio_stop(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        if let Some(sess) = session {
+            sess.stop_screen_audio_track().await?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = state;
         Ok(())
     }
 }

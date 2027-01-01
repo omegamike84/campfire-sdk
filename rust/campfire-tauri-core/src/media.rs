@@ -792,7 +792,14 @@ pub(crate) fn is_valid_monitor_source(name: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn build_pw_record_args(target: &str, is_monitor: bool) -> Result<Vec<String>, String> {
+pub(crate) fn build_pw_record_args_with_channels(
+    target: &str,
+    is_monitor: bool,
+    channels: u16,
+) -> Result<Vec<String>, String> {
+    if channels != 1 && channels != 2 {
+        return Err(format!("Unsupported PipeWire channel count: {channels}"));
+    }
     if is_monitor {
         if !is_valid_monitor_source(target) {
             return Err("Invalid monitor audio source name".into());
@@ -801,7 +808,7 @@ pub(crate) fn build_pw_record_args(target: &str, is_monitor: bool) -> Result<Vec
             "--rate".into(),
             APP_AUDIO_SAMPLE_RATE.to_string(),
             "--channels".into(),
-            APP_AUDIO_CHANNELS.to_string(),
+            channels.to_string(),
             "--format".into(),
             "s16".into(),
             "--raw".into(),
@@ -819,7 +826,7 @@ pub(crate) fn build_pw_record_args(target: &str, is_monitor: bool) -> Result<Vec
             "--rate".into(),
             APP_AUDIO_SAMPLE_RATE.to_string(),
             "--channels".into(),
-            APP_AUDIO_CHANNELS.to_string(),
+            channels.to_string(),
             "--format".into(),
             "s16".into(),
             "--raw".into(),
@@ -827,6 +834,177 @@ pub(crate) fn build_pw_record_args(target: &str, is_monitor: bool) -> Result<Vec
             target.to_string(),
             "-".into(),
         ])
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_pw_record_args(target: &str, is_monitor: bool) -> Result<Vec<String>, String> {
+    build_pw_record_args_with_channels(target, is_monitor, APP_AUDIO_CHANNELS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", feature = "native-audio-transport"))]
+#[allow(dead_code)]
+pub(crate) const NATIVE_SCREEN_AUDIO_CHANNELS: u16 = 2;
+#[cfg(any(target_os = "linux", target_os = "windows", feature = "native-audio-transport"))]
+#[allow(dead_code)]
+pub(crate) const NATIVE_SCREEN_AUDIO_FRAME_SAMPLES: usize = 480 * 2; // 10 ms @ 48 kHz stereo
+
+#[allow(dead_code)]
+pub(crate) struct NativePcmLoopbackHandle {
+    stop_flag: Arc<AtomicBool>,
+    done_flag: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NativePcmLoopbackHandle {
+    #[allow(dead_code)]
+    pub fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !self.done_flag.load(Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if self.done_flag.load(Ordering::Acquire) {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+impl Drop for NativePcmLoopbackHandle {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn start_native_stereo_app_audio_capture(
+    target_id: Option<String>,
+    frame_tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+) -> Result<NativePcmLoopbackHandle, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (resolved_target, is_monitor) = match target_id.as_deref().map(str::trim) {
+            None | Some("") => (resolve_default_monitor_source()?, true),
+            Some(t) if is_valid_audio_target_id(t) => {
+                let allowed = list_linux_audio_apps();
+                if !allowed.iter().any(|a| a.id == t) {
+                    return Err(format!(
+                        "Audio capture target '{t}' is unavailable or belongs to Campfire (excluded to prevent voice echo)"
+                    ));
+                }
+                (t.to_string(), false)
+            }
+            Some(t) if is_valid_monitor_source(t) => (t.to_string(), true),
+            Some(_) => {
+                return Err(
+                    "Invalid audio capture target: must be a numeric sink-input id or valid .monitor source"
+                        .into(),
+                );
+            }
+        };
+
+        let args = build_pw_record_args_with_channels(
+            &resolved_target,
+            is_monitor,
+            NATIVE_SCREEN_AUDIO_CHANNELS,
+        )?;
+        let mut child = std::process::Command::new("pw-record")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn pw-record (stereo): {e}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to attach stdout pipe to pw-record (stereo)".to_string())?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let thread_stop = Arc::clone(&stop_flag);
+        let thread_done = Arc::clone(&done_flag);
+        let thread_child = Arc::clone(&child_arc);
+
+        let thread = std::thread::Builder::new()
+            .name("campfire-native-screen-audio".into())
+            .spawn(move || {
+                use std::io::Read;
+                const CHUNK_BYTES: usize = NATIVE_SCREEN_AUDIO_FRAME_SAMPLES * 2;
+                let mut buf = [0u8; CHUNK_BYTES];
+                let mut filled = 0usize;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match stdout.read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            filled += n;
+                            if filled == CHUNK_BYTES {
+                                let mut pcm = Vec::with_capacity(NATIVE_SCREEN_AUDIO_FRAME_SAMPLES);
+                                for chunk in buf.chunks_exact(2) {
+                                    pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                                }
+                                let _ = frame_tx.try_send(pcm);
+                                filled = 0;
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if let Ok(mut guard) = thread_child.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                thread_done.store(true, Ordering::Release);
+            })
+            .map_err(|e| {
+                if let Ok(mut guard) = child_arc.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                format!("Failed to start native stereo audio loopback thread: {e}")
+            })?;
+
+        Ok(NativePcmLoopbackHandle {
+            stop_flag,
+            done_flag,
+            child: child_arc,
+            thread: Some(thread),
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        media_windows::start_windows_native_stereo_pcm_loopback(target_id, frame_tx)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (target_id, frame_tx);
+        Err("Native stereo app audio loopback is not yet available on this platform.".into())
     }
 }
 
@@ -2199,5 +2377,25 @@ mod tests {
         assert!(resolve_process_loopback_target(Some("-5"), 4242).is_err());
         assert!(resolve_process_loopback_target(Some("abc"), 4242).is_err());
         assert!(resolve_process_loopback_target(Some("12345678901"), 4242).is_err());
+    }
+
+    #[test]
+    fn pw_record_args_support_mono_and_stereo_and_reject_invalid_channels() {
+        let mono = build_pw_record_args("42", false).expect("mono args");
+        assert!(mono.windows(2).any(|w| w == ["--channels", "1"]));
+        assert!(mono.windows(2).any(|w| w == ["--rate", "48000"]));
+
+        let stereo = build_pw_record_args_with_channels("42", false, 2).expect("stereo args");
+        assert!(stereo.windows(2).any(|w| w == ["--channels", "2"]));
+
+        let mon = build_pw_record_args_with_channels("sink.monitor", true, 2)
+            .expect("stereo monitor args");
+        assert!(mon.windows(2).any(|w| w == ["--channels", "2"]));
+        assert!(mon.windows(2).any(|w| w == ["--properties", "stream.capture.sink=true"]));
+
+        assert!(build_pw_record_args_with_channels("42", false, 0).is_err());
+        assert!(build_pw_record_args_with_channels("42", false, 3).is_err());
+        assert!(build_pw_record_args_with_channels("../bad", false, 2).is_err());
+        assert!(build_pw_record_args_with_channels("-bad.monitor", true, 2).is_err());
     }
 }

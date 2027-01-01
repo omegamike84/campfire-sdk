@@ -653,3 +653,375 @@ fn run_wasapi_loopback_loop(
         Ok(())
     }
 }
+
+fn convert_wasapi_packet_to_s16_stereo(
+    data: *const u8,
+    frames: u32,
+    channels: usize,
+    bits_per_sample: u16,
+    format_tag: u16,
+    out: &mut Vec<i16>,
+) {
+    if frames == 0 || channels == 0 || data.is_null() {
+        return;
+    }
+    let total_samples = (frames as usize) * channels;
+    let f32_to_i16 = |v: f32| -> i16 {
+        let s = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        (s * 32767.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+    };
+    if bits_per_sample == 32
+        && (format_tag == WAVE_FORMAT_IEEE_FLOAT || format_tag == WAVE_FORMAT_EXTENSIBLE)
+    {
+        unsafe {
+            let bytes = std::slice::from_raw_parts(data, total_samples * 4);
+            for f in 0..frames as usize {
+                let base = f * channels * 4;
+                let l = f32::from_le_bytes([
+                    bytes[base],
+                    bytes[base + 1],
+                    bytes[base + 2],
+                    bytes[base + 3],
+                ]);
+                let r = if channels >= 2 {
+                    let rb = base + 4;
+                    f32::from_le_bytes([bytes[rb], bytes[rb + 1], bytes[rb + 2], bytes[rb + 3]])
+                } else {
+                    l
+                };
+                out.push(f32_to_i16(l));
+                out.push(f32_to_i16(r));
+            }
+        }
+    } else if bits_per_sample == 16
+        && (format_tag == WAVE_FORMAT_PCM || format_tag == WAVE_FORMAT_EXTENSIBLE)
+    {
+        unsafe {
+            let bytes = std::slice::from_raw_parts(data, total_samples * 2);
+            for f in 0..frames as usize {
+                let base = f * channels * 2;
+                let l = i16::from_le_bytes([bytes[base], bytes[base + 1]]);
+                let r = if channels >= 2 {
+                    let rb = base + 2;
+                    i16::from_le_bytes([bytes[rb], bytes[rb + 1]])
+                } else {
+                    l
+                };
+                out.push(l);
+                out.push(r);
+            }
+        }
+    }
+}
+
+pub(super) fn start_windows_native_stereo_pcm_loopback(
+    target_id: Option<String>,
+    frame_tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+) -> Result<super::NativePcmLoopbackHandle, String> {
+    let target = resolve_process_loopback_target(target_id.as_deref(), std::process::id())?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_flag);
+    let thread_done = Arc::clone(&done_flag);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+    let thread = std::thread::Builder::new()
+        .name("campfire-wasapi-native-stereo".into())
+        .spawn(move || {
+            let _ = run_wasapi_stereo_pcm_loop(target, frame_tx, Arc::clone(&thread_stop), ready_tx);
+            thread_done.store(true, Ordering::Release);
+        })
+        .map_err(|e| format!("Failed to spawn WASAPI stereo loopback thread: {e}"))?;
+
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(super::NativePcmLoopbackHandle {
+            stop_flag,
+            done_flag,
+            thread: Some(thread),
+        }),
+        Ok(Err(e)) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            Err("Timed out initializing Windows WASAPI stereo process loopback".into())
+        }
+    }
+}
+
+fn run_wasapi_stereo_pcm_loop(
+    target: ProcessLoopbackTarget,
+    frame_tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+    stop_flag: Arc<AtomicBool>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+) -> Result<(), String> {
+    unsafe {
+        let co_hr = CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32);
+        let did_co_init = co_hr >= 0;
+        let cleanup_com = |did_init: bool| {
+            if did_init {
+                CoUninitialize();
+            }
+        };
+
+        let activate_event = CreateEventW(ptr::null(), 1, 0, ptr::null());
+        if activate_event.is_null() {
+            let msg = "CreateEventW failed for WASAPI stereo activation".to_string();
+            let _ = ready_tx.send(Err(msg.clone()));
+            cleanup_com(did_co_init);
+            return Err(msg);
+        }
+
+        let (mode, target_pid) = match target {
+            ProcessLoopbackTarget::IncludeProcessTree(pid) => {
+                (PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, pid)
+            }
+            ProcessLoopbackTarget::ExcludeSelfTree(pid) => {
+                (PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, pid)
+            }
+        };
+        let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: target_pid,
+                    ProcessLoopbackMode: mode,
+                },
+            },
+        };
+        let propvar = PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                            pBlobData: &mut activation_params as *mut _ as *mut u8,
+                        },
+                    },
+                },
+            },
+        };
+        let handler = Box::into_raw(Box::new(CompletionHandler {
+            vtbl: &COMPLETION_VTBL,
+            ref_count: AtomicU32::new(1),
+            event: activate_event,
+            hr: AtomicI32::new(-1),
+            audio_client: std::sync::Mutex::new(ptr::null_mut()),
+        }));
+        let mut async_op: *mut c_void = ptr::null_mut();
+        let hr = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IID_IAUDIOCLIENT,
+            &propvar,
+            handler as *mut c_void,
+            &mut async_op,
+        );
+        if hr < 0 {
+            release_com(handler as *mut c_void);
+            CloseHandle(activate_event);
+            let msg = format!(
+                "ActivateAudioInterfaceAsync (stereo) failed (HRESULT 0x{:08X})",
+                hr as u32
+            );
+            let _ = ready_tx.send(Err(msg.clone()));
+            cleanup_com(did_co_init);
+            return Err(msg);
+        }
+        let wait_res = WaitForSingleObject(activate_event, 4_000);
+        if !async_op.is_null() {
+            release_com(async_op);
+        }
+        let activation_hr = (*handler).hr.load(Ordering::Acquire);
+        let audio_client = (*handler)
+            .audio_client
+            .lock()
+            .map(|mut g| {
+                let p = *g;
+                *g = ptr::null_mut();
+                p
+            })
+            .unwrap_or(ptr::null_mut());
+        release_com(handler as *mut c_void);
+        CloseHandle(activate_event);
+        if wait_res != WAIT_OBJECT_0 || activation_hr < 0 || audio_client.is_null() {
+            if !audio_client.is_null() {
+                release_com(audio_client);
+            }
+            let msg = format!(
+                "WASAPI stereo loopback activation failed (HRESULT 0x{:08X})",
+                activation_hr as u32
+            );
+            let _ = ready_tx.send(Err(msg.clone()));
+            cleanup_com(did_co_init);
+            return Err(msg);
+        }
+
+        let ac_vtbl = *(audio_client as *const *const IAudioClientVtbl);
+        let desired = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM,
+            nChannels: super::NATIVE_SCREEN_AUDIO_CHANNELS,
+            nSamplesPerSec: APP_AUDIO_SAMPLE_RATE,
+            nAvgBytesPerSec: APP_AUDIO_SAMPLE_RATE * (super::NATIVE_SCREEN_AUDIO_CHANNELS as u32) * 2,
+            nBlockAlign: super::NATIVE_SCREEN_AUDIO_CHANNELS * 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let sample_event = CreateEventW(ptr::null(), 0, 0, ptr::null());
+        if sample_event.is_null() {
+            release_com(audio_client);
+            let msg = "CreateEventW failed for WASAPI stereo sample event".to_string();
+            let _ = ready_tx.send(Err(msg.clone()));
+            cleanup_com(did_co_init);
+            return Err(msg);
+        }
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let mut init_hr = ((*ac_vtbl).initialize)(
+            audio_client,
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            100_000, // 10 ms buffer
+            0,
+            &desired,
+            ptr::null(),
+        );
+        let (eff_ch, eff_bits, eff_tag) = if init_hr >= 0 {
+            (2usize, 16u16, WAVE_FORMAT_PCM)
+        } else {
+            let mut mix_ptr: *mut WAVEFORMATEX = ptr::null_mut();
+            let _ = ((*ac_vtbl).get_mix_format)(audio_client, &mut mix_ptr);
+            if mix_ptr.is_null() {
+                CloseHandle(sample_event);
+                release_com(audio_client);
+                let msg = format!(
+                    "IAudioClient::Initialize (stereo) failed (HRESULT 0x{:08X})",
+                    init_hr as u32
+                );
+                let _ = ready_tx.send(Err(msg.clone()));
+                cleanup_com(did_co_init);
+                return Err(msg);
+            }
+            init_hr = ((*ac_vtbl).initialize)(
+                audio_client,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                100_000,
+                0,
+                mix_ptr,
+                ptr::null(),
+            );
+            let mf = &*mix_ptr;
+            let tuple = (mf.nChannels as usize, mf.wBitsPerSample, mf.wFormatTag);
+            CoTaskMemFree(mix_ptr as *const c_void);
+            tuple
+        };
+        if init_hr < 0 {
+            CloseHandle(sample_event);
+            release_com(audio_client);
+            let msg = format!(
+                "IAudioClient::Initialize (stereo) failed (HRESULT 0x{:08X})",
+                init_hr as u32
+            );
+            let _ = ready_tx.send(Err(msg.clone()));
+            cleanup_com(did_co_init);
+            return Err(msg);
+        }
+
+        let _ = ((*ac_vtbl).set_event_handle)(audio_client, sample_event);
+        let mut capture_client: *mut c_void = ptr::null_mut();
+        let svc_hr =
+            ((*ac_vtbl).get_service)(audio_client, &IID_IAUDIOCAPTURECLIENT, &mut capture_client);
+        if svc_hr < 0 || capture_client.is_null() {
+            CloseHandle(sample_event);
+            release_com(audio_client);
+            let msg = format!(
+                "IAudioClient::GetService(IAudioCaptureClient) failed (HRESULT 0x{:08X})",
+                svc_hr as u32
+            );
+            let _ = ready_tx.send(Err(msg.clone()));
+            cleanup_com(did_co_init);
+            return Err(msg);
+        }
+        let start_hr = ((*ac_vtbl).start)(audio_client);
+        if start_hr < 0 {
+            release_com(capture_client);
+            CloseHandle(sample_event);
+            release_com(audio_client);
+            let msg = format!(
+                "IAudioClient::Start (stereo) failed (HRESULT 0x{:08X})",
+                start_hr as u32
+            );
+            let _ = ready_tx.send(Err(msg.clone()));
+            cleanup_com(did_co_init);
+            return Err(msg);
+        }
+        let _ = ready_tx.send(Ok(()));
+
+        let cc_vtbl = *(capture_client as *const *const IAudioCaptureClientVtbl);
+        let mut pending = Vec::<i16>::with_capacity(super::NATIVE_SCREEN_AUDIO_FRAME_SAMPLES * 4);
+        while !stop_flag.load(Ordering::Relaxed) {
+            let _ = WaitForSingleObject(sample_event, 20);
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            loop {
+                let mut packet_frames: u32 = 0;
+                if ((*cc_vtbl).get_next_packet_size)(capture_client, &mut packet_frames) < 0
+                    || packet_frames == 0
+                {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags_out: u32 = 0;
+                let mut dev_pos: u64 = 0;
+                let mut qpc_pos: u64 = 0;
+                if ((*cc_vtbl).get_buffer)(
+                    capture_client,
+                    &mut data_ptr,
+                    &mut num_frames,
+                    &mut flags_out,
+                    &mut dev_pos,
+                    &mut qpc_pos,
+                ) < 0
+                {
+                    break;
+                }
+                if (flags_out & AUDCLNT_BUFFERFLAGS_SILENT) != 0 {
+                    pending.resize(pending.len() + (num_frames as usize) * 2, 0i16);
+                } else {
+                    convert_wasapi_packet_to_s16_stereo(
+                        data_ptr,
+                        num_frames,
+                        eff_ch,
+                        eff_bits,
+                        eff_tag,
+                        &mut pending,
+                    );
+                }
+                let _ = ((*cc_vtbl).release_buffer)(capture_client, num_frames);
+                while pending.len() >= super::NATIVE_SCREEN_AUDIO_FRAME_SAMPLES {
+                    let chunk: Vec<i16> = pending
+                        .drain(..super::NATIVE_SCREEN_AUDIO_FRAME_SAMPLES)
+                        .collect();
+                    let _ = frame_tx.try_send(chunk);
+                }
+            }
+        }
+
+        let _ = ((*ac_vtbl).stop)(audio_client);
+        release_com(capture_client);
+        CloseHandle(sample_event);
+        release_com(audio_client);
+        cleanup_com(did_co_init);
+        Ok(())
+    }
+}
