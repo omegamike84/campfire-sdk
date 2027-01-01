@@ -433,8 +433,13 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
             ready_for_calls: ready,
             sframe_supported: true,
             video_supported: ready,
-            native_screen_capture_supported: false,
-            hardware_video_encoders: Vec::new(),
+            native_screen_capture_supported: ready
+                && cfg!(any(
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_os = "macos"
+                )),
+            hardware_video_encoders: engine::probe_hardware_video_encoders(),
             direct_ptt_gate: true,
             dsp_supported: true,
             transport_backend: "livekit-rust-sframe-v1".to_string(),
@@ -575,10 +580,28 @@ pub enum NativeAudioEventDto {
     Disconnected { reason: String },
 }
 
+#[cfg(not(feature = "native-audio-transport"))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeDesktopSourceDto {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub display_id: i64,
+}
+
+#[cfg(not(feature = "native-audio-transport"))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeScreenStartResultDto {
+    pub started: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[cfg(feature = "native-audio-transport")]
 pub use engine::{
     NativeAudioConnectParams, NativeAudioConnectResultDto, NativeAudioDeviceDto,
-    NativeAudioDeviceListDto, NativeAudioEventDto,
+    NativeAudioDeviceListDto, NativeAudioEventDto, NativeDesktopSourceDto,
+    NativeScreenStartResultDto,
 };
 
 #[tauri::command]
@@ -898,6 +921,7 @@ pub async fn media_native_video_start(
     height: u32,
     max_bitrate: Option<u64>,
     max_framerate: Option<f64>,
+    content_hint: Option<String>,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
     #[cfg(feature = "native-audio-transport")]
@@ -909,12 +933,27 @@ pub async fn media_native_video_start(
         let Some(sess) = session else {
             return Err("No active native audio/video session".into());
         };
-        sess.start_video_track(&kind, width, height, max_bitrate, max_framerate)
-            .await
+        sess.start_video_track(
+            &kind,
+            width,
+            height,
+            max_bitrate,
+            max_framerate,
+            content_hint.as_deref(),
+        )
+        .await
     }
     #[cfg(not(feature = "native-audio-transport"))]
     {
-        let _ = (state, kind, width, height, max_bitrate, max_framerate);
+        let _ = (
+            state,
+            kind,
+            width,
+            height,
+            max_bitrate,
+            max_framerate,
+            content_hint,
+        );
         Err("native-audio-transport feature is disabled in this build".into())
     }
 }
@@ -1101,6 +1140,79 @@ pub async fn media_native_screen_audio_stop(
         };
         if let Some(sess) = session {
             sess.stop_screen_audio_track().await?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = state;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_list_desktop_sources(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<NativeDesktopSourceDto>, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        tokio::task::spawn_blocking(engine::list_native_desktop_sources)
+            .await
+            .map_err(|e| format!("Failed listing native desktop sources: {e}"))
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_screen_capture_start(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    source_id: Option<String>,
+    preset: Option<String>,
+    content_hint: Option<String>,
+) -> Result<NativeScreenStartResultDto, String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        let Some(sess) = session else {
+            return Err("No active native audio/video session".into());
+        };
+        sess.start_direct_screen_capture(
+            source_id,
+            preset.as_deref(),
+            content_hint.as_deref(),
+        )
+        .await
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, source_id, preset, content_hint);
+        Err("native-audio-transport feature is disabled in this build".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_screen_capture_stop(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        if let Some(sess) = session {
+            sess.stop_direct_screen_capture().await?;
         }
         Ok(())
     }

@@ -30,6 +30,10 @@ use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::webrtc::desktop_capturer::{
+    CaptureError, CaptureSource, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
+    DesktopFrame,
+};
 use livekit::webrtc::native::apm::AudioProcessingModule;
 use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::peer_connection_factory::{IceServer, IceTransportsType, RtcConfiguration};
@@ -41,7 +45,8 @@ use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProvid
 use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::id::TrackSid;
 use livekit::options::{
-    AudioEncoding, DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding,
+    AudioEncoding, DegradationPreference, FecProtection, TrackPublishOptions, VideoCodec,
+    VideoEncoderBackend, VideoEncoding,
 };
 use livekit::participant::Participant;
 use livekit::publication::TrackPublication;
@@ -116,6 +121,21 @@ pub struct NativeAudioConnectParams {
     pub relay_ice_servers: Option<Vec<NativeIceServerDto>>,
     #[serde(default)]
     pub audio_profile: Option<AudioProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeDesktopSourceDto {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub display_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeScreenStartResultDto {
+    pub started: bool,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2133,6 +2153,275 @@ pub fn i420_buffer_to_rgba(i420: &I420Buffer) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Hardware Video Encoder Negotiation & Direct DesktopCapturer (Wave 32.3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeVideoPublishPlan {
+    pub video_codec: VideoCodec,
+    pub video_encoder: VideoEncoderBackend,
+    pub simulcast: bool,
+    pub fec: FecProtection,
+    pub degradation_preference: DegradationPreference,
+    pub max_bitrate: u64,
+    pub max_framerate: f64,
+}
+
+pub fn probe_hardware_video_encoders() -> Vec<String> {
+    let mut out = Vec::new();
+    for backend in VideoEncoderBackend::list_available() {
+        let name = match backend {
+            VideoEncoderBackend::Nvenc => "nvenc",
+            VideoEncoderBackend::Vaapi => "vaapi",
+            VideoEncoderBackend::VideoToolbox => "videotoolbox",
+            VideoEncoderBackend::Hardware => "hardware",
+            VideoEncoderBackend::Auto
+            | VideoEncoderBackend::Software
+            | VideoEncoderBackend::PreEncoded
+            | _ => continue,
+        };
+        if !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+pub fn select_native_video_publish_config(
+    is_screen: bool,
+    max_bitrate: Option<u64>,
+    max_framerate: Option<f64>,
+    content_hint: Option<&str>,
+    available_backends: &[VideoEncoderBackend],
+) -> NativeVideoPublishPlan {
+    let has_hw = available_backends.iter().any(|b| {
+        matches!(
+            b,
+            VideoEncoderBackend::Hardware
+                | VideoEncoderBackend::Nvenc
+                | VideoEncoderBackend::Vaapi
+                | VideoEncoderBackend::VideoToolbox
+        )
+    });
+    let (video_codec, video_encoder) = if has_hw {
+        (VideoCodec::H264, VideoEncoderBackend::Hardware)
+    } else {
+        (VideoCodec::VP8, VideoEncoderBackend::Auto)
+    };
+    let default_fps = if is_screen { 30.0 } else { 24.0 };
+    let fps = max_framerate.unwrap_or(default_fps).clamp(5.0, 60.0);
+    let default_bitrate = if is_screen {
+        if fps >= 45.0 {
+            4_500_000
+        } else {
+            2_500_000
+        }
+    } else {
+        1_200_000
+    };
+    let bitrate = max_bitrate
+        .unwrap_or(default_bitrate)
+        .clamp(100_000, 8_000_000);
+    let hint_is_motion = content_hint
+        .map(|h| h.trim().eq_ignore_ascii_case("motion"))
+        .unwrap_or(false);
+    let (simulcast, fec, degradation_preference) = if is_screen {
+        let deg = if hint_is_motion || fps >= 45.0 {
+            DegradationPreference::MaintainFramerate
+        } else {
+            DegradationPreference::MaintainResolution
+        };
+        (false, FecProtection::adaptive(), deg)
+    } else {
+        (
+            true,
+            FecProtection::DISABLED,
+            DegradationPreference::MaintainFramerate,
+        )
+    };
+    NativeVideoPublishPlan {
+        video_codec,
+        video_encoder,
+        simulcast,
+        fec,
+        degradation_preference,
+        max_bitrate: bitrate,
+        max_framerate: fps,
+    }
+}
+
+/// Converts a WebRTC `DesktopFrame` BGRA little-endian buffer (= libyuv `ARGB`)
+/// into a tightly-packed `I420Buffer`, cropping odd trailing pixels and scaling
+/// down when larger than `max_w x max_h`.
+pub fn bgra_desktop_frame_to_i420(
+    bgra: &[u8],
+    stride: u32,
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Result<I420Buffer, String> {
+    if src_w < 2 || src_h < 2 {
+        return Err(format!("Desktop frame too small: {src_w}x{src_h}"));
+    }
+    let w = src_w & !1;
+    let h = src_h & !1;
+    let row_min_bytes = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "Desktop frame width overflow".to_string())?;
+    if (stride as usize) < row_min_bytes {
+        return Err(format!(
+            "Desktop frame stride {stride} smaller than row bytes {row_min_bytes}"
+        ));
+    }
+    let required = (stride as usize)
+        .checked_mul((h as usize).saturating_sub(1))
+        .and_then(|n| n.checked_add(row_min_bytes))
+        .ok_or_else(|| "Desktop frame size overflow".to_string())?;
+    if bgra.len() < required {
+        return Err(format!(
+            "Desktop frame buffer too short: got {}, need at least {required}",
+            bgra.len()
+        ));
+    }
+
+    let mut i420 = I420Buffer::new(w, h);
+    let (stride_y, stride_u, stride_v) = i420.strides();
+    let (dst_y, dst_u, dst_v) = i420.data_mut();
+    yuv_helper::argb_to_i420(
+        bgra,
+        stride,
+        dst_y,
+        stride_y,
+        dst_u,
+        stride_u,
+        dst_v,
+        stride_v,
+        w as i32,
+        h as i32,
+    );
+
+    let clamped_max_w = max_w.clamp(2, CFVF_MAX_WIDTH) & !1;
+    let clamped_max_h = max_h.clamp(2, CFVF_MAX_HEIGHT) & !1;
+    let (dst_w, dst_h) = compute_scaled_even_dims(w, h, clamped_max_w, clamped_max_h);
+    if dst_w != w || dst_h != h {
+        i420 = i420.scale(dst_w as i32, dst_h as i32);
+    }
+    Ok(i420)
+}
+
+pub fn list_native_desktop_sources() -> Vec<NativeDesktopSourceDto> {
+    let mut out = Vec::new();
+    for (source_type, kind) in [
+        (DesktopCaptureSourceType::Screen, "screen"),
+        (DesktopCaptureSourceType::Window, "window"),
+    ] {
+        let mut opts = DesktopCapturerOptions::new(source_type);
+        opts.set_include_cursor(true);
+        if let Some(capturer) = DesktopCapturer::new(opts) {
+            for src in capturer.get_source_list() {
+                if out.len() >= 64 {
+                    break;
+                }
+                let title = src.title().trim().to_string();
+                out.push(NativeDesktopSourceDto {
+                    id: format!("{kind}:{}", src.id()),
+                    kind: kind.to_string(),
+                    title: if title.is_empty() {
+                        format!("{} {}", if kind == "screen" { "Display" } else { "Window" }, src.id())
+                    } else {
+                        title
+                    },
+                    display_id: src.display_id(),
+                });
+            }
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if out.is_empty() {
+        out.push(NativeDesktopSourceDto {
+            id: "system-picker".to_string(),
+            kind: "screen".to_string(),
+            title: "System Screen Picker".to_string(),
+            display_id: -1,
+        });
+    }
+    out
+}
+
+fn create_desktop_capturer_and_source(
+    source_id: Option<&str>,
+) -> Result<(DesktopCapturer, Option<CaptureSource>), String> {
+    let trimmed = source_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "system-picker");
+
+    if let Some(id_str) = trimmed {
+        let (source_type, raw_id) = if let Some(rest) = id_str.strip_prefix("window:") {
+            (DesktopCaptureSourceType::Window, rest)
+        } else if let Some(rest) = id_str.strip_prefix("screen:") {
+            (DesktopCaptureSourceType::Screen, rest)
+        } else {
+            (DesktopCaptureSourceType::Screen, id_str)
+        };
+        let target_id: u64 = raw_id
+            .parse()
+            .map_err(|_| format!("Invalid desktop source id: {id_str}"))?;
+        let mut opts = DesktopCapturerOptions::new(source_type);
+        opts.set_include_cursor(true);
+        let capturer = DesktopCapturer::new(opts)
+            .ok_or_else(|| "Native OS desktop capturer is unavailable".to_string())?;
+        let selected = capturer
+            .get_source_list()
+            .into_iter()
+            .find(|s| s.id() == target_id);
+        let Some(src) = selected else {
+            return Err(format!("Desktop capture source not found: {id_str}"));
+        };
+        return Ok((capturer, Some(src)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut generic_opts = DesktopCapturerOptions::new(DesktopCaptureSourceType::Generic);
+        generic_opts.set_include_cursor(true);
+        if let Some(capturer) = DesktopCapturer::new(generic_opts) {
+            return Ok((capturer, None));
+        }
+    }
+
+    let mut screen_opts = DesktopCapturerOptions::new(DesktopCaptureSourceType::Screen);
+    screen_opts.set_include_cursor(true);
+    let capturer = DesktopCapturer::new(screen_opts)
+        .ok_or_else(|| "Native OS desktop capturer is unavailable".to_string())?;
+    let first = capturer.get_source_list().into_iter().next();
+    Ok((capturer, first))
+}
+
+struct NativeScreenCaptureThread {
+    stop_flag: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NativeScreenCaptureThread {
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for NativeScreenCaptureThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Active Session
 // ---------------------------------------------------------------------------
 
@@ -2167,6 +2456,9 @@ pub struct ActiveNativeAudioSession {
     local_cam: Arc<Mutex<Option<PublishedNativeVideo>>>,
     local_screen: Arc<Mutex<Option<PublishedNativeVideo>>>,
     local_screen_audio: Arc<Mutex<Option<PublishedNativeScreenAudio>>>,
+    local_screen_capturer: Arc<Mutex<Option<NativeScreenCaptureThread>>>,
+    on_video_frame: Option<Channel<InvokeResponseBody>>,
+    local_identity: String,
     visible_cameras: Arc<Mutex<Option<HashSet<String>>>>,
     apm: Arc<Mutex<ApmState>>,
     mixer_cmds: Arc<MixerCommandQueue>,
@@ -2196,6 +2488,7 @@ impl ActiveNativeAudioSession {
         height: u32,
         max_bitrate: Option<u64>,
         max_framerate: Option<f64>,
+        content_hint: Option<&str>,
     ) -> Result<(), String> {
         let is_screen = match kind {
             "camera" => false,
@@ -2221,26 +2514,31 @@ impl ActiveNativeAudioSession {
         let track_name = if is_screen { "screen_share" } else { "camera" };
         let track =
             LocalVideoTrack::create_video_track(track_name, RtcVideoSource::Native(source.clone()));
-        let default_bitrate = if is_screen { 2_500_000 } else { 1_200_000 };
-        let default_fps = if is_screen { 30.0 } else { 24.0 };
+        let available_backends: Vec<VideoEncoderBackend> =
+            VideoEncoderBackend::list_available().into_iter().collect();
+        let plan = select_native_video_publish_config(
+            is_screen,
+            max_bitrate,
+            max_framerate,
+            content_hint,
+            &available_backends,
+        );
         let options = TrackPublishOptions {
             source: if is_screen {
                 TrackSource::Screenshare
             } else {
                 TrackSource::Camera
             },
-            video_codec: VideoCodec::VP8,
-            simulcast: false,
-            red: false,
+            video_codec: plan.video_codec,
+            video_encoder: plan.video_encoder,
+            simulcast: plan.simulcast,
+            fec: plan.fec,
+            red: false, // RED is incompatible with SFrame E2EE
             video_encoding: Some(VideoEncoding {
-                max_bitrate: max_bitrate.unwrap_or(default_bitrate).clamp(100_000, 6_000_000),
-                max_framerate: max_framerate.unwrap_or(default_fps).clamp(5.0, 60.0),
+                max_bitrate: plan.max_bitrate,
+                max_framerate: plan.max_framerate,
             }),
-            degradation_preference: Some(if is_screen {
-                DegradationPreference::MaintainResolution
-            } else {
-                DegradationPreference::MaintainFramerate
-            }),
+            degradation_preference: Some(plan.degradation_preference),
             ..Default::default()
         };
         let publication = self
@@ -2257,6 +2555,209 @@ impl ActiveNativeAudioSession {
             sid: publication.sid(),
         });
         Ok(())
+    }
+
+    pub async fn start_direct_screen_capture(
+        &self,
+        source_id: Option<String>,
+        preset: Option<&str>,
+        content_hint: Option<&str>,
+    ) -> Result<NativeScreenStartResultDto, String> {
+        let _ = self.stop_direct_screen_capture().await;
+
+        let (max_w, max_h, fps, bitrate) = match preset.map(str::trim) {
+            Some("1080p60") => (1920u32, 1080u32, 60.0f64, 4_500_000u64),
+            _ => (1280u32, 720u32, 30.0f64, 2_500_000u64),
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (init_tx, init_rx) = std_mpsc::channel::<Result<(), String>>();
+        let (source_tx, source_rx) = std_mpsc::channel::<NativeVideoSource>();
+        let thread_stop = Arc::clone(&stop_flag);
+        let thread_shutdown = Arc::clone(&self.shutdown);
+        let preview_channel = self.on_video_frame.clone();
+        let preview_identity = self.local_identity.clone();
+        let started_at = self.started_at;
+
+        let join = std::thread::Builder::new()
+            .name("campfire-screen-cap".into())
+            .spawn(move || {
+                let (mut capturer, selected_source) =
+                    match create_desktop_capturer_and_source(source_id.as_deref()) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                let _ = init_tx.send(Ok(()));
+
+                let Ok(video_source) = source_rx.recv_timeout(Duration::from_secs(10)) else {
+                    return;
+                };
+
+                let frame_interval = Duration::from_secs_f64(1.0 / fps.max(5.0));
+                let preview_interval = Duration::from_millis(66); // <= 15 fps local preview
+                let last_preview = Arc::new(Mutex::new(Instant::now() - preview_interval));
+                let cb_source = video_source.clone();
+                let cb_preview = preview_channel;
+                let cb_identity = preview_identity;
+                let cb_last_preview = Arc::clone(&last_preview);
+                let cb_permanent_err = Arc::new(AtomicBool::new(false));
+                let cb_err_flag = Arc::clone(&cb_permanent_err);
+
+                capturer.start_capture(selected_source, move |res: Result<DesktopFrame, CaptureError>| {
+                    match res {
+                        Ok(frame) => {
+                            let sw = frame.width();
+                            let sh = frame.height();
+                            if sw < 2 || sh < 2 {
+                                return;
+                            }
+                            let Ok(mut i420) = bgra_desktop_frame_to_i420(
+                                frame.data(),
+                                frame.stride(),
+                                sw as u32,
+                                sh as u32,
+                                max_w,
+                                max_h,
+                            ) else {
+                                return;
+                            };
+                            let preview_packet = if let Some(ref ch) = cb_preview {
+                                let should_emit = cb_last_preview
+                                    .lock()
+                                    .map(|mut t| {
+                                        if t.elapsed() >= preview_interval {
+                                            *t = Instant::now();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(false);
+                                if should_emit {
+                                    let (pw, ph) = compute_scaled_even_dims(
+                                        i420.width(),
+                                        i420.height(),
+                                        960,
+                                        540,
+                                    );
+                                    let yuv = if pw != i420.width() || ph != i420.height() {
+                                        let scaled = i420.scale(pw as i32, ph as i32);
+                                        pack_i420_planes(&scaled)
+                                    } else {
+                                        pack_i420_planes(&i420)
+                                    };
+                                    encode_cfvf_i420_frame(
+                                        CFVF_KIND_SCREEN,
+                                        &cb_identity,
+                                        pw as u16,
+                                        ph as u16,
+                                        &yuv,
+                                    )
+                                    .ok()
+                                    .map(|pkt| (ch, pkt))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let timestamp_us = started_at.elapsed().as_micros() as i64;
+                            let _ = cb_source.capture_frame(&VideoFrame {
+                                rotation: VideoRotation::VideoRotation0,
+                                timestamp_us,
+                                frame_metadata: None,
+                                buffer: i420,
+                            });
+                            if let Some((ch, packet)) = preview_packet {
+                                let _ = ch.send(InvokeResponseBody::Raw(packet));
+                            }
+                        }
+                        Err(CaptureError::Permanent) => {
+                            cb_err_flag.store(true, Ordering::Release);
+                        }
+                        Err(CaptureError::Temporary) => {}
+                    }
+                });
+
+                while !thread_stop.load(Ordering::Acquire)
+                    && !thread_shutdown.load(Ordering::Acquire)
+                    && !cb_permanent_err.load(Ordering::Acquire)
+                {
+                    let tick_start = Instant::now();
+                    capturer.capture_frame();
+                    let elapsed = tick_start.elapsed();
+                    if elapsed < frame_interval {
+                        std::thread::sleep(frame_interval - elapsed);
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn native screen capture thread: {e}"))?;
+
+        match init_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = join.join();
+                return Err(e);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                return Err("Native screen capturer initialization timed out".to_string());
+            }
+        }
+
+        if let Err(e) = self
+            .start_video_track("screen", max_w, max_h, Some(bitrate), Some(fps), content_hint)
+            .await
+        {
+            stop_flag.store(true, Ordering::Release);
+            drop(source_tx);
+            let _ = join.join();
+            return Err(e);
+        }
+
+        let source_opt = self
+            .local_screen
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|e| e.source.clone()));
+        let Some(video_source) = source_opt else {
+            stop_flag.store(true, Ordering::Release);
+            drop(source_tx);
+            let _ = join.join();
+            return Err("Published native screen video source missing".to_string());
+        };
+        let _ = source_tx.send(video_source);
+
+        if let Ok(mut guard) = self.local_screen_capturer.lock() {
+            *guard = Some(NativeScreenCaptureThread {
+                stop_flag,
+                join: Some(join),
+            });
+        }
+
+        Ok(NativeScreenStartResultDto {
+            started: true,
+            width: max_w,
+            height: max_h,
+        })
+    }
+
+    pub async fn stop_direct_screen_capture(&self) -> Result<(), String> {
+        let cap = self
+            .local_screen_capturer
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(mut handle) = cap {
+            tokio::task::spawn_blocking(move || handle.stop())
+                .await
+                .map_err(|e| format!("Failed joining screen capture thread: {e}"))?;
+        }
+        self.stop_video_track("screen").await
     }
 
     pub fn push_video_frame(
@@ -2300,6 +2801,14 @@ impl ActiveNativeAudioSession {
             let _ = self.room.local_participant().unpublish_track(&old.sid).await;
         }
         if kind == "screen" {
+            let cap = self
+                .local_screen_capturer
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(mut handle) = cap {
+                let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
+            }
             let _ = self.stop_screen_audio_track().await;
         }
         Ok(())
@@ -2528,6 +3037,11 @@ impl ActiveNativeAudioSession {
         }
         if let Ok(mut cam) = self.local_cam.lock() {
             cam.take();
+        }
+        if let Ok(mut screen_cap) = self.local_screen_capturer.lock() {
+            if let Some(mut handle) = screen_cap.take() {
+                handle.stop();
+            }
         }
         if let Ok(mut screen) = self.local_screen.lock() {
             screen.take();
@@ -2928,6 +3442,8 @@ pub async fn connect_native_audio_session(
     let local_cam: Arc<Mutex<Option<PublishedNativeVideo>>> = Arc::new(Mutex::new(None));
     let local_screen: Arc<Mutex<Option<PublishedNativeVideo>>> = Arc::new(Mutex::new(None));
     let local_screen_audio: Arc<Mutex<Option<PublishedNativeScreenAudio>>> =
+        Arc::new(Mutex::new(None));
+    let local_screen_capturer: Arc<Mutex<Option<NativeScreenCaptureThread>>> =
         Arc::new(Mutex::new(None));
     let started_at = Instant::now();
 
@@ -3342,6 +3858,9 @@ pub async fn connect_native_audio_session(
         local_cam,
         local_screen,
         local_screen_audio,
+        local_screen_capturer,
+        on_video_frame,
+        local_identity: local_identity.clone(),
         visible_cameras,
         apm,
         mixer_cmds,
@@ -3765,5 +4284,73 @@ mod tests {
         }
         assert!(out_stereo.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         assert!(fill_x10.load(Ordering::Acquire) < 2_000);
+    }
+
+    #[test]
+    fn bgra_desktop_frame_to_i420_converts_crops_odd_and_scales() {
+        // 5x5 BGRA frame with padded stride (24 bytes/row) -> crops to 4x4, pure red [B=0, G=0, R=255, A=255]
+        let stride = 24u32;
+        let mut bgra = vec![0u8; (stride * 5) as usize];
+        for y in 0..5usize {
+            for x in 0..5usize {
+                let off = y * (stride as usize) + x * 4;
+                bgra[off] = 0;
+                bgra[off + 1] = 0;
+                bgra[off + 2] = 255;
+                bgra[off + 3] = 255;
+            }
+        }
+        let i420 = bgra_desktop_frame_to_i420(&bgra, stride, 5, 5, 1920, 1080)
+            .expect("odd bgra frame should crop and convert");
+        assert_eq!((i420.width(), i420.height()), (4, 4));
+        let rgba = i420_buffer_to_rgba(&i420);
+        assert!(rgba[0] > 220 && rgba[1] < 30 && rgba[2] < 30);
+
+        // Downscaling path
+        let big_w = 16u32;
+        let big_h = 8u32;
+        let big_stride = big_w * 4;
+        let big = vec![128u8; (big_stride * big_h) as usize];
+        let scaled = bgra_desktop_frame_to_i420(&big, big_stride, big_w, big_h, 8, 8)
+            .expect("scaled bgra");
+        assert_eq!((scaled.width(), scaled.height()), (8, 4));
+
+        // Reject too-short buffer and bad stride
+        assert!(bgra_desktop_frame_to_i420(&bgra[..8], stride, 5, 5, 1920, 1080).is_err());
+        assert!(bgra_desktop_frame_to_i420(&bgra, 4, 5, 5, 1920, 1080).is_err());
+    }
+
+    #[test]
+    fn select_native_video_publish_config_negotiates_hw_h264_simulcast_and_degradation() {
+        let hw = [VideoEncoderBackend::Software, VideoEncoderBackend::Vaapi];
+        let sw_only = [VideoEncoderBackend::Auto, VideoEncoderBackend::Software];
+
+        // Camera with HW backend: H.264 + Hardware + simulcast + FEC disabled
+        let cam_hw = select_native_video_publish_config(false, None, None, None, &hw);
+        assert_eq!(cam_hw.video_codec, VideoCodec::H264);
+        assert_eq!(cam_hw.video_encoder, VideoEncoderBackend::Hardware);
+        assert!(cam_hw.simulcast);
+        assert_eq!(cam_hw.fec, FecProtection::DISABLED);
+        assert_eq!(cam_hw.degradation_preference, DegradationPreference::MaintainFramerate);
+
+        // Camera without HW backend: VP8 fallback
+        let cam_sw = select_native_video_publish_config(false, None, None, None, &sw_only);
+        assert_eq!(cam_sw.video_codec, VideoCodec::VP8);
+        assert_eq!(cam_sw.video_encoder, VideoEncoderBackend::Auto);
+
+        // Screen 1080p60 / motion: MaintainFramerate, no simulcast, adaptive FEC
+        let scr_motion =
+            select_native_video_publish_config(true, None, Some(60.0), Some("motion"), &hw);
+        assert_eq!(scr_motion.video_codec, VideoCodec::H264);
+        assert!(!scr_motion.simulcast);
+        assert_eq!(scr_motion.fec, FecProtection::adaptive());
+        assert_eq!(scr_motion.degradation_preference, DegradationPreference::MaintainFramerate);
+        assert_eq!(scr_motion.max_bitrate, 4_500_000);
+
+        // Screen 720p30 / detail: MaintainResolution
+        let scr_detail =
+            select_native_video_publish_config(true, None, Some(30.0), Some("detail"), &hw);
+        assert_eq!(scr_detail.degradation_preference, DegradationPreference::MaintainResolution);
+        assert_eq!(scr_detail.max_bitrate, 2_500_000);
     }
 }
