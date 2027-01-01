@@ -318,6 +318,8 @@ impl AudioRoomMixer {
 pub struct NativeAudioEngineStatusDto {
     pub ready_for_calls: bool,
     pub sframe_supported: bool,
+    #[serde(default)]
+    pub video_supported: bool,
     pub direct_ptt_gate: bool,
     pub dsp_supported: bool,
     pub transport_backend: String,
@@ -394,7 +396,7 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
         let ready = audio_backend != "unavailable" || cpal_ok;
         if ready {
             notes.push(
-                "Native Rust LiveKit + SFrame v1 audio engine ready (HKDF-SHA256 interop, WebRTC APM AEC/NS/AGC, lock-free PTT gate)."
+                "Native Rust LiveKit + SFrame v1 audio/video engine ready (HKDF-SHA256 interop, WebRTC APM AEC/NS/AGC, lock-free PTT gate, native camera/screen video)."
                     .to_string(),
             );
         } else {
@@ -406,6 +408,7 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
         return NativeAudioEngineStatusDto {
             ready_for_calls: ready,
             sframe_supported: true,
+            video_supported: ready,
             direct_ptt_gate: true,
             dsp_supported: true,
             transport_backend: "livekit-rust-sframe-v1".to_string(),
@@ -429,6 +432,7 @@ pub fn probe_native_audio_engine() -> NativeAudioEngineStatusDto {
         NativeAudioEngineStatusDto {
             ready_for_calls: false,
             sframe_supported: true,
+            video_supported: false,
             direct_ptt_gate: true,
             dsp_supported: true,
             transport_backend: "sframe-foundation-js-fallback".to_string(),
@@ -448,6 +452,8 @@ pub struct NativeAudioEngineState {
     mixer: Arc<Mutex<AudioRoomMixer>>,
     #[cfg(feature = "native-audio-transport")]
     session_slot: Arc<engine::ActiveSessionSlot>,
+    #[cfg(feature = "native-audio-transport")]
+    video_frame_channel: Arc<Mutex<Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>>>,
 }
 
 impl Default for NativeAudioEngineState {
@@ -457,6 +463,8 @@ impl Default for NativeAudioEngineState {
             mixer: Arc::new(Mutex::new(AudioRoomMixer::default())),
             #[cfg(feature = "native-audio-transport")]
             session_slot: Arc::new(engine::ActiveSessionSlot::default()),
+            #[cfg(feature = "native-audio-transport")]
+            video_frame_channel: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -475,6 +483,9 @@ impl NativeAudioEngineState {
         self.ptt_gate.set_muted(true);
         #[cfg(feature = "native-audio-transport")]
         {
+            if let Ok(mut ch) = self.video_frame_channel.lock() {
+                ch.take();
+            }
             if let Ok(mut guard) = self.session_slot.0.try_lock() {
                 if let Some(session) = guard.take() {
                     session.abort_local_io();
@@ -529,6 +540,8 @@ pub struct NativeAudioConnectResultDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NativeAudioEventDto {
+    Reconnecting,
+    Reconnected,
     Disconnected { reason: String },
 }
 
@@ -616,11 +629,17 @@ pub async fn media_native_audio_connect(
         if let Some(old) = prev {
             old.close().await;
         }
+        let on_video_frame = state
+            .video_frame_channel
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         let (session, dto) = engine::connect_native_audio_session(
             params,
             Arc::clone(&state.ptt_gate),
             Arc::clone(&state.mixer),
             on_event,
+            on_video_frame,
         )
         .await?;
         let mut slot = state.session_slot.0.lock().await;
@@ -643,6 +662,9 @@ pub async fn media_native_audio_disconnect(
     state.ptt_gate.set_muted(true);
     #[cfg(feature = "native-audio-transport")]
     {
+        if let Ok(mut ch) = state.video_frame_channel.lock() {
+            ch.take();
+        }
         let prev = {
             let mut slot = state.session_slot.0.lock().await;
             slot.take()
@@ -802,6 +824,177 @@ pub async fn media_native_audio_set_output_device(
     }
 }
 
+#[tauri::command]
+pub fn media_native_video_attach_channel(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    on_video_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let mut guard = state
+            .video_frame_channel
+            .lock()
+            .map_err(|_| "Native video channel lock poisoned".to_string())?;
+        *guard = Some(on_video_frame);
+        Ok(())
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, on_video_frame);
+        Err("native-audio-transport feature is disabled in this build".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_video_start(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    kind: String,
+    width: u32,
+    height: u32,
+    max_bitrate: Option<u64>,
+    max_framerate: Option<f64>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        let Some(sess) = session else {
+            return Err("No active native audio/video session".into());
+        };
+        sess.start_video_track(&kind, width, height, max_bitrate, max_framerate)
+            .await
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, kind, width, height, max_bitrate, max_framerate);
+        Err("native-audio-transport feature is disabled in this build".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_video_push_frame(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let kind = req
+            .headers()
+            .get("x-cf-video-kind")
+            .ok_or_else(|| "Missing x-cf-video-kind header".to_string())?
+            .to_str()
+            .map_err(|_| "Invalid x-cf-video-kind header".to_string())?
+            .trim()
+            .to_string();
+        if kind != "camera" && kind != "screen" {
+            return Err(format!("Unsupported video kind: {kind}"));
+        }
+        let width: u32 = req
+            .headers()
+            .get("x-cf-width")
+            .ok_or_else(|| "Missing x-cf-width header".to_string())?
+            .to_str()
+            .map_err(|_| "Invalid x-cf-width header".to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid x-cf-width integer".to_string())?;
+        let height: u32 = req
+            .headers()
+            .get("x-cf-height")
+            .ok_or_else(|| "Missing x-cf-height header".to_string())?
+            .to_str()
+            .map_err(|_| "Invalid x-cf-height header".to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid x-cf-height integer".to_string())?;
+        let bytes = match req.body() {
+            tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+            tauri::ipc::InvokeBody::Json(_) => {
+                return Err("media_native_video_push_frame requires raw binary IPC body".into());
+            }
+        };
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        let Some(sess) = session else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || sess.push_video_frame(&kind, width, height, &bytes))
+            .await
+            .map_err(|e| format!("Native video push frame task failed: {e}"))?
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, req);
+        Err("native-audio-transport feature is disabled in this build".into())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_video_stop(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    kind: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        if let Some(sess) = session {
+            sess.stop_video_track(&kind).await?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, kind);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn media_native_video_set_subscription(
+    window: tauri::WebviewWindow,
+    state: State<'_, NativeAudioEngineState>,
+    participant_id: String,
+    kind: String,
+    subscribed: bool,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let trimmed = participant_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("Invalid participant_id".into());
+    }
+    #[cfg(feature = "native-audio-transport")]
+    {
+        let session = {
+            let slot = state.session_slot.0.lock().await;
+            slot.clone()
+        };
+        if let Some(sess) = session {
+            sess.set_video_subscription(trimmed, &kind, subscribed)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "native-audio-transport"))]
+    {
+        let _ = (state, trimmed, kind, subscribed);
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
@@ -889,6 +1082,7 @@ mod tests {
     fn probe_reports_backend_matching_feature_flag() {
         let status = probe_native_audio_engine();
         assert!(status.sframe_supported);
+        assert_eq!(status.video_supported, status.ready_for_calls);
         assert!(status.direct_ptt_gate);
         assert!(status.dsp_supported);
         #[cfg(feature = "native-audio-transport")]

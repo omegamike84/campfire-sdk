@@ -27,13 +27,22 @@ use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::native::apm::AudioProcessingModule;
+use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::peer_connection_factory::{IceServer, IceTransportsType, RtcConfiguration};
+use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
+use livekit::webrtc::video_source::native::NativeVideoSource;
+use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
+use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
-use livekit::options::TrackPublishOptions;
+use livekit::id::TrackSid;
+use livekit::options::{DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoding};
 use livekit::participant::Participant;
 use livekit::publication::TrackPublication;
-use livekit::track::{LocalAudioTrack, LocalTrack, RemoteTrack, TrackKind, TrackSource};
+use livekit::track::{
+    LocalAudioTrack, LocalTrack, LocalVideoTrack, RemoteTrack, RemoteVideoTrack, TrackKind,
+    TrackSource,
+};
 use livekit::{Room, RoomEvent, RoomOptions};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -41,7 +50,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -152,6 +161,8 @@ pub enum NativeAudioEventDto {
         enabled: bool,
         speaking: bool,
     },
+    Reconnecting,
+    Reconnected,
     Disconnected {
         reason: String,
     },
@@ -956,24 +967,368 @@ impl Drop for AudioIoThread {
 }
 
 // ---------------------------------------------------------------------------
+// CFVF Binary Video Frame Codec & I420/RGBA Helpers
+// ---------------------------------------------------------------------------
+
+pub const CFVF_MAGIC: [u8; 4] = *b"CFVF";
+pub const CFVF_HEADER_LEN: usize = 12;
+pub const CFVF_KIND_CAMERA: u8 = 0;
+pub const CFVF_KIND_SCREEN: u8 = 1;
+pub const CFVF_FORMAT_RGBA8888: u8 = 0;
+pub const CFVF_MAX_WIDTH: u32 = 1920;
+pub const CFVF_MAX_HEIGHT: u32 = 1080;
+pub const CFVF_MAX_IDENTITY_LEN: usize = 256;
+
+pub fn validate_video_dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
+    if width < 2 || height < 2 {
+        return Err(format!("Video dimensions too small: {width}x{height}"));
+    }
+    if width > CFVF_MAX_WIDTH || height > CFVF_MAX_HEIGHT {
+        return Err(format!(
+            "Video dimensions exceed maximum {CFVF_MAX_WIDTH}x{CFVF_MAX_HEIGHT}: {width}x{height}"
+        ));
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("Video dimensions must be even for I420: {width}x{height}"));
+    }
+    Ok((width, height))
+}
+
+pub fn compute_scaled_even_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || max_w < 2 || max_h < 2 {
+        return (2, 2);
+    }
+    let scale_w = if w > max_w {
+        max_w as f64 / w as f64
+    } else {
+        1.0
+    };
+    let scale_h = if h > max_h {
+        max_h as f64 / h as f64
+    } else {
+        1.0
+    };
+    let scale = scale_w.min(scale_h);
+    let mut dst_w = ((w as f64) * scale).floor() as u32;
+    let mut dst_h = ((h as f64) * scale).floor() as u32;
+    dst_w = dst_w.clamp(2, max_w & !1) & !1;
+    dst_h = dst_h.clamp(2, max_h & !1) & !1;
+    (dst_w.max(2), dst_h.max(2))
+}
+
+pub fn encode_cfvf_frame(
+    kind: u8,
+    identity: &str,
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+) -> Result<Vec<u8>, String> {
+    if kind != CFVF_KIND_CAMERA && kind != CFVF_KIND_SCREEN {
+        return Err(format!("Invalid CFVF kind: {kind}"));
+    }
+    let id_bytes = identity.as_bytes();
+    if id_bytes.is_empty() || id_bytes.len() > CFVF_MAX_IDENTITY_LEN {
+        return Err(format!(
+            "CFVF identity length must be 1..={CFVF_MAX_IDENTITY_LEN}"
+        ));
+    }
+    let (w, h) = validate_video_dimensions(width as u32, height as u32)?;
+    let expected_pixels = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Video buffer size overflow".to_string())?;
+    if rgba.len() != expected_pixels {
+        return Err(format!(
+            "CFVF RGBA length mismatch: got {}, expected {expected_pixels}",
+            rgba.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(CFVF_HEADER_LEN + id_bytes.len() + expected_pixels);
+    out.extend_from_slice(&CFVF_MAGIC);
+    out.push(kind);
+    out.push(CFVF_FORMAT_RGBA8888);
+    out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(id_bytes);
+    out.extend_from_slice(rgba);
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn decode_cfvf_frame(packet: &[u8]) -> Result<(u8, String, u16, u16, Vec<u8>), String> {
+    if packet.len() < CFVF_HEADER_LEN {
+        return Err("CFVF packet too short".into());
+    }
+    if packet[0..4] != CFVF_MAGIC {
+        return Err("Invalid CFVF magic".into());
+    }
+    let kind = packet[4];
+    if kind != CFVF_KIND_CAMERA && kind != CFVF_KIND_SCREEN {
+        return Err(format!("Invalid CFVF kind: {kind}"));
+    }
+    let format = packet[5];
+    if format != CFVF_FORMAT_RGBA8888 {
+        return Err(format!("Unsupported CFVF format: {format}"));
+    }
+    let id_len = u16::from_le_bytes([packet[6], packet[7]]) as usize;
+    if id_len == 0 || id_len > CFVF_MAX_IDENTITY_LEN {
+        return Err(format!("Invalid CFVF identity length: {id_len}"));
+    }
+    let width = u16::from_le_bytes([packet[8], packet[9]]);
+    let height = u16::from_le_bytes([packet[10], packet[11]]);
+    let (w, h) = validate_video_dimensions(width as u32, height as u32)?;
+    let pixel_start = CFVF_HEADER_LEN + id_len;
+    let pixel_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "CFVF pixel size overflow".to_string())?;
+    let expected_total = pixel_start
+        .checked_add(pixel_len)
+        .ok_or_else(|| "CFVF total size overflow".to_string())?;
+    if packet.len() != expected_total {
+        return Err(format!(
+            "CFVF length mismatch: got {}, expected {expected_total}",
+            packet.len()
+        ));
+    }
+    let identity = std::str::from_utf8(&packet[CFVF_HEADER_LEN..pixel_start])
+        .map_err(|_| "CFVF identity is not valid UTF-8".to_string())?
+        .to_string();
+    Ok((kind, identity, width, height, packet[pixel_start..].to_vec()))
+}
+
+/// Converts HTML5 Canvas RGBA (`[R, G, B, A]` byte order, which is libyuv `ABGR` on little-endian)
+/// into a tightly-packed `I420Buffer`.
+pub fn rgba_to_i420_buffer(rgba: &[u8], width: u32, height: u32) -> Result<I420Buffer, String> {
+    let (w, h) = validate_video_dimensions(width, height)?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "RGBA buffer size overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer length mismatch: got {}, expected {expected}",
+            rgba.len()
+        ));
+    }
+    let mut buf = I420Buffer::new(w, h);
+    let (stride_y, stride_u, stride_v) = buf.strides();
+    let (dst_y, dst_u, dst_v) = buf.data_mut();
+    yuv_helper::abgr_to_i420(
+        rgba,
+        w * 4,
+        dst_y,
+        stride_y,
+        dst_u,
+        stride_u,
+        dst_v,
+        stride_v,
+        w as i32,
+        h as i32,
+    );
+    Ok(buf)
+}
+
+/// Converts an `I420Buffer` into HTML5 Canvas RGBA (`[R, G, B, A]` byte order, libyuv `ABGR` on little-endian).
+pub fn i420_buffer_to_rgba(i420: &I420Buffer) -> Vec<u8> {
+    let w = i420.width();
+    let h = i420.height();
+    let (stride_y, stride_u, stride_v) = i420.strides();
+    let (src_y, src_u, src_v) = i420.data();
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    yuv_helper::i420_to_abgr(
+        src_y,
+        stride_y,
+        src_u,
+        stride_u,
+        src_v,
+        stride_v,
+        &mut rgba,
+        w * 4,
+        w as i32,
+        h as i32,
+    );
+    rgba
+}
+
+// ---------------------------------------------------------------------------
 // Active Session
 // ---------------------------------------------------------------------------
+
+struct PublishedNativeVideo {
+    source: NativeVideoSource,
+    sid: TrackSid,
+}
 
 pub struct ActiveNativeAudioSession {
     room: Arc<Room>,
     key_provider: KeyProvider,
     local_audio_track: LocalAudioTrack,
+    local_cam: Arc<Mutex<Option<PublishedNativeVideo>>>,
+    local_screen: Arc<Mutex<Option<PublishedNativeVideo>>>,
     apm: Arc<Mutex<ApmState>>,
     remote_buffers: Arc<Mutex<HashMap<String, VecDeque<f32>>>>,
     audio_io: Mutex<Option<AudioIoThread>>,
     shutdown: Arc<AtomicBool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     reader_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    video_reader_tasks: Arc<Mutex<HashMap<(String, u8), JoinHandle<()>>>>,
+    started_at: Instant,
     closed: AtomicBool,
     session_id: String,
 }
 
 impl ActiveNativeAudioSession {
+    fn video_slot(&self, kind: &str) -> Result<&Arc<Mutex<Option<PublishedNativeVideo>>>, String> {
+        match kind {
+            "camera" => Ok(&self.local_cam),
+            "screen" => Ok(&self.local_screen),
+            _ => Err(format!("Unsupported video kind: {kind}")),
+        }
+    }
+
+    pub async fn start_video_track(
+        &self,
+        kind: &str,
+        width: u32,
+        height: u32,
+        max_bitrate: Option<u64>,
+        max_framerate: Option<f64>,
+    ) -> Result<(), String> {
+        let is_screen = match kind {
+            "camera" => false,
+            "screen" => true,
+            _ => return Err(format!("Unsupported video kind: {kind}")),
+        };
+        let w = width.clamp(2, CFVF_MAX_WIDTH) & !1;
+        let h = height.clamp(2, CFVF_MAX_HEIGHT) & !1;
+        let slot = self.video_slot(kind)?;
+
+        // Drop any previous video publication outside the mutex guard before awaiting.
+        let prev = {
+            let mut guard = slot
+                .lock()
+                .map_err(|_| "Native video slot lock poisoned".to_string())?;
+            guard.take()
+        };
+        if let Some(old) = prev {
+            let _ = self.room.local_participant().unpublish_track(&old.sid).await;
+        }
+
+        let source = NativeVideoSource::new(VideoResolution { width: w, height: h }, is_screen);
+        let track_name = if is_screen { "screen_share" } else { "camera" };
+        let track =
+            LocalVideoTrack::create_video_track(track_name, RtcVideoSource::Native(source.clone()));
+        let default_bitrate = if is_screen { 2_500_000 } else { 1_200_000 };
+        let default_fps = if is_screen { 30.0 } else { 24.0 };
+        let options = TrackPublishOptions {
+            source: if is_screen {
+                TrackSource::Screenshare
+            } else {
+                TrackSource::Camera
+            },
+            video_codec: VideoCodec::VP8,
+            simulcast: false,
+            red: false,
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: max_bitrate.unwrap_or(default_bitrate).clamp(100_000, 6_000_000),
+                max_framerate: max_framerate.unwrap_or(default_fps).clamp(5.0, 60.0),
+            }),
+            degradation_preference: Some(if is_screen {
+                DegradationPreference::MaintainResolution
+            } else {
+                DegradationPreference::MaintainFramerate
+            }),
+            ..Default::default()
+        };
+        let publication = self
+            .room
+            .local_participant()
+            .publish_track(LocalTrack::Video(track), options)
+            .await
+            .map_err(|e| format!("Failed to publish encrypted {kind} track: {e}"))?;
+        let mut guard = slot
+            .lock()
+            .map_err(|_| "Native video slot lock poisoned".to_string())?;
+        *guard = Some(PublishedNativeVideo {
+            source,
+            sid: publication.sid(),
+        });
+        Ok(())
+    }
+
+    pub fn push_video_frame(
+        &self,
+        kind: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        let slot = self.video_slot(kind)?;
+        let source = {
+            let guard = slot
+                .lock()
+                .map_err(|_| "Native video slot lock poisoned".to_string())?;
+            guard.as_ref().map(|entry| entry.source.clone())
+        };
+        let Some(source) = source else {
+            // Tolerate late in-flight frames after stop.
+            return Ok(());
+        };
+        let buffer = rgba_to_i420_buffer(rgba, width, height)?;
+        let timestamp_us = self.started_at.elapsed().as_micros() as i64;
+        let _ = source.capture_frame(&VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us,
+            frame_metadata: None,
+            buffer,
+        });
+        Ok(())
+    }
+
+    pub async fn stop_video_track(&self, kind: &str) -> Result<(), String> {
+        let slot = self.video_slot(kind)?;
+        let prev = {
+            let mut guard = slot
+                .lock()
+                .map_err(|_| "Native video slot lock poisoned".to_string())?;
+            guard.take()
+        };
+        if let Some(old) = prev {
+            let _ = self.room.local_participant().unpublish_track(&old.sid).await;
+        }
+        Ok(())
+    }
+
+    pub fn set_video_subscription(
+        &self,
+        participant_id: &str,
+        kind: &str,
+        subscribed: bool,
+    ) -> Result<(), String> {
+        if kind != "camera" && kind != "screen" {
+            return Err(format!("Unsupported video kind: {kind}"));
+        }
+        for (_, rp) in self.room.remote_participants() {
+            if rp.identity().as_str() != participant_id {
+                continue;
+            }
+            for (_, pub_) in rp.track_publications() {
+                if kind == "camera" {
+                    if pub_.kind() == TrackKind::Video && pub_.source() != TrackSource::Screenshare {
+                        pub_.set_subscribed(subscribed);
+                    }
+                } else if pub_.source() == TrackSource::Screenshare
+                    || pub_.source() == TrackSource::ScreenshareAudio
+                {
+                    pub_.set_subscribed(subscribed);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_mic_enabled(&self, enabled: bool) {
         if enabled {
             self.local_audio_track.unmute();
@@ -1033,6 +1388,17 @@ impl ActiveNativeAudioSession {
                 h.abort();
             }
         }
+        if let Ok(mut vreaders) = self.video_reader_tasks.lock() {
+            for (_, h) in vreaders.drain() {
+                h.abort();
+            }
+        }
+        if let Ok(mut cam) = self.local_cam.lock() {
+            cam.take();
+        }
+        if let Ok(mut screen) = self.local_screen.lock() {
+            screen.take();
+        }
         if let Ok(mut io) = self.audio_io.lock() {
             if let Some(mut thread) = io.take() {
                 thread.shutdown();
@@ -1074,14 +1440,27 @@ fn build_participant_snapshot(
             n
         }
     };
+    let mut local_has_video = false;
+    let mut local_has_screen = false;
+    for (_, pub_) in local.track_publications() {
+        match pub_.source() {
+            TrackSource::Camera => local_has_video = true,
+            TrackSource::Screenshare => local_has_screen = true,
+            _ => {
+                if pub_.kind() == TrackKind::Video {
+                    local_has_video = true;
+                }
+            }
+        }
+    }
     out.push(NativeAudioParticipantDto {
         speaking: active_speakers.contains(&local_id),
         identity: local_id,
         name: local_name,
         is_local: true,
         muted: local_muted,
-        has_video: false,
-        has_screen_share: false,
+        has_video: local_has_video,
+        has_screen_share: local_has_screen,
     });
 
     for (_, rp) in room.remote_participants().into_iter().take(MAX_PARTICIPANTS_TRACKED) {
@@ -1127,7 +1506,7 @@ fn build_participant_snapshot(
 }
 
 fn spawn_remote_audio_reader(
-    identity: String,
+    buffer_key: String,
     track: RemoteTrack,
     remote_buffers: Arc<Mutex<HashMap<String, VecDeque<f32>>>>,
     shutdown: Arc<AtomicBool>,
@@ -1150,7 +1529,7 @@ fn spawn_remote_audio_reader(
             }
             if let Ok(mut map) = remote_buffers.lock() {
                 let buf = map
-                    .entry(identity.clone())
+                    .entry(buffer_key.clone())
                     .or_insert_with(|| VecDeque::with_capacity(CANONICAL_FRAME_SAMPLES * 4));
                 for &s in frame.data.iter() {
                     buf.push_back(i16_to_f32(s));
@@ -1163,10 +1542,50 @@ fn spawn_remote_audio_reader(
         }
         stream.close();
         if let Ok(mut map) = remote_buffers.lock() {
-            map.remove(&identity);
+            map.remove(&buffer_key);
         }
     });
     Some(handle)
+}
+
+fn spawn_remote_video_reader(
+    identity: String,
+    kind_byte: u8,
+    video_track: RemoteVideoTrack,
+    on_video_frame: Channel<InvokeResponseBody>,
+    shutdown: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stream = NativeVideoStream::new(video_track.rtc_track());
+        let (min_interval, max_w, max_h) = if kind_byte == CFVF_KIND_SCREEN {
+            (Duration::from_millis(33), 1280u32, 720u32)
+        } else {
+            (Duration::from_millis(42), 640u32, 360u32)
+        };
+        let mut last_sent = Instant::now() - min_interval;
+        while !shutdown.load(Ordering::Acquire) {
+            let Some(frame) = stream.next().await else {
+                break;
+            };
+            if last_sent.elapsed() < min_interval {
+                continue;
+            }
+            let mut i420 = frame.buffer.to_i420();
+            let (dst_w, dst_h) =
+                compute_scaled_even_dims(i420.width(), i420.height(), max_w, max_h);
+            if dst_w != i420.width() || dst_h != i420.height() {
+                i420 = i420.scale(dst_w as i32, dst_h as i32);
+            }
+            let rgba = i420_buffer_to_rgba(&i420);
+            if let Ok(packet) =
+                encode_cfvf_frame(kind_byte, &identity, dst_w as u16, dst_h as u16, &rgba)
+            {
+                let _ = on_video_frame.send(InvokeResponseBody::Raw(packet));
+                last_sent = Instant::now();
+            }
+        }
+        stream.close();
+    })
 }
 
 pub async fn connect_native_audio_session(
@@ -1174,6 +1593,7 @@ pub async fn connect_native_audio_session(
     ptt_gate: Arc<NativeAudioPttGate>,
     mixer: Arc<Mutex<AudioRoomMixer>>,
     on_event: Channel<NativeAudioEventDto>,
+    on_video_frame: Option<Channel<InvokeResponseBody>>,
 ) -> Result<(Arc<ActiveNativeAudioSession>, NativeAudioConnectResultDto), String> {
     let parsed_url = validate_livekit_url(&params.livekit_url)?;
     let token = validate_livekit_token(&params.token)?;
@@ -1278,10 +1698,16 @@ pub async fn connect_native_audio_session(
         return Err(format!("Failed to publish encrypted microphone track: {e}"));
     }
 
-    // Subscribe to existing remote audio publications only (skip video decoding).
+    // Subscribe to existing remote mic audio and (when video channel attached) camera tracks.
+    // Screen shares and screen-share audio stay opt-in until set_video_subscription("screen", true).
     for (_, rp) in room.remote_participants() {
         for (_, pub_) in rp.track_publications() {
-            if pub_.kind() == TrackKind::Audio {
+            if pub_.kind() == TrackKind::Audio && pub_.source() != TrackSource::ScreenshareAudio {
+                pub_.set_subscribed(true);
+            } else if on_video_frame.is_some()
+                && pub_.kind() == TrackKind::Video
+                && pub_.source() != TrackSource::Screenshare
+            {
                 pub_.set_subscribed(true);
             }
         }
@@ -1329,6 +1755,11 @@ pub async fn connect_native_audio_session(
 
     let reader_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let video_reader_tasks: Arc<Mutex<HashMap<(String, u8), JoinHandle<()>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let local_cam: Arc<Mutex<Option<PublishedNativeVideo>>> = Arc::new(Mutex::new(None));
+    let local_screen: Arc<Mutex<Option<PublishedNativeVideo>>> = Arc::new(Mutex::new(None));
+    let started_at = Instant::now();
 
     // Spawn capture DSP + lock-free PTT gate task.
     let cap_shutdown = Arc::clone(&shutdown);
@@ -1469,7 +1900,13 @@ pub async fn connect_native_audio_session(
 
             let refs: Vec<(&str, &[f32])> = per_participant
                 .iter()
-                .map(|(id, v)| (id.as_str(), v.as_slice()))
+                .map(|(id, v)| {
+                    let participant_id = id
+                        .strip_suffix(":mic")
+                        .or_else(|| id.strip_suffix(":screen"))
+                        .unwrap_or(id.as_str());
+                    (participant_id, v.as_slice())
+                })
                 .collect();
             if let Ok(mut m) = mix_mixer.lock() {
                 m.mix_frames(&refs, &mut mixed);
@@ -1517,6 +1954,8 @@ pub async fn connect_native_audio_session(
     let ev_shutdown = Arc::clone(&shutdown);
     let ev_buffers = Arc::clone(&remote_buffers);
     let ev_readers = Arc::clone(&reader_tasks);
+    let ev_video_readers = Arc::clone(&video_reader_tasks);
+    let ev_video_channel = on_video_frame.clone();
     let ev_gate = Arc::clone(&ptt_gate);
     let ev_mixer = Arc::clone(&mixer);
     let ev_channel = on_event.clone();
@@ -1536,14 +1975,36 @@ pub async fn connect_native_audio_session(
                 }
                 RoomEvent::ParticipantDisconnected(rp) => {
                     let pid = rp.identity().to_string();
+                    let prefix = format!("{pid}:");
                     active_speakers.remove(&pid);
                     if let Ok(mut r) = ev_readers.lock() {
-                        if let Some(h) = r.remove(&pid) {
-                            h.abort();
+                        let keys: Vec<String> = r
+                            .keys()
+                            .filter(|k| *k == &pid || k.starts_with(&prefix))
+                            .cloned()
+                            .collect();
+                        for k in keys {
+                            if let Some(h) = r.remove(&k) {
+                                h.abort();
+                            }
+                        }
+                    }
+                    if let Ok(mut vr) = ev_video_readers.lock() {
+                        for kind_byte in [CFVF_KIND_CAMERA, CFVF_KIND_SCREEN] {
+                            if let Some(h) = vr.remove(&(pid.clone(), kind_byte)) {
+                                h.abort();
+                            }
                         }
                     }
                     if let Ok(mut bufs) = ev_buffers.lock() {
-                        bufs.remove(&pid);
+                        let keys: Vec<String> = bufs
+                            .keys()
+                            .filter(|k| *k == &pid || k.starts_with(&prefix))
+                            .cloned()
+                            .collect();
+                        for k in keys {
+                            bufs.remove(&k);
+                        }
                     }
                     if let Ok(mut m) = ev_mixer.lock() {
                         m.remove_participant(&pid);
@@ -1555,7 +2016,14 @@ pub async fn connect_native_audio_session(
                     });
                 }
                 RoomEvent::TrackPublished { publication, .. } => {
-                    if publication.kind() == TrackKind::Audio {
+                    if publication.kind() == TrackKind::Audio
+                        && publication.source() != TrackSource::ScreenshareAudio
+                    {
+                        publication.set_subscribed(true);
+                    } else if ev_video_channel.is_some()
+                        && publication.kind() == TrackKind::Video
+                        && publication.source() != TrackSource::Screenshare
+                    {
                         publication.set_subscribed(true);
                     }
                     let snap =
@@ -1575,19 +2043,50 @@ pub async fn connect_native_audio_session(
                 }
                 RoomEvent::TrackSubscribed {
                     track,
+                    publication,
                     participant,
-                    ..
                 } => {
                     let pid = participant.identity().to_string();
-                    if let Some(handle) = spawn_remote_audio_reader(
-                        pid.clone(),
-                        track,
-                        Arc::clone(&ev_buffers),
-                        Arc::clone(&ev_shutdown),
-                    ) {
-                        if let Ok(mut r) = ev_readers.lock() {
-                            if let Some(old) = r.insert(pid, handle) {
-                                old.abort();
+                    match track {
+                        RemoteTrack::Audio(_) => {
+                            let suffix = if publication.source() == TrackSource::ScreenshareAudio {
+                                "screen"
+                            } else {
+                                "mic"
+                            };
+                            let buf_key = format!("{pid}:{suffix}");
+                            if let Some(handle) = spawn_remote_audio_reader(
+                                buf_key.clone(),
+                                track,
+                                Arc::clone(&ev_buffers),
+                                Arc::clone(&ev_shutdown),
+                            ) {
+                                if let Ok(mut r) = ev_readers.lock() {
+                                    if let Some(old) = r.insert(buf_key, handle) {
+                                        old.abort();
+                                    }
+                                }
+                            }
+                        }
+                        RemoteTrack::Video(video_track) => {
+                            if let Some(ref vch) = ev_video_channel {
+                                let kind_byte = if publication.source() == TrackSource::Screenshare {
+                                    CFVF_KIND_SCREEN
+                                } else {
+                                    CFVF_KIND_CAMERA
+                                };
+                                let handle = spawn_remote_video_reader(
+                                    pid.clone(),
+                                    kind_byte,
+                                    video_track,
+                                    vch.clone(),
+                                    Arc::clone(&ev_shutdown),
+                                );
+                                if let Ok(mut vr) = ev_video_readers.lock() {
+                                    if let Some(old) = vr.insert((pid, kind_byte), handle) {
+                                        old.abort();
+                                    }
+                                }
                             }
                         }
                     }
@@ -1598,17 +2097,39 @@ pub async fn connect_native_audio_session(
                     });
                 }
                 RoomEvent::TrackUnsubscribed {
-                    track, participant, ..
+                    track,
+                    publication,
+                    participant,
                 } => {
-                    if matches!(track, RemoteTrack::Audio(_)) {
-                        let pid = participant.identity().to_string();
-                        if let Ok(mut r) = ev_readers.lock() {
-                            if let Some(h) = r.remove(&pid) {
-                                h.abort();
+                    let pid = participant.identity().to_string();
+                    match track {
+                        RemoteTrack::Audio(_) => {
+                            let suffix = if publication.source() == TrackSource::ScreenshareAudio {
+                                "screen"
+                            } else {
+                                "mic"
+                            };
+                            let buf_key = format!("{pid}:{suffix}");
+                            if let Ok(mut r) = ev_readers.lock() {
+                                if let Some(h) = r.remove(&buf_key) {
+                                    h.abort();
+                                }
+                            }
+                            if let Ok(mut bufs) = ev_buffers.lock() {
+                                bufs.remove(&buf_key);
                             }
                         }
-                        if let Ok(mut bufs) = ev_buffers.lock() {
-                            bufs.remove(&pid);
+                        RemoteTrack::Video(_) => {
+                            let kind_byte = if publication.source() == TrackSource::Screenshare {
+                                CFVF_KIND_SCREEN
+                            } else {
+                                CFVF_KIND_CAMERA
+                            };
+                            if let Ok(mut vr) = ev_video_readers.lock() {
+                                if let Some(h) = vr.remove(&(pid, kind_byte)) {
+                                    h.abort();
+                                }
+                            }
                         }
                     }
                     let snap =
@@ -1631,6 +2152,17 @@ pub async fn connect_native_audio_session(
                         state: format!("{state:?}"),
                     });
                 }
+                RoomEvent::Reconnecting => {
+                    let _ = ev_channel.send(NativeAudioEventDto::Reconnecting);
+                }
+                RoomEvent::Reconnected => {
+                    let _ = ev_channel.send(NativeAudioEventDto::Reconnected);
+                    let snap =
+                        build_participant_snapshot(&ev_room, &active_speakers, ev_gate.is_muted());
+                    let _ = ev_channel.send(NativeAudioEventDto::ParticipantSnapshot {
+                        participants: snap,
+                    });
+                }
                 RoomEvent::Disconnected { reason } => {
                     let _ = ev_channel.send(NativeAudioEventDto::Disconnected {
                         reason: format!("{reason:?}"),
@@ -1647,12 +2179,16 @@ pub async fn connect_native_audio_session(
         room,
         key_provider,
         local_audio_track,
+        local_cam,
+        local_screen,
         apm,
         remote_buffers,
         audio_io: Mutex::new(Some(io_thread)),
         shutdown,
         tasks: Mutex::new(vec![capture_task, mixer_task, event_task]),
         reader_tasks,
+        video_reader_tasks,
+        started_at,
         closed: AtomicBool::new(false),
         session_id: session_id.clone(),
     });
@@ -1791,5 +2327,76 @@ mod tests {
         let written = write_mono_to_interleaved_f32(&mut q, &mut dst, 2);
         assert_eq!(written, 10);
         assert_eq!(dst[0], dst[1]);
+    }
+
+    #[test]
+    fn cfvf_encode_decode_roundtrip_and_bounds() {
+        let pixels = vec![0x12u8; 4 * 2 * 4];
+        let cam_pkt = encode_cfvf_frame(CFVF_KIND_CAMERA, "bob-123", 4, 2, &pixels).unwrap();
+        let (kind, id, w, h, decoded) = decode_cfvf_frame(&cam_pkt).unwrap();
+        assert_eq!(kind, CFVF_KIND_CAMERA);
+        assert_eq!(id, "bob-123");
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(decoded, pixels);
+
+        let scr_pkt = encode_cfvf_frame(CFVF_KIND_SCREEN, "alice", 4, 2, &pixels).unwrap();
+        assert_eq!(decode_cfvf_frame(&scr_pkt).unwrap().0, CFVF_KIND_SCREEN);
+
+        // Reject bad magic
+        let mut bad_magic = cam_pkt.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_cfvf_frame(&bad_magic).is_err());
+
+        // Reject truncated packet
+        assert!(decode_cfvf_frame(&cam_pkt[..cam_pkt.len() - 1]).is_err());
+
+        // Reject odd dimensions
+        assert!(encode_cfvf_frame(CFVF_KIND_CAMERA, "bob", 3, 2, &vec![0u8; 3 * 2 * 4]).is_err());
+
+        // Reject oversized dimensions
+        assert!(encode_cfvf_frame(CFVF_KIND_CAMERA, "bob", 1922, 1080, &[]).is_err());
+
+        // Reject empty and oversized identity
+        assert!(encode_cfvf_frame(CFVF_KIND_CAMERA, "", 4, 2, &pixels).is_err());
+        let long_id = "x".repeat(CFVF_MAX_IDENTITY_LEN + 1);
+        assert!(encode_cfvf_frame(CFVF_KIND_CAMERA, &long_id, 4, 2, &pixels).is_err());
+    }
+
+    #[test]
+    fn rgba_i420_roundtrip_preserves_red_and_blue_channels() {
+        let mut red = Vec::with_capacity(4 * 4 * 4);
+        let mut blue = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            red.extend_from_slice(&[255, 0, 0, 255]);
+            blue.extend_from_slice(&[0, 0, 255, 255]);
+        }
+
+        let red_i420 = rgba_to_i420_buffer(&red, 4, 4).expect("red rgba->i420");
+        let red_out = i420_buffer_to_rgba(&red_i420);
+        assert_eq!(red_out.len(), 64);
+        assert!(
+            red_out[0] > 220 && red_out[1] < 30 && red_out[2] < 30 && red_out[3] == 255,
+            "red pixel channel mismatch: {:?}",
+            &red_out[0..4]
+        );
+
+        let blue_i420 = rgba_to_i420_buffer(&blue, 4, 4).expect("blue rgba->i420");
+        let blue_out = i420_buffer_to_rgba(&blue_i420);
+        assert!(
+            blue_out[2] > 220 && blue_out[0] < 30 && blue_out[1] < 30 && blue_out[3] == 255,
+            "blue pixel channel mismatch: {:?}",
+            &blue_out[0..4]
+        );
+    }
+
+    #[test]
+    fn scaled_even_dims_preserves_aspect_and_parity() {
+        assert_eq!(compute_scaled_even_dims(1920, 1080, 640, 360), (640, 360));
+        assert_eq!(compute_scaled_even_dims(1920, 1080, 1280, 720), (1280, 720));
+        assert_eq!(compute_scaled_even_dims(640, 360, 1280, 720), (640, 360));
+        let (w, h) = compute_scaled_even_dims(1001, 777, 640, 360);
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w <= 640 && h <= 360 && w >= 2 && h >= 2);
     }
 }
